@@ -98,8 +98,43 @@ class Repertoire(_Open):
     updatedAt: float
 
 
+class PersonalMoveStat(_Open):
+    uci: str
+    san: str
+    nextFen: str
+    games: int = 0
+    wins: int = 0
+    draws: int = 0
+    losses: int = 0
+    lastPlayedMs: float = 0
+    avgOpponentRating: float = 0
+
+
+class PersonalNode(_Open):
+    fen: str
+    turn: str
+    totalGames: int = 0
+    wins: int = 0
+    draws: int = 0
+    losses: int = 0
+    playerMoves: dict[str, PersonalMoveStat] = {}
+    opponentMoves: dict[str, PersonalMoveStat] = {}
+
+
+class PersonalBook(_Open):
+    id: str
+    username: str
+    platform: str
+    color: str
+    totalGamesIndexed: int = 0
+    sealedArchiveMonths: list[str] = []
+    lastSyncedTimestampMs: float = 0
+    nodes: dict[str, PersonalNode] = {}
+
+
 class SyncPayload(_Open):
     repertoires: list[Repertoire] = []
+    personalBooks: list[PersonalBook] = []
     syncedAt: float = 0
 
 
@@ -225,13 +260,56 @@ def merge_repertoires(a: JSON, b: JSON) -> JSON:
     return merged
 
 
+def merge_personal_books(a: JSON, b: JSON) -> JSON:
+    """Merge two PersonalBook dicts sharing the same ``id``.
+
+    * Unions ``sealedArchiveMonths`` (sorted, deduped).
+    * Takes the copy with the higher ``(totalGamesIndexed, lastSyncedTimestampMs)``
+      (tie broken by canonical JSON of the book with normalized ``sealedArchiveMonths``).
+    """
+    sealed = sorted(set(a.get("sealedArchiveMonths", [])) | set(b.get("sealedArchiveMonths", [])))
+
+    def normalize_book(pb: JSON) -> JSON:
+        raw_nodes = pb.get("nodes", {}) or {}
+        sorted_nodes = {k: raw_nodes[k] for k in sorted(raw_nodes)}
+        return {
+            **pb,
+            "sealedArchiveMonths": sealed,
+            "nodes": sorted_nodes,
+        }
+
+    na, nb = normalize_book(a), normalize_book(b)
+
+    def rank(pb: JSON) -> tuple[int, float, str]:
+        return (
+            int(pb.get("totalGamesIndexed", 0)),
+            float(pb.get("lastSyncedTimestampMs", 0)),
+            canon(pb),
+        )
+
+    return na if rank(na) >= rank(nb) else nb
+
+
 def merge_payloads(a: JSON, b: JSON) -> JSON:
     """Merge two SyncPayload dicts. ``syncedAt`` is left to the caller."""
     by_id: dict[str, JSON] = {}
     for r in [*a.get("repertoires", []), *b.get("repertoires", [])]:
         rid = r["id"]
         by_id[rid] = merge_repertoires(by_id[rid], r) if rid in by_id else merge_repertoires(r, r)
-    return {"repertoires": [by_id[k] for k in sorted(by_id)]}
+
+    pb_by_id: dict[str, JSON] = {}
+    for pb in [*a.get("personalBooks", []), *b.get("personalBooks", [])]:
+        pbid = pb["id"]
+        pb_by_id[pbid] = (
+            merge_personal_books(pb_by_id[pbid], pb)
+            if pbid in pb_by_id
+            else merge_personal_books(pb, pb)
+        )
+
+    return {
+        "repertoires": [by_id[k] for k in sorted(by_id)],
+        "personalBooks": [pb_by_id[k] for k in sorted(pb_by_id)],
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -249,13 +327,21 @@ def _connect() -> sqlite3.Connection:
         "CREATE TABLE IF NOT EXISTS repertoires ("
         "id TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at REAL NOT NULL)"
     )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS personal_books ("
+        "id TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at REAL NOT NULL)"
+    )
     return conn
 
 
 def load_state() -> JSON:
     with closing(_connect()) as conn:
         rows = conn.execute("SELECT body FROM repertoires ORDER BY id").fetchall()
-    return {"repertoires": [json.loads(r[0]) for r in rows]}
+        pb_rows = conn.execute("SELECT body FROM personal_books ORDER BY id").fetchall()
+    return {
+        "repertoires": [json.loads(r[0]) for r in rows],
+        "personalBooks": [json.loads(r[0]) for r in pb_rows],
+    }
 
 
 def merge_into_db(incoming: JSON) -> JSON:
@@ -265,12 +351,24 @@ def merge_into_db(incoming: JSON) -> JSON:
         conn.execute("BEGIN IMMEDIATE")
         try:
             rows = conn.execute("SELECT body FROM repertoires").fetchall()
-            stored = {"repertoires": [json.loads(r[0]) for r in rows]}
+            pb_rows = conn.execute("SELECT body FROM personal_books").fetchall()
+            stored = {
+                "repertoires": [json.loads(r[0]) for r in rows],
+                "personalBooks": [json.loads(r[0]) for r in pb_rows],
+            }
             merged = merge_payloads(stored, incoming)
             conn.execute("DELETE FROM repertoires")
             conn.executemany(
                 "INSERT INTO repertoires (id, body, updated_at) VALUES (?, ?, ?)",
                 [(r["id"], canon(r), r.get("updatedAt", 0)) for r in merged["repertoires"]],
+            )
+            conn.execute("DELETE FROM personal_books")
+            conn.executemany(
+                "INSERT INTO personal_books (id, body, updated_at) VALUES (?, ?, ?)",
+                [
+                    (pb["id"], canon(pb), pb.get("lastSyncedTimestampMs", 0))
+                    for pb in merged.get("personalBooks", [])
+                ],
             )
             conn.execute("COMMIT")
         except Exception:

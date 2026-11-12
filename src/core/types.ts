@@ -269,5 +269,66 @@ export interface DrillAttemptResult {
 /** Body of `GET`/`POST /api/sync`. `syncedAt` is epoch ms, assigned by the server on responses. */
 export interface SyncPayload {
   repertoires: Repertoire[];
+  personalBooks?: PersonalBook[];
   syncedAt: number;
 }
+
+/* -------------------------------------------------------------------------- */
+/* Personal Book & Anti-Dry Venom Recommender                                 */
+/* -------------------------------------------------------------------------- */
+
+/** Aggregated personal game statistics for a single move at a position. */
+export interface PersonalMoveStat {
+  uci: string;
+  san: string;
+  nextFen: NormalizedFen;
+  games: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  lastPlayedMs: number;
+  avgOpponentRating: number;
+}
+
+/** A position in the player's personal opening tree, keyed by its {@link NormalizedFen}. */
+export interface PersonalNode {
+  fen: NormalizedFen;
+  turn: 'w' | 'b';
+  totalGames: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  playerMoves: Record<string, PersonalMoveStat>;
+  opponentMoves: Record<string, PersonalMoveStat>;
+}
+
+/** Full-history personal opening book for one platform and one color. */
+export interface PersonalBook {
+  id: string;
+  username: string;
+  platform: 'chesscom' | 'lichess';
+  color: 'w' | 'b';
+  totalGamesIndexed: number;
+  sealedArchiveMonths: string[];
+  lastSyncedTimestampMs: number;
+  nodes: Record<NormalizedFen, PersonalNode>;
+}
+
+/** Actionable repertoire upgrade recommendation surfaced from scanning a {@link PersonalBook}. */
+export interface RepertoireInsightTask {
+  id: string;
+  type: 'win-rate-leak' | 'dry-habit-upgrade' | 'unpunished-opponent-mistake';
+  fen: NormalizedFen;
+  moveHistorySan: string[];
+  gamesReached: number;
+  userCurrentMoveSan?: string;
+  userWinRate: number;
+  recommendedMoveUci: string;
+  recommendedMoveSan: string;
+  lichessWinRate: number;
+  venomScore: number;
+  sharpnessIndex: number;
+  opponentCliffCp: number;
+  evalDropCp: number;
+}
+

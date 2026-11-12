@@ -1,24 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { clsx } from 'clsx';
 import { createEmptyCard } from 'ts-fsrs';
-import { Bot, Check, GitBranch, Loader2, Play, Sparkles, X } from 'lucide-react';
+import { Bot, Check, Flame, GitBranch, Loader2, Play, Sparkles, UserCheck, X } from 'lucide-react';
 import {
   autoBuildRepertoireBranch,
   buildExplorerRequestUrl,
   defaultExplorerQueue,
   LichessExplorerQueue,
   rankUserNodeCandidates,
-  selectOpponentReplies,
 } from '../../core/lichessAutoBuilder';
 import type {
   AutoBuildBranchOptions,
   LichessExplorerResponse,
 } from '../../core/lichessAutoBuilder';
+import type { SharpnessAndCliffResult } from '../../core/personalBookEngine';
 import { normalizeFen, STANDARD_START_FEN } from '../../core/pgnCompiler';
 import { fromFsrsCard } from '../../core/types';
 import type {
   Color,
   NormalizedFen,
+  PersonalBook,
   Repertoire,
   RepertoireEdge,
   VenomConfig,
@@ -26,18 +27,30 @@ import type {
 import { formatCp } from '../board/chessUtils';
 import {
   cloneRepertoire,
+  createAntiDryEvalDropGate,
   createEmptyRepertoire,
   DEFAULT_VENOM_CONFIG,
+  detectPersonalHabitAtNode,
   ensureNodeOnRepertoire,
+  evaluateCandidatesSharpness,
+  filterAntiDryCandidates,
   finalizeRepertoireCards,
+  findHabitReplacementsInRepertoire,
+  getPersonalOpponentMoveCounts,
   LICHESS_RATING_BRACKETS,
   LICHESS_SPEEDS,
   mergeRepertoires,
   OPENING_PRESETS,
+  selectPersonalBiasedOpponentReplies,
   STYLE_PRESET_META,
   upsertEdgeOnNode,
 } from './builderUtils';
-import type { LichessSpeed, StylePreset } from './builderUtils';
+import type {
+  HabitReplacementEntry,
+  LichessSpeed,
+  PersonalHabitSummary,
+  StylePreset,
+} from './builderUtils';
 
 /* -------------------------------------------------------------------------- */
 /* Props & Internal Types                                                     */
@@ -52,6 +65,16 @@ export interface AutoBuilderModalProps {
   existingRepertoire?: Repertoire;
   /** Optional starting FEN override when opening the modal. */
   initialFen?: string;
+  /** Optional indexed PersonalBook (OpeningTree book) for personal opponent bias & habit replacement alerts. */
+  personalBook?: PersonalBook | null;
+  /** Optional dual personal books keyed by color (`white` / `black`). */
+  personalBooks?: { white?: PersonalBook | null; black?: PersonalBook | null };
+  /** Initial state for the "Bias by My Personal Games (OpeningTree Book)" toggle. */
+  initialBiasByPersonalBook?: boolean;
+  /** Initial state for the "Anti-Dry / Force Sharpness" toggle. */
+  initialAntiDryForceSharpness?: boolean;
+  /** Initial threshold (in cp) for the "Min Opponent Cliff (cp)" slider. Defaults to `30`. */
+  initialMinOpponentCliffCp?: number;
   /** Injectable Lichess Explorer queue (defaults to `defaultExplorerQueue`). */
   queue?: LichessExplorerQueue;
   /** Optional Stockfish centipawn-drop evaluator callback. */
@@ -66,6 +89,7 @@ interface CyborgQueueItem {
   fen: NormalizedFen;
   ply: number;
   lineSan: string[];
+  facedOpponentMoveGames?: number;
 }
 
 interface CyborgDecision {
@@ -74,6 +98,10 @@ interface CyborgDecision {
   lineSan: string[];
   candidates: RepertoireEdge[];
   pickRates: Record<string, number>;
+  sharpnessByUci: Record<string, SharpnessAndCliffResult>;
+  filteredDryCount: number;
+  personalHabit: PersonalHabitSummary | null;
+  facedOpponentMoveGames?: number;
 }
 
 type BuilderPhase = 'idle' | 'crawling' | 'cyborg-decision' | 'ready';
@@ -147,6 +175,11 @@ function AutoBuilderDialog({
   onComplete,
   existingRepertoire,
   initialFen,
+  personalBook,
+  personalBooks,
+  initialBiasByPersonalBook,
+  initialAntiDryForceSharpness,
+  initialMinOpponentCliffCp = 30,
   queue,
   evaluateMoveDropCp,
   buildBranchFn = autoBuildRepertoireBranch,
@@ -174,6 +207,17 @@ function AutoBuilderDialog({
   const [maxEvalDropCp, setMaxEvalDropCp] = useState<number>(DEFAULT_VENOM_CONFIG.maxEvalDropCp);
   const [maxDepthPlies, setMaxDepthPlies] = useState<number>(DEFAULT_VENOM_CONFIG.maxDepthPlies);
 
+  const hasProvidedPersonalBook = Boolean(
+    personalBook || personalBooks?.white || personalBooks?.black,
+  );
+  const [biasByPersonalBook, setBiasByPersonalBook] = useState<boolean>(
+    initialBiasByPersonalBook ?? hasProvidedPersonalBook,
+  );
+  const [antiDryForceSharpness, setAntiDryForceSharpness] = useState<boolean>(
+    initialAntiDryForceSharpness ?? false,
+  );
+  const [minOpponentCliffCp, setMinOpponentCliffCp] = useState<number>(initialMinOpponentCliffCp);
+
   const [phase, setPhase] = useState<BuilderPhase>('idle');
   const [progressNodes, setProgressNodes] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
@@ -197,6 +241,35 @@ function AutoBuilderDialog({
       abortRef.current?.abort();
     };
   }, [onClose]);
+
+  const activePersonalBook: PersonalBook | null = useMemo(() => {
+    if (personalBooks) {
+      const byColor = color === 'w' ? personalBooks.white : personalBooks.black;
+      if (byColor) return byColor;
+    }
+    return personalBook ?? null;
+  }, [personalBook, personalBooks, color]);
+
+  const effectivePersonalBook: PersonalBook | undefined = useMemo(
+    () => (biasByPersonalBook && activePersonalBook ? activePersonalBook : undefined),
+    [biasByPersonalBook, activePersonalBook],
+  );
+
+  const effectiveEvaluateMoveDropCp = useMemo(
+    () =>
+      createAntiDryEvalDropGate({
+        antiDryEnabled: antiDryForceSharpness,
+        minOpponentCliffCp,
+        maxEvalDropCp,
+        baseEvaluateMoveDropCp: evaluateMoveDropCp,
+      }),
+    [antiDryForceSharpness, minOpponentCliffCp, maxEvalDropCp, evaluateMoveDropCp],
+  );
+
+  const habitReplacements: HabitReplacementEntry[] = useMemo(() => {
+    if (!workingRepertoire || !effectivePersonalBook) return [];
+    return findHabitReplacementsInRepertoire(workingRepertoire, effectivePersonalBook);
+  }, [workingRepertoire, effectivePersonalBook]);
 
   const activePreset = useMemo(
     () => OPENING_PRESETS.find((p) => p.id === presetId),
@@ -309,7 +382,16 @@ function AutoBuilderDialog({
           speeds: config.speeds,
           signal,
         });
-        const replies = selectOpponentReplies(item.fen, response, config);
+        const replies = selectPersonalBiasedOpponentReplies(
+          item.fen,
+          response,
+          config,
+          effectivePersonalBook,
+        );
+        const personalOppGamesByUci = getPersonalOpponentMoveCounts(
+          item.fen,
+          effectivePersonalBook,
+        );
         const childItems: CyborgQueueItem[] = [];
         for (const reply of replies) {
           ensureNodeOnRepertoire(rep, reply.nextFen);
@@ -320,6 +402,7 @@ function AutoBuilderDialog({
             fen: reply.nextFen,
             ply: item.ply + 1,
             lineSan: [...item.lineSan, formatPlySan(node.turn, item.ply, reply.san, rootBlackToMove)],
+            facedOpponentMoveGames: personalOppGamesByUci[reply.uci],
           });
         }
         setProgressNodes(Object.keys(rep.nodes).length);
@@ -327,7 +410,7 @@ function AutoBuilderDialog({
         continue;
       }
 
-      const queryResult = await buildBranchFn({
+      const branchOptions: AutoBuildBranchOptions = {
         id: rep.id,
         name: rep.name,
         color,
@@ -335,30 +418,47 @@ function AutoBuilderDialog({
         repertoire: cloneRepertoire(rep),
         config: { ...config, maxDepthPlies: Math.max(1, remaining) },
         mode: 'cyborg',
-        cyborgTopN: 3,
-        evaluateMoveDropCp,
+        cyborgTopN: antiDryForceSharpness ? 8 : 3,
+        evaluateMoveDropCp: effectiveEvaluateMoveDropCp,
         queue: explorerQueue,
         signal,
         now: now(),
+      };
+      if (effectivePersonalBook) {
+        branchOptions.personalBook = effectivePersonalBook;
+      }
+
+      const queryResult = await buildBranchFn(branchOptions);
+
+      const explorerResponse = await explorerQueue.enqueue({
+        fen: item.fen,
+        ratings: config.ratings,
+        speeds: config.speeds,
+        signal,
       });
 
-      const candidates =
-        queryResult.topCandidates.length > 0
-          ? queryResult.topCandidates
-          : await rankUserNodeCandidates(
-              item.fen,
-              color,
-              await explorerQueue.enqueue({
-                fen: item.fen,
-                ratings: config.ratings,
-                speeds: config.speeds,
-                signal,
-              }),
-              config,
-              evaluateMoveDropCp,
-            ).then((r) => r.slice(0, 3));
+      const soundCandidates = await rankUserNodeCandidates(
+        item.fen,
+        color,
+        explorerResponse,
+        config,
+        evaluateMoveDropCp,
+        effectivePersonalBook,
+      );
 
+      const rawCandidates =
+        soundCandidates.length > 0 ? soundCandidates : queryResult.topCandidates;
+
+      const sharpnessByUci = evaluateCandidatesSharpness(rawCandidates, explorerResponse);
+      const { filtered, removedCount } = filterAntiDryCandidates(
+        rawCandidates,
+        sharpnessByUci,
+        antiDryForceSharpness,
+        minOpponentCliffCp,
+      );
+      const candidates = filtered.slice(0, 3);
       const pickRates = await resolveCandidatePickRates(item.fen, candidates, config, explorerQueue);
+      const personalHabit = detectPersonalHabitAtNode(item.fen, effectivePersonalBook);
 
       return {
         repertoire: rep,
@@ -368,6 +468,10 @@ function AutoBuilderDialog({
           lineSan: item.lineSan,
           candidates,
           pickRates,
+          sharpnessByUci,
+          filteredDryCount: removedCount,
+          personalHabit,
+          facedOpponentMoveGames: item.facedOpponentMoveGames,
         },
         queue: queueItems,
       };
@@ -396,7 +500,7 @@ function AutoBuilderDialog({
     setPhase('crawling');
 
     try {
-      const result = await buildBranchFn({
+      const branchOptions: AutoBuildBranchOptions = {
         id: existingRepertoire?.id,
         name: name.trim(),
         color,
@@ -404,12 +508,17 @@ function AutoBuilderDialog({
         repertoire: existingRepertoire ? cloneRepertoire(existingRepertoire) : undefined,
         config,
         mode: 'auto',
-        evaluateMoveDropCp,
+        evaluateMoveDropCp: effectiveEvaluateMoveDropCp,
         queue: explorerQueue,
         signal: ctrl.signal,
         onProgress: (count) => setProgressNodes(count),
         now: now(),
-      });
+      };
+      if (effectivePersonalBook) {
+        branchOptions.personalBook = effectivePersonalBook;
+      }
+
+      const result = await buildBranchFn(branchOptions);
 
       const merged = mergeRepertoires(existingRepertoire, result.repertoire);
       finalizeRepertoireCards(merged, now());
@@ -540,7 +649,7 @@ function AutoBuilderDialog({
       for (const target of targets) {
         if (target.ply >= config.maxDepthPlies) continue;
         const remainingPlies = config.maxDepthPlies - target.ply;
-        const res = await buildBranchFn({
+        const branchOptions: AutoBuildBranchOptions = {
           id: acc.id,
           name: acc.name,
           color,
@@ -548,12 +657,16 @@ function AutoBuilderDialog({
           repertoire: acc,
           config: { ...config, maxDepthPlies: remainingPlies },
           mode: 'auto',
-          evaluateMoveDropCp,
+          evaluateMoveDropCp: effectiveEvaluateMoveDropCp,
           queue: explorerQueue,
           signal: ctrl.signal,
           onProgress: (count) => setProgressNodes(count),
           now: now(),
-        });
+        };
+        if (effectivePersonalBook) {
+          branchOptions.personalBook = effectivePersonalBook;
+        }
+        const res = await buildBranchFn(branchOptions);
         acc = mergeRepertoires(acc, res.repertoire);
       }
 
@@ -910,6 +1023,104 @@ function AutoBuilderDialog({
               </label>
             </div>
 
+            {/* Personal Book Bias & Anti-Dry / Force Sharpness Controls */}
+            <div className="grid grid-cols-1 gap-3.5 rounded-xl bg-neutral-950/70 p-3.5 ring-1 ring-white/10 sm:grid-cols-2">
+              <div className="flex flex-col justify-between gap-2 rounded-lg bg-neutral-900/80 p-3 ring-1 ring-white/10">
+                <label className="flex cursor-pointer items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-violet-200">
+                      <UserCheck className="h-3.5 w-3.5 text-violet-400" aria-hidden="true" />
+                      <span>Bias by My Personal Games (OpeningTree Book)</span>
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-neutral-400">
+                      Prioritizes opponent replies you actually face in your indexed games and highlights where the builder replaces your existing habits.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    disabled={inputsLocked}
+                    checked={biasByPersonalBook}
+                    onChange={(e) => setBiasByPersonalBook(e.target.checked)}
+                    aria-label="Bias by My Personal Games (OpeningTree Book)"
+                    data-testid="toggle-personal-bias"
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded accent-violet-500"
+                  />
+                </label>
+
+                <div
+                  data-testid="personal-book-status"
+                  className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2 text-[11px]"
+                >
+                  {activePersonalBook ? (
+                    <span className="text-emerald-300">
+                      @{activePersonalBook.username} ({activePersonalBook.platform}) •{' '}
+                      {activePersonalBook.totalGamesIndexed} games indexed
+                    </span>
+                  ) : (
+                    <span className="text-neutral-500">
+                      No PersonalBook loaded for {color === 'w' ? 'White' : 'Black'}
+                    </span>
+                  )}
+                  <span
+                    className={clsx(
+                      'rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase',
+                      biasByPersonalBook
+                        ? 'bg-violet-500/20 text-violet-200 ring-1 ring-violet-400/40'
+                        : 'bg-neutral-800 text-neutral-400',
+                    )}
+                  >
+                    {biasByPersonalBook ? 'Personal Bias ON' : 'Personal Bias OFF'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex flex-col justify-between gap-2.5 rounded-lg bg-neutral-900/80 p-3 ring-1 ring-white/10">
+                <label className="flex cursor-pointer items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-200">
+                      <Flame className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+                      <span>Anti-Dry / Force Sharpness</span>
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-neutral-400">
+                      Filters out high-draw (&gt;45%) and flat-eval symmetrical lines using Stockfish MultiPV sharpness &amp; opponent cliff.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    disabled={inputsLocked}
+                    checked={antiDryForceSharpness}
+                    onChange={(e) => setAntiDryForceSharpness(e.target.checked)}
+                    aria-label="Anti-Dry / Force Sharpness"
+                    data-testid="toggle-anti-dry"
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded accent-amber-500"
+                  />
+                </label>
+
+                <label className="block border-t border-white/10 pt-2">
+                  <div className="mb-1 flex items-center justify-between text-xs">
+                    <span className="font-medium text-neutral-300">Min Opponent Cliff (cp)</span>
+                    <span className="font-mono text-amber-300" data-testid="min-opponent-cliff-value">
+                      {minOpponentCliffCp} cp
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={150}
+                    step={5}
+                    disabled={inputsLocked}
+                    value={minOpponentCliffCp}
+                    onChange={(e) => setMinOpponentCliffCp(Number(e.target.value))}
+                    aria-label="Min Opponent Cliff (cp)"
+                    data-testid="min-opponent-cliff-slider"
+                    className="w-full accent-amber-500"
+                  />
+                </label>
+              </div>
+            </div>
+
             {validationError && (
               <p role="alert" className="text-xs text-amber-300">
                 {validationError}
@@ -953,7 +1164,16 @@ function AutoBuilderDialog({
                   <Bot className="h-4 w-4 text-violet-400" />
                   <h3 className="font-semibold text-violet-100">Cyborg Decision Node</h3>
                 </div>
-                <div className="flex items-center gap-2 text-xs text-neutral-400">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-400">
+                  {antiDryForceSharpness && decision.filteredDryCount > 0 && (
+                    <span
+                      data-testid="anti-dry-filtered-badge"
+                      className="rounded bg-amber-500/20 px-2 py-0.5 font-medium text-amber-200 ring-1 ring-amber-400/40"
+                    >
+                      Filtered {decision.filteredDryCount} dry/flat{' '}
+                      {decision.filteredDryCount === 1 ? 'line' : 'lines'}
+                    </span>
+                  )}
                   <span>Ply {decision.ply + 1} / {maxDepthPlies}</span>
                   <span>•</span>
                   <span>{pendingQueue.length} queued branches</span>
@@ -961,16 +1181,58 @@ function AutoBuilderDialog({
               </div>
 
               <div className="rounded-lg bg-neutral-900 px-3 py-2 text-xs">
-                <span className="text-neutral-400">Line: </span>
-                <span className="font-medium text-neutral-100" data-testid="cyborg-line">
-                  {decision.lineSan.length > 0 ? decision.lineSan.join(' ') : 'Starting position'}
-                </span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="text-neutral-400">Line: </span>
+                    <span className="font-medium text-neutral-100" data-testid="cyborg-line">
+                      {decision.lineSan.length > 0 ? decision.lineSan.join(' ') : 'Starting position'}
+                    </span>
+                  </div>
+                  {biasByPersonalBook &&
+                    decision.facedOpponentMoveGames !== undefined &&
+                    decision.facedOpponentMoveGames > 0 && (
+                      <span
+                        data-testid="cyborg-personal-faced-badge"
+                        className="rounded bg-violet-500/20 px-2 py-0.5 text-[11px] font-medium text-violet-200 ring-1 ring-violet-400/40"
+                      >
+                        Faced {decision.facedOpponentMoveGames}× in your games
+                      </span>
+                    )}
+                </div>
                 <div className="mt-1 truncate font-mono text-[11px] text-neutral-500">{decision.fen}</div>
               </div>
 
+              {biasByPersonalBook && decision.personalHabit && (
+                <div
+                  data-testid="habit-replacement-banner"
+                  className="rounded-xl bg-amber-950/40 px-3.5 py-2.5 text-xs text-amber-100 ring-1 ring-amber-400/40"
+                >
+                  {decision.candidates[0] && decision.candidates[0].uci !== decision.personalHabit.uci ? (
+                    <div>
+                      <span className="font-semibold text-amber-300">Habit Upgrade Detected: </span>
+                      Builder recommends{' '}
+                      <span className="font-bold text-white">{decision.candidates[0].san}</span>, replacing your
+                      existing habit{' '}
+                      <span className="font-bold text-amber-200">{decision.personalHabit.san}</span> (
+                      {decision.personalHabit.games} games, {(decision.personalHabit.winRate * 100).toFixed(0)}% win /{' '}
+                      {(decision.personalHabit.drawRate * 100).toFixed(0)}% draw).
+                    </div>
+                  ) : (
+                    <div>
+                      <span className="font-semibold text-emerald-300">Your Personal Habit: </span>
+                      You play <span className="font-bold text-white">{decision.personalHabit.san}</span> here (
+                      {decision.personalHabit.games} games, {(decision.personalHabit.winRate * 100).toFixed(0)}% win /{' '}
+                      {(decision.personalHabit.drawRate * 100).toFixed(0)}% draw).
+                    </div>
+                  )}
+                </div>
+              )}
+
               {decision.candidates.length === 0 ? (
                 <div className="rounded-xl bg-amber-950/40 p-3 text-xs text-amber-200 ring-1 ring-amber-400/30">
-                  No sound candidate moves passed the Stockfish gate ({maxEvalDropCp} cp) at this position.
+                  {antiDryForceSharpness
+                    ? `No sound non-dry candidate moves passed the Stockfish (${maxEvalDropCp} cp) and Anti-Dry Cliff (${minOpponentCliffCp} cp) gates at this position.`
+                    : `No sound candidate moves passed the Stockfish gate (${maxEvalDropCp} cp) at this position.`}
                   <div className="mt-2">
                     <button
                       type="button"
@@ -989,6 +1251,10 @@ function AutoBuilderDialog({
                     const lossPct = Math.max(0, 100 - winPct - drawPct);
                     const pickPct = (decision.pickRates[cand.uci] ?? 0) * 100;
                     const evalText = cand.evalCp !== undefined ? formatCp(cand.evalCp) : '—';
+                    const sharpness = decision.sharpnessByUci[cand.uci];
+                    const habit = biasByPersonalBook ? decision.personalHabit : null;
+                    const replacesHabit = Boolean(habit && habit.uci !== cand.uci);
+                    const isCurrentHabit = Boolean(habit && habit.uci === cand.uci);
 
                     return (
                       <div
@@ -1009,6 +1275,46 @@ function AutoBuilderDialog({
                             <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-xs font-medium text-emerald-200 ring-1 ring-emerald-400/30">
                               Eval {evalText}
                             </span>
+                            {sharpness && (
+                              <>
+                                <span
+                                  data-testid={`candidate-sharpness-${cand.uci}`}
+                                  className="rounded bg-sky-500/15 px-2 py-0.5 font-mono text-xs font-medium text-sky-200 ring-1 ring-sky-400/30"
+                                >
+                                  Sharpness {sharpness.sharpnessIndex.toFixed(0)}
+                                </span>
+                                <span
+                                  data-testid={`candidate-cliff-${cand.uci}`}
+                                  className="rounded bg-fuchsia-500/15 px-2 py-0.5 font-mono text-xs font-medium text-fuchsia-200 ring-1 ring-fuchsia-400/30"
+                                >
+                                  Cliff {sharpness.opponentCliffCp} cp
+                                </span>
+                                {sharpness.isDry && (
+                                  <span
+                                    data-testid={`candidate-dry-${cand.uci}`}
+                                    className="rounded bg-neutral-700/60 px-2 py-0.5 text-xs font-medium text-neutral-300 ring-1 ring-white/15"
+                                  >
+                                    Dry Line
+                                  </span>
+                                )}
+                              </>
+                            )}
+                            {replacesHabit && habit && (
+                              <span
+                                data-testid={`habit-replacement-badge-${cand.uci}`}
+                                className="rounded bg-amber-500/20 px-2 py-0.5 text-xs font-semibold text-amber-200 ring-1 ring-amber-400/50"
+                              >
+                                Replaces habit {habit.san} ({habit.games}g, {(habit.winRate * 100).toFixed(0)}% W)
+                              </span>
+                            )}
+                            {isCurrentHabit && habit && (
+                              <span
+                                data-testid={`current-habit-badge-${cand.uci}`}
+                                className="rounded bg-emerald-500/20 px-2 py-0.5 text-xs font-semibold text-emerald-200 ring-1 ring-emerald-400/50"
+                              >
+                                Your habit ({habit.games}g, {(habit.winRate * 100).toFixed(0)}% W)
+                              </span>
+                            )}
                           </div>
 
                           <div className="space-y-1">
@@ -1067,7 +1373,7 @@ function AutoBuilderDialog({
             <section
               role="status"
               data-testid="builder-ready-summary"
-              className="space-y-2 rounded-2xl bg-emerald-950/40 p-4 ring-1 ring-emerald-400/40"
+              className="space-y-3 rounded-2xl bg-emerald-950/40 p-4 ring-1 ring-emerald-400/40"
             >
               <div className="flex items-center gap-2 font-semibold text-emerald-200">
                 <Check className="h-4 w-4" />
@@ -1093,6 +1399,33 @@ function AutoBuilderDialog({
                   </div>
                 </div>
               </div>
+
+              {biasByPersonalBook && habitReplacements.length > 0 && (
+                <div
+                  data-testid="ready-habit-replacements"
+                  className="space-y-1.5 rounded-xl bg-amber-950/50 p-3 text-xs text-amber-100 ring-1 ring-amber-400/40"
+                >
+                  <div className="font-semibold text-amber-300">
+                    Replaced Personal Habits ({habitReplacements.length})
+                  </div>
+                  <ul className="space-y-1">
+                    {habitReplacements.map((item) => (
+                      <li key={item.fen} className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          Replaces <strong className="text-amber-200">{item.previousHabitSan}</strong> (
+                          {item.previousGames}g, {(item.previousWinRate * 100).toFixed(0)}% W) →{' '}
+                          <strong className="text-emerald-200">{item.replacementSan}</strong>
+                        </span>
+                        {item.replacementVenomScore !== undefined && (
+                          <span className="font-mono text-[11px] text-violet-200">
+                            Venom {item.replacementVenomScore.toFixed(1)}
+                          </span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </section>
           )}
         </div>

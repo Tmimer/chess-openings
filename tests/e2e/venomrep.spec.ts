@@ -550,4 +550,98 @@ test.describe('VenomRep E2E Suite', () => {
     expect(Array.isArray(responseJson.repertoires)).toBe(true)
     expect(typeof responseJson.syncedAt).toBe('number')
   })
+
+  test('e) PersonalBookStudio mocks Chess.com archive stream, renders RepertoireInsightTask leak card, and injects into active repertoire', async ({
+    page,
+  }) => {
+    await mockLichessExplorer(page)
+    const syncMock = await mockSyncApi(page)
+
+    await page.route('https://api.chess.com/pub/player/*/games/archives', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          archives: ['https://api.chess.com/pub/player/hikaru/games/2025/09'],
+        }),
+      })
+    })
+
+    await page.route('https://api.chess.com/pub/player/*/games/2025/09', async (route) => {
+      const games = Array.from({ length: 6 }, (_, i) => ({
+        url: `https://www.chess.com/game/live/${1000 + i}`,
+        pgn: `[Event "Live Chess"]\n[White "Hikaru"]\n[Black "Opponent${i}"]\n[Result "${i === 0 ? '1-0' : '0-1'}"]\n\n1. e4 c5 2. c3 Nf6 ${i === 0 ? '1-0' : '0-1'}`,
+        time_control: '180',
+        end_time: 1726000000 + i * 600,
+        rated: true,
+        time_class: 'blitz',
+        rules: 'chess',
+        white: {
+          username: 'Hikaru',
+          rating: 2150,
+          result: i === 0 ? 'win' : 'checkmated',
+        },
+        black: {
+          username: `Opponent${i}`,
+          rating: 2150,
+          result: i === 0 ? 'checkmated' : 'win',
+        },
+      }))
+
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ games }),
+      })
+    })
+
+    await page.goto('/')
+    await assertInteractiveBoard(page)
+
+    // Navigate to "My Games & Leaks" on Desktop or Mobile
+    const desktopTab = page.getByTestId('my-games-leaks-tab')
+    const mobileTab = page.getByTestId('mobile-personal-tab')
+    if (await desktopTab.isVisible().catch(() => false)) {
+      await desktopTab.click()
+    } else {
+      await mobileTab.click()
+    }
+
+    await expect(page.getByTestId('personal-book-studio')).toBeVisible()
+
+    // Enter Chess.com username and stream history
+    const usernameInput = page.getByTestId('chesscom-username-input')
+    await usernameInput.fill('Hikaru')
+    await page.getByTestId('stream-history-btn').click()
+
+    // Wait for a RepertoireInsightTask leak card to render
+    const firstTaskCard = page.getByTestId('insight-task-card').first()
+    await expect(firstTaskCard).toBeVisible({ timeout: 25_000 })
+
+    // Click "1-Click Inject into Repertoire & Drill Now"
+    const injectBtn = firstTaskCard.getByTestId('inject-drill-btn')
+    await expect(injectBtn).toBeVisible()
+    await injectBtn.click()
+
+    // Verify we return to the Drill workspace and the injected line is persisted in the active repertoire
+    await expect(page.getByTestId('personal-book-studio')).toBeHidden({ timeout: 15_000 })
+
+    // Trigger 1-Click Sync to inspect the updated active repertoire & personalBooks payload
+    const syncBtn = page.getByTestId('sync-btn').first()
+    const syncResponsePromise = page.waitForResponse(
+      (res) => res.url().includes('/api/sync') && res.request().method() === 'POST',
+    )
+    await syncBtn.click()
+    const syncResponse = await syncResponsePromise
+    expect(syncResponse.status()).toBe(200)
+
+    const payloads = syncMock.getPostPayloads()
+    expect(payloads.length).toBeGreaterThan(0)
+    const latestPayload = payloads[payloads.length - 1]!
+    const whiteRep = latestPayload.repertoires.find((r) => r.color === 'w')!
+    expect(whiteRep).toBeDefined()
+    expect(Object.keys(whiteRep.nodes).length).toBeGreaterThan(1)
+    expect(Array.isArray(latestPayload.personalBooks)).toBe(true)
+    expect(latestPayload.personalBooks!.length).toBeGreaterThan(0)
+  })
 })

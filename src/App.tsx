@@ -21,11 +21,13 @@ import {
 } from 'lucide-react';
 import { DrillArena } from './components/drill';
 import { AutoBuilderModal } from './components/builder';
+import { PersonalBookStudio } from './components/personal';
 import { VariationTree } from './components/tree';
 import { dueNodes } from './core/drillEngine';
 import type {
   FSRSCardState,
   NormalizedFen,
+  PersonalBook,
   Repertoire,
   RepertoireNode,
 } from './core/types';
@@ -33,6 +35,7 @@ import {
   db,
   ensureSeedRepertoiresLoaded,
   exportBackupJson,
+  getAllPersonalBooks,
   getLastSyncedAt,
   importBackupJson,
   saveRepertoire,
@@ -43,7 +46,8 @@ import { createSeedRepertoires } from './seeds';
 const API_URL_STORAGE_KEY = 'venomrep:apiBaseUrl';
 const DEFAULT_REPERTOIRE_ID = 'seed-smith-morra-gambit';
 
-type MobileTab = 'drill' | 'tree' | 'sync';
+type WorkspaceView = 'drill' | 'personal';
+type MobileTab = 'drill' | 'tree' | 'personal' | 'sync';
 type SyncState = 'idle' | 'syncing' | 'synced' | 'error';
 
 function readStoredApiUrl(): string {
@@ -62,6 +66,7 @@ export default function App() {
   const [drillSessionKey, setDrillSessionKey] = useState<number>(0);
 
   // Layout & navigation states
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('drill');
   const [treeSidebarOpen, setTreeSidebarOpen] = useState<boolean>(true);
   const [mobileTab, setMobileTab] = useState<MobileTab>('drill');
   const [builderOpen, setBuilderOpen] = useState<boolean>(false);
@@ -76,6 +81,8 @@ export default function App() {
   const [backupStatus, setBackupStatus] = useState<string | null>(null);
 
   // First-boot IndexedDB seed & hydration
+  const [personalBooks, setPersonalBooks] = useState<PersonalBook[]>([]);
+
   useEffect(() => {
     let cancelled = false;
     void ensureSeedRepertoiresLoaded(db).then((loaded) => {
@@ -87,10 +94,33 @@ export default function App() {
         return (preferred ?? loaded[0])!.id;
       });
     });
+    void getAllPersonalBooks(db).then((books) => {
+      if (!cancelled) setPersonalBooks(books);
+    });
     return () => {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    if (!builderOpen) return;
+    let cancelled = false;
+    void getAllPersonalBooks(db).then((books) => {
+      if (!cancelled) setPersonalBooks(books);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [builderOpen]);
+
+  const personalBooksByColor = useMemo(() => {
+    const whiteBooks = personalBooks.filter((b) => b.color === 'w');
+    const blackBooks = personalBooks.filter((b) => b.color === 'b');
+    return {
+      white: [...whiteBooks].sort((a, b) => b.totalGamesIndexed - a.totalGamesIndexed)[0] ?? null,
+      black: [...blackBooks].sort((a, b) => b.totalGamesIndexed - a.totalGamesIndexed)[0] ?? null,
+    };
+  }, [personalBooks]);
 
   const activeRepertoire: Repertoire = useMemo(() => {
     const found = repertoires.find((r) => r.id === activeRepertoireId);
@@ -170,12 +200,37 @@ export default function App() {
     setSelectedTreeFen(startFen);
     setCustomDrillNodes(nodes);
     setDrillSessionKey((k) => k + 1);
+    setWorkspaceView('drill');
     setMobileTab('drill');
   }, []);
+
+  const handleInjectAndDrill = useCallback(
+    async (
+      updatedRep: Repertoire,
+      drillNodes: RepertoireNode[],
+      focusFen: NormalizedFen,
+    ) => {
+      await saveRepertoire(updatedRep, db);
+      setRepertoires((prev) => {
+        const exists = prev.some((r) => r.id === updatedRep.id);
+        return exists
+          ? prev.map((r) => (r.id === updatedRep.id ? updatedRep : r))
+          : [...prev, updatedRep];
+      });
+      setActiveRepertoireId(updatedRep.id);
+      setSelectedTreeFen(focusFen);
+      setCustomDrillNodes(drillNodes);
+      setDrillSessionKey((k) => k + 1);
+      setWorkspaceView('drill');
+      setMobileTab('drill');
+    },
+    [],
+  );
 
   const handleResetDrillQueue = useCallback(() => {
     setCustomDrillNodes(undefined);
     setDrillSessionKey((k) => k + 1);
+    setWorkspaceView('drill');
   }, []);
 
   /* ------------------------------- Sync & Backup ------------------------------ */
@@ -200,6 +255,9 @@ export default function App() {
       const merged = await syncWithServer(apiBaseUrl, { database: db });
       if (merged.repertoires.length > 0) {
         setRepertoires(merged.repertoires);
+      }
+      if (merged.personalBooks) {
+        setPersonalBooks(merged.personalBooks);
       }
       setLastSyncedAt(merged.syncedAt);
       setSyncState('synced');
@@ -259,6 +317,7 @@ export default function App() {
   };
 
   const openTreeAndPgn = () => {
+    setWorkspaceView('drill');
     setMobileTab('tree');
     setTreeSidebarOpen(true);
   };
@@ -315,8 +374,54 @@ export default function App() {
             </div>
           </div>
 
-          {/* Action Buttons: Venom Builder, PGN Import/Export, 1-Click Sync, Backup Settings, Tree Toggle */}
+          {/* Action Buttons: Workspace Tabs, Venom Builder, PGN Import/Export, 1-Click Sync, Backup Settings, Tree Toggle */}
           <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <div
+              role="tablist"
+              aria-label="Primary workspace tabs"
+              className="inline-flex items-center rounded-lg bg-neutral-950 p-0.5 ring-1 ring-white/10"
+            >
+              <button
+                type="button"
+                role="tab"
+                data-testid="drill-workspace-tab"
+                aria-selected={workspaceView === 'drill'}
+                onClick={() => {
+                  setWorkspaceView('drill');
+                  if (mobileTab === 'personal') setMobileTab('drill');
+                }}
+                className={clsx(
+                  'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition',
+                  workspaceView === 'drill'
+                    ? 'bg-white/10 text-white'
+                    : 'text-neutral-400 hover:text-neutral-200',
+                )}
+              >
+                <Swords className="h-3.5 w-3.5 text-violet-300" aria-hidden="true" />
+                <span>Drill Arena</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                data-testid="my-games-leaks-tab"
+                aria-selected={workspaceView === 'personal'}
+                onClick={() => {
+                  setWorkspaceView('personal');
+                  setMobileTab('personal');
+                }}
+                className={clsx(
+                  'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition',
+                  workspaceView === 'personal'
+                    ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/40'
+                    : 'text-neutral-300 hover:text-white',
+                )}
+              >
+                <Flame className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+                <span>My Games &amp; Leaks</span>
+              </button>
+            </div>
+
             <button
               type="button"
               data-testid="auto-builder-btn"
@@ -532,57 +637,73 @@ export default function App() {
         </section>
       )}
 
-      {/* Main Split-Pane Workspace (Desktop: DrillArena | VariationTree, Mobile: Tabbed) */}
+      {/* Main Split-Pane Workspace (Desktop: DrillArena | VariationTree or PersonalBookStudio, Mobile: Tabbed) */}
       <main className="mx-auto flex max-w-[1600px] flex-col gap-4 pb-28 lg:flex-row lg:items-start lg:gap-6 lg:px-6 lg:py-4 lg:pb-8">
-        {/* Left/Primary Pane: DrillArena */}
-        <div
-          className={clsx(
-            'min-w-0 flex-1',
-            mobileTab === 'drill' ? 'block' : 'hidden lg:block',
-          )}
-        >
-          <DrillArena
-            key={`${activeRepertoire.id}-${drillSessionKey}`}
-            repertoire={activeRepertoire}
-            nodes={customDrillNodes}
-            onCardUpdate={handleCardUpdate}
-          />
-        </div>
+        {workspaceView === 'personal' || mobileTab === 'personal' ? (
+          <div className="min-w-0 flex-1">
+            <PersonalBookStudio
+              activeRepertoire={activeRepertoire}
+              onInjectAndDrill={handleInjectAndDrill}
+            />
+          </div>
+        ) : (
+          <>
+            {/* Left/Primary Pane: DrillArena */}
+            <div
+              className={clsx(
+                'min-w-0 flex-1',
+                mobileTab === 'drill' ? 'block' : 'hidden lg:block',
+              )}
+            >
+              <DrillArena
+                key={`${activeRepertoire.id}-${drillSessionKey}`}
+                repertoire={activeRepertoire}
+                nodes={customDrillNodes}
+                onCardUpdate={handleCardUpdate}
+              />
+            </div>
 
-        {/* Right/Collapsible Sidebar: VariationTree & PGN Import/Export */}
-        <aside
-          aria-label="Repertoire Tree Sidebar"
-          className={clsx(
-            'w-full px-3 lg:w-[440px] lg:shrink-0 lg:px-0 xl:w-[500px]',
-            mobileTab === 'tree' ? 'block pt-3' : 'hidden',
-            treeSidebarOpen ? 'lg:block' : 'lg:hidden',
-          )}
-        >
-          <VariationTree
-            repertoire={activeRepertoire}
-            selectedFen={selectedTreeFen}
-            onSelectNode={(fen) => setSelectedTreeFen(fen)}
-            onDrillSubtree={handleDrillSubtree}
-            onRepertoireChange={handleRepertoireChange}
-          />
-        </aside>
+            {/* Right/Collapsible Sidebar: VariationTree & PGN Import/Export */}
+            <aside
+              aria-label="Repertoire Tree Sidebar"
+              className={clsx(
+                'w-full px-3 lg:w-[440px] lg:shrink-0 lg:px-0 xl:w-[500px]',
+                mobileTab === 'tree' ? 'block pt-3' : 'hidden',
+                treeSidebarOpen ? 'lg:block' : 'lg:hidden',
+              )}
+            >
+              <VariationTree
+                repertoire={activeRepertoire}
+                selectedFen={selectedTreeFen}
+                onSelectNode={(fen) => setSelectedTreeFen(fen)}
+                onDrillSubtree={handleDrillSubtree}
+                onRepertoireChange={handleRepertoireChange}
+              />
+            </aside>
+          </>
+        )}
       </main>
 
-      {/* Mobile Bottom Tab Navigation (Drill | Tree | Builder | Sync) */}
+      {/* Mobile Bottom Tab Navigation (Drill | Tree | My Games | Builder | Sync) */}
       <nav
         role="tablist"
         aria-label="Mobile workspace navigation"
         data-testid="mobile-tab-bar"
-        className="fixed inset-x-0 bottom-0 z-30 grid h-14 grid-cols-4 border-t border-white/10 bg-neutral-950/95 px-2 backdrop-blur lg:hidden"
+        className="fixed inset-x-0 bottom-0 z-30 grid h-14 grid-cols-5 border-t border-white/10 bg-neutral-950/95 px-2 backdrop-blur lg:hidden"
       >
         <button
           type="button"
           role="tab"
-          aria-selected={mobileTab === 'drill'}
-          onClick={() => setMobileTab('drill')}
+          aria-selected={mobileTab === 'drill' && workspaceView === 'drill'}
+          onClick={() => {
+            setWorkspaceView('drill');
+            setMobileTab('drill');
+          }}
           className={clsx(
             'flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition',
-            mobileTab === 'drill' ? 'text-violet-300' : 'text-neutral-400 hover:text-neutral-200',
+            mobileTab === 'drill' && workspaceView === 'drill'
+              ? 'text-violet-300'
+              : 'text-neutral-400 hover:text-neutral-200',
           )}
         >
           <Swords className="h-4 w-4" aria-hidden="true" />
@@ -594,18 +715,42 @@ export default function App() {
           role="tab"
           data-testid="variation-tree-tab"
           aria-label="Variation Tree"
-          aria-selected={mobileTab === 'tree'}
+          aria-selected={mobileTab === 'tree' && workspaceView === 'drill'}
           onClick={() => {
+            setWorkspaceView('drill');
             setMobileTab('tree');
             setTreeSidebarOpen(true);
           }}
           className={clsx(
             'flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition',
-            mobileTab === 'tree' ? 'text-violet-300' : 'text-neutral-400 hover:text-neutral-200',
+            mobileTab === 'tree' && workspaceView === 'drill'
+              ? 'text-violet-300'
+              : 'text-neutral-400 hover:text-neutral-200',
           )}
         >
           <GitBranch className="h-4 w-4" aria-hidden="true" />
           <span>Tree</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          data-testid="mobile-personal-tab"
+          aria-label="My Games & Leaks"
+          aria-selected={workspaceView === 'personal' || mobileTab === 'personal'}
+          onClick={() => {
+            setWorkspaceView('personal');
+            setMobileTab('personal');
+          }}
+          className={clsx(
+            'flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition',
+            workspaceView === 'personal' || mobileTab === 'personal'
+              ? 'text-amber-300'
+              : 'text-neutral-400 hover:text-neutral-200',
+          )}
+        >
+          <Flame className="h-4 w-4" aria-hidden="true" />
+          <span>Leaks</span>
         </button>
 
         <button
@@ -647,6 +792,7 @@ export default function App() {
         onComplete={handleBuilderComplete}
         existingRepertoire={activeRepertoire}
         initialFen={selectedTreeFen ?? activeRepertoire.rootFen}
+        personalBooks={personalBooksByColor}
       />
     </div>
   );

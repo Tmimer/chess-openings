@@ -12,16 +12,21 @@
 import { Chess } from 'chess.js';
 import Dexie from 'dexie';
 import { createEmptyCard } from 'ts-fsrs';
+import { computeSharpnessAndCliff } from './personalBookEngine';
 import { normalizeFen, STANDARD_START_FEN } from './pgnCompiler';
 import { fromFsrsCard, toNormalizedFen } from './types';
 import type {
   Color,
   NormalizedFen,
+  PersonalBook,
+  PersonalMoveStat,
   Repertoire,
   RepertoireEdge,
   RepertoireNode,
   VenomConfig,
 } from './types';
+
+export { computeSharpnessAndCliff };
 
 /* -------------------------------------------------------------------------- */
 /* Constants & Explorer API shapes                                            */
@@ -44,6 +49,8 @@ export interface LichessExplorerMove {
   evalLossCp?: number;
   /** Optional Stockfish evaluation in centipawns (White's perspective). */
   evalCp?: number;
+  /** Optional Stockfish MultiPV 3 evaluations (centipawns) after this move. */
+  multiPvEvalsCp?: number[];
 }
 
 /** Raw position response returned by the Lichess Opening Explorer. */
@@ -347,6 +354,18 @@ export interface VenomScoreInput {
   frequency?: number;
   /** Centipawns lost vs. the engine's best move (Stockfish soundness gate). */
   evalLossCp?: number;
+  /** Optional Stockfish MultiPV 3 evaluations after the candidate move for Anti-Dry Cliff scoring. */
+  multiPvEvalsCp?: number[];
+  /** Optional position FEN after the candidate move for pawn symmetry / tension analysis. */
+  fen?: string;
+  /** Optional pre-computed sharpness index (0..100). */
+  sharpnessIndex?: number;
+  /** Optional pre-computed opponent fragility cliff (cp). */
+  opponentCliffCp?: number;
+  /** Optional pre-computed dry-position flag. */
+  isDry?: boolean;
+  /** Optional personal move statistics to bias recommendations away from leaks/dry habits. */
+  personalMoveStat?: PersonalMoveStat;
 }
 
 function clamp01(value: number): number {
@@ -450,6 +469,47 @@ export function computeVenomScore(
     }
   }
 
+  // Apply Anti-Dry Sharpness & Opponent Fragility Cliff adjustment when MultiPV or sharpness data is provided
+  if (
+    moveStats.multiPvEvalsCp !== undefined ||
+    moveStats.sharpnessIndex !== undefined ||
+    moveStats.opponentCliffCp !== undefined ||
+    moveStats.isDry !== undefined
+  ) {
+    const computed =
+      moveStats.multiPvEvalsCp !== undefined
+        ? computeSharpnessAndCliff(
+            moveStats.multiPvEvalsCp,
+            drawRate,
+            moveStats.fen ?? STANDARD_START_FEN,
+          )
+        : undefined;
+    const sharpness = moveStats.sharpnessIndex ?? computed?.sharpnessIndex ?? 50;
+    const cliffCp = moveStats.opponentCliffCp ?? computed?.opponentCliffCp ?? 0;
+    const isDry = moveStats.isDry ?? computed?.isDry ?? false;
+
+    if (config.style !== 'solid') {
+      const cliffBoost = 1 + 0.25 * clamp01(cliffCp / 120) + 0.15 * clamp01(sharpness / 100);
+      rawScore *= cliffBoost;
+      if (isDry) {
+        rawScore *= 0.55;
+      }
+    }
+  }
+
+  // Apply Personal Book Bias when player history is provided
+  if (moveStats.personalMoveStat && moveStats.personalMoveStat.games >= 3) {
+    const pGames = moveStats.personalMoveStat.games;
+    const pWinRate = moveStats.personalMoveStat.wins / pGames;
+    const pDrawRate = moveStats.personalMoveStat.draws / pGames;
+    if (pWinRate < 0.45 || (config.style !== 'solid' && pDrawRate > 0.45)) {
+      // Penalize personal win-rate leaks and dry habits so fresh Venom upgrades rank higher
+      rawScore *= 0.65;
+    } else if (pWinRate >= 0.55) {
+      rawScore *= 1.1;
+    }
+  }
+
   return Math.max(0.01, Number(rawScore.toFixed(4)));
 }
 
@@ -533,6 +593,8 @@ export interface AutoBuildBranchOptions {
     uci: string,
     move: LichessExplorerMove,
   ) => Promise<number | undefined> | number | undefined;
+  /** Optional PersonalBook to bias candidate ranking and opponent coverage using the player's own game history. */
+  personalBook?: PersonalBook;
   /** Custom Lichess Explorer request queue (defaults to `defaultExplorerQueue`). */
   queue?: LichessExplorerQueue;
   /** AbortSignal to cancel in-flight crawling. */
@@ -671,6 +733,7 @@ export async function rankUserNodeCandidates(
   response: LichessExplorerResponse,
   config: VenomConfig,
   evaluateMoveDropCp?: AutoBuildBranchOptions['evaluateMoveDropCp'],
+  personalBook?: PersonalBook,
 ): Promise<RepertoireEdge[]> {
   const totalFromMoves = response.moves.reduce(
     (sum, m) => sum + (m.white ?? 0) + (m.draws ?? 0) + (m.black ?? 0),
@@ -682,6 +745,7 @@ export async function rankUserNodeCandidates(
   );
   if (totalPositionGames <= 0) return [];
 
+  const personalNode = personalBook?.nodes[fenBefore];
   const scoredEdges: RepertoireEdge[] = [];
 
   for (const raw of response.moves) {
@@ -701,9 +765,18 @@ export async function rankUserNodeCandidates(
         ? await evaluateMoveDropCp(fenBefore, resolved.uci, raw)
         : undefined;
     const evalLossCp = explicitDrop ?? raw.evalLossCp ?? 0;
+    const personalMoveStat = personalNode?.playerMoves[resolved.uci];
 
     const venomScore = computeVenomScore(
-      { winRate, drawRate, pickRate, evalLossCp },
+      {
+        winRate,
+        drawRate,
+        pickRate,
+        evalLossCp,
+        multiPvEvalsCp: raw.multiPvEvalsCp,
+        fen: resolved.nextFen,
+        personalMoveStat,
+      },
       config,
       evalLossCp,
     );
@@ -830,6 +903,7 @@ export async function autoBuildRepertoireBranch(
         response,
         opts.config,
         opts.evaluateMoveDropCp,
+        opts.personalBook,
       );
       if (!capturedTopCandidates) {
         topCandidates = ranked.slice(0, cyborgTopN);

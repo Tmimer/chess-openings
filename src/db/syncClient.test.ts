@@ -2,20 +2,25 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Rating, fsrs } from 'ts-fsrs';
 import { gradeAttempt } from '../core/drillEngine';
 import { compilePgnToRepertoire } from '../core/pgnCompiler';
-import type { Repertoire, SyncPayload } from '../core/types';
+import type { PersonalBook, Repertoire, SyncPayload } from '../core/types';
+import { STANDARD_START_FEN, normalizeFen } from '../core/pgnCompiler';
 import {
   LAST_SYNCED_AT_KEY,
   clearExplorerCache,
   db,
+  deletePersonalBook,
   deleteRepertoire,
   ensureSeedRepertoiresLoaded,
   exportBackupJson,
+  getAllPersonalBooks,
   getAllRepertoires,
   getCachedExplorerEntry,
   getLastSyncedAt,
+  getPersonalBook,
   getRepertoireById,
   importBackupJson,
   putCachedExplorerEntry,
+  savePersonalBook,
   saveRepertoire,
   syncWithServer,
 } from './index';
@@ -24,8 +29,68 @@ describe('Dexie persistence, seed loading, backup, and syncClient', () => {
   beforeEach(async () => {
     await db.repertoires.clear();
     await db.explorerCache.clear();
+    await db.personalBooks.clear();
     localStorage.clear();
     vi.restoreAllMocks();
+  });
+
+  it('persists and queries PersonalBooks (including sealedArchiveMonths and nodes)', async () => {
+    const rootFen = normalizeFen(STANDARD_START_FEN);
+    const e4Fen = normalizeFen('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1');
+    const book: PersonalBook = {
+      id: 'chesscom:hikaru:w',
+      username: 'Hikaru',
+      platform: 'chesscom',
+      color: 'w',
+      totalGamesIndexed: 142,
+      sealedArchiveMonths: ['2026/08', '2026/09'],
+      lastSyncedTimestampMs: 1790000000000,
+      nodes: {
+        [rootFen]: {
+          fen: rootFen,
+          turn: 'w',
+          totalGames: 142,
+          wins: 90,
+          draws: 22,
+          losses: 30,
+          playerMoves: {
+            e2e4: {
+              uci: 'e2e4',
+              san: 'e4',
+              nextFen: e4Fen,
+              games: 100,
+              wins: 66,
+              draws: 14,
+              losses: 20,
+              lastPlayedMs: 1790000000000,
+              avgOpponentRating: 2150,
+            },
+          },
+          opponentMoves: {},
+        },
+      },
+    };
+
+    await savePersonalBook(book);
+
+    const byId = await getPersonalBook('chesscom:hikaru:w');
+    expect(byId?.totalGamesIndexed).toBe(142);
+    expect(byId?.sealedArchiveMonths).toEqual(['2026/08', '2026/09']);
+    expect(byId?.nodes[rootFen]?.playerMoves.e2e4?.san).toBe('e4');
+
+    const byTupleCaseInsensitive = await getPersonalBook('chesscom', 'hikaru', 'w');
+    expect(byTupleCaseInsensitive?.id).toBe('chesscom:hikaru:w');
+
+    const byQuery = await getPersonalBook({
+      platform: 'chesscom',
+      username: 'HIKARU',
+      color: 'w',
+    });
+    expect(byQuery?.id).toBe('chesscom:hikaru:w');
+
+    expect(await getAllPersonalBooks()).toHaveLength(1);
+    await deletePersonalBook('chesscom:hikaru:w');
+    expect(await getPersonalBook('chesscom:hikaru:w')).toBeUndefined();
   });
 
   it('performs CRUD operations on repertoires and explorerCache', async () => {
@@ -232,5 +297,71 @@ describe('Dexie persistence, seed loading, backup, and syncClient', () => {
     await expect(syncWithServer('http://localhost:8000')).rejects.toThrow(/Sync failed with HTTP 500/);
     expect(await getAllRepertoires()).toEqual([localRep]);
     expect(getLastSyncedAt()).toBeNull();
+  });
+
+  it('syncWithServer syncs personalBooks, merges sealedArchiveMonths, and keeps higher totalGamesIndexed', async () => {
+    const rootFen = normalizeFen(STANDARD_START_FEN);
+    const localBook: PersonalBook = {
+      id: 'chesscom:hikaru:w',
+      username: 'Hikaru',
+      platform: 'chesscom',
+      color: 'w',
+      totalGamesIndexed: 180,
+      sealedArchiveMonths: ['2025/01', '2025/02'],
+      lastSyncedTimestampMs: 1_700_000_000_000,
+      nodes: {},
+    };
+    const remoteBook: PersonalBook = {
+      id: 'chesscom:hikaru:w',
+      username: 'Hikaru',
+      platform: 'chesscom',
+      color: 'w',
+      totalGamesIndexed: 410,
+      sealedArchiveMonths: ['2025/02', '2025/03'],
+      lastSyncedTimestampMs: 1_750_000_000_000,
+      nodes: {
+        [rootFen]: {
+          fen: rootFen,
+          turn: 'w',
+          totalGames: 410,
+          wins: 250,
+          draws: 60,
+          losses: 100,
+          playerMoves: {},
+          opponentMoves: {},
+        },
+      },
+    };
+
+    await savePersonalBook(localBook);
+
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const sent = JSON.parse(String(init?.body)) as SyncPayload;
+      expect(sent.personalBooks).toHaveLength(1);
+      expect(sent.personalBooks?.[0]?.totalGamesIndexed).toBe(180);
+
+      const responsePayload: SyncPayload = {
+        repertoires: [],
+        personalBooks: [remoteBook],
+        syncedAt: 1_800_000_000_000,
+      };
+      return new Response(JSON.stringify(responsePayload), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const result = await syncWithServer('http://localhost:8000', { fetchFn: fetchMock });
+    expect(result.personalBooks).toHaveLength(1);
+    expect(result.personalBooks?.[0]?.totalGamesIndexed).toBe(410);
+    expect(result.personalBooks?.[0]?.sealedArchiveMonths).toEqual([
+      '2025/01',
+      '2025/02',
+      '2025/03',
+    ]);
+
+    const persisted = await getPersonalBook('chesscom:hikaru:w');
+    expect(persisted?.totalGamesIndexed).toBe(410);
+    expect(persisted?.sealedArchiveMonths).toEqual(['2025/01', '2025/02', '2025/03']);
   });
 });

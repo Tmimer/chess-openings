@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
-from main import canon, merge_cards, merge_edges, merge_payloads
+from main import canon, merge_cards, merge_edges, merge_payloads, merge_personal_books
 
 FEN_A = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -"
 FEN_B = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq -"
@@ -60,8 +60,33 @@ def rep(rid="r1", nodes=None, updated=1000, name="Rep", color="w") -> dict:
     }
 
 
-def payload(*reps) -> dict:
-    return {"repertoires": list(reps)}
+def payload(*reps, personal_books=None) -> dict:
+    out = {"repertoires": list(reps)}
+    if personal_books is not None:
+        out["personalBooks"] = list(personal_books)
+    return out
+
+
+def pbook(
+    pbid="chesscom:hikaru:w",
+    username="Hikaru",
+    platform="chesscom",
+    color="w",
+    total_games=100,
+    sealed=None,
+    last_synced=1_000,
+    nodes=None,
+) -> dict:
+    return {
+        "id": pbid,
+        "username": username,
+        "platform": platform,
+        "color": color,
+        "totalGamesIndexed": total_games,
+        "sealedArchiveMonths": list(sealed or []),
+        "lastSyncedTimestampMs": last_synced,
+        "nodes": nodes or {},
+    }
 
 
 # ------------------------------ merge logic ------------------------------ #
@@ -129,11 +154,44 @@ def test_repertoire_metadata_from_newer_updated_at():
 
 
 def _samples():
-    p1 = payload(rep(nodes={FEN_A: node(FEN_A, [edge("e7e5", gameCount=1, nags=[1])], card(FEN_A, 10))}, updated=1, name="p1"))
-    p2 = payload(rep(nodes={FEN_A: node(FEN_A, [edge("e7e5", gameCount=9, comment="c"), edge("c7c5")], card(FEN_A, 20)),
-                            FEN_C: node(FEN_C, turn="b")}, updated=2, name="p2"), rep("z"))
-    p3 = payload(rep(nodes={FEN_A: node(FEN_A, [edge("e7e5", gameCount=9, winRate=0.4, comment="b")], card(FEN_A, 20, stability=5.0))}, updated=2, name="p3"))
+    p1 = payload(
+        rep(nodes={FEN_A: node(FEN_A, [edge("e7e5", gameCount=1, nags=[1])], card(FEN_A, 10))}, updated=1, name="p1"),
+        personal_books=[pbook(total_games=40, sealed=["2025/01"], last_synced=100)],
+    )
+    p2 = payload(
+        rep(nodes={FEN_A: node(FEN_A, [edge("e7e5", gameCount=9, comment="c"), edge("c7c5")], card(FEN_A, 20)),
+                   FEN_C: node(FEN_C, turn="b")}, updated=2, name="p2"),
+        rep("z"),
+        personal_books=[
+            pbook(total_games=120, sealed=["2025/02", "2025/03"], last_synced=300),
+            pbook("lichess:drnykterstein:b", username="DrNykterstein", platform="lichess", color="b", total_games=55),
+        ],
+    )
+    p3 = payload(
+        rep(nodes={FEN_A: node(FEN_A, [edge("e7e5", gameCount=9, winRate=0.4, comment="b")], card(FEN_A, 20, stability=5.0))}, updated=2, name="p3"),
+        personal_books=[pbook(total_games=120, sealed=["2025/01", "2025/04"], last_synced=250)],
+    )
     return p1, p2, p3
+
+
+def test_personal_books_merge_sealed_months_and_pick_higher_games():
+    pc = pbook(
+        total_games=320,
+        sealed=["2025/01", "2025/02"],
+        last_synced=1_000,
+        nodes={FEN_A: {"fen": FEN_A, "turn": "w", "totalGames": 320, "wins": 200, "draws": 50, "losses": 70, "playerMoves": {}, "opponentMoves": {}}},
+    )
+    phone = pbook(
+        total_games=180,
+        sealed=["2025/02", "2025/03"],
+        last_synced=2_000,
+        nodes={FEN_A: {"fen": FEN_A, "turn": "w", "totalGames": 180, "wins": 100, "draws": 30, "losses": 50, "playerMoves": {}, "opponentMoves": {}}},
+    )
+    for x, y in ((pc, phone), (phone, pc)):
+        merged = merge_personal_books(x, y)
+        assert merged["totalGamesIndexed"] == 320
+        assert merged["sealedArchiveMonths"] == ["2025/01", "2025/02", "2025/03"]
+        assert merged["nodes"][FEN_A]["totalGames"] == 320
 
 
 def test_commutative_idempotent_associative():
@@ -170,7 +228,43 @@ def test_get_empty_db(client):
     r = client.get("/api/sync")
     assert r.status_code == 200
     body = r.json()
-    assert body["repertoires"] == [] and body["syncedAt"] > 0
+    assert body["repertoires"] == [] and body["personalBooks"] == [] and body["syncedAt"] > 0
+
+
+def test_personal_books_api_sync_round_trip(client):
+    pc_payload = {
+        "repertoires": [rep("r1")],
+        "personalBooks": [
+            pbook(
+                pbid="chesscom:hikaru:w",
+                total_games=450,
+                sealed=["2025/01", "2025/02"],
+                last_synced=1_500,
+            )
+        ],
+        "syncedAt": 1,
+    }
+    phone_payload = {
+        "repertoires": [rep("r1")],
+        "personalBooks": [
+            pbook(
+                pbid="chesscom:hikaru:w",
+                total_games=210,
+                sealed=["2025/02", "2025/03"],
+                last_synced=2_000,
+            )
+        ],
+        "syncedAt": 2,
+    }
+    client.post("/api/sync", json=pc_payload)
+    merged = client.post("/api/sync", json=phone_payload).json()
+    assert len(merged["personalBooks"]) == 1
+    pb = merged["personalBooks"][0]
+    assert pb["id"] == "chesscom:hikaru:w"
+    assert pb["totalGamesIndexed"] == 450
+    assert pb["sealedArchiveMonths"] == ["2025/01", "2025/02", "2025/03"]
+    got = client.get("/api/sync").json()
+    assert got["personalBooks"] == merged["personalBooks"]
 
 
 def test_post_then_get_round_trip_preserves_extra_fields(client):

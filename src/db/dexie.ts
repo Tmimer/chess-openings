@@ -1,12 +1,13 @@
 /**
  * Dexie IndexedDB persistence layer for VenomRep.
  *
- * Stores user repertoires (`repertoires`, keyed by `id`) and Lichess Explorer
- * responses (`explorerCache`, keyed by normalized request cache key).
+ * Stores user repertoires (`repertoires`, keyed by `id`), Lichess Explorer
+ * responses (`explorerCache`, keyed by normalized request cache key), and
+ * indexed lifetime personal game books (`personalBooks`, keyed by `id`).
  */
 import Dexie, { type EntityTable } from 'dexie';
 import type { LichessExplorerResponse } from '../core/lichessAutoBuilder';
-import type { Repertoire } from '../core/types';
+import type { Color, PersonalBook, Repertoire } from '../core/types';
 import { createSeedRepertoires } from '../seeds';
 
 export interface ExplorerCacheEntry {
@@ -18,12 +19,18 @@ export interface ExplorerCacheEntry {
 export class VenomRepDB extends Dexie {
   repertoires!: EntityTable<Repertoire, 'id'>;
   explorerCache!: EntityTable<ExplorerCacheEntry, 'key'>;
+  personalBooks!: EntityTable<PersonalBook, 'id'>;
 
   constructor(name = 'VenomRepDB') {
     super(name);
     this.version(1).stores({
       repertoires: 'id, name, color, updatedAt',
       explorerCache: 'key, cachedAt',
+    });
+    this.version(2).stores({
+      repertoires: 'id, name, color, updatedAt',
+      explorerCache: 'key, cachedAt',
+      personalBooks: 'id, username, platform, color, [platform+username+color]',
     });
   }
 }
@@ -98,4 +105,119 @@ export async function putCachedExplorerEntry(
 /** Clear all cached Lichess Explorer entries. */
 export async function clearExplorerCache(database: VenomRepDB = db): Promise<void> {
   await database.explorerCache.clear();
+}
+
+export interface PersonalBookQuery {
+  id?: string;
+  username?: string;
+  platform?: PersonalBook['platform'];
+  color?: Color;
+}
+
+/**
+ * Retrieve a persisted PersonalBook by `id`, `{ id | platform, username, color }`,
+ * or `(platform, username, color)`. Username lookups match case-insensitively.
+ */
+export async function getPersonalBook(
+  id: string,
+  database?: VenomRepDB,
+): Promise<PersonalBook | undefined>;
+export async function getPersonalBook(
+  query: PersonalBookQuery,
+  database?: VenomRepDB,
+): Promise<PersonalBook | undefined>;
+export async function getPersonalBook(
+  platform: PersonalBook['platform'],
+  username: string,
+  color: Color,
+  database?: VenomRepDB,
+): Promise<PersonalBook | undefined>;
+export async function getPersonalBook(
+  idOrQueryOrPlatform: string | PersonalBookQuery,
+  usernameOrDb?: string | VenomRepDB,
+  color?: Color,
+  database: VenomRepDB = db,
+): Promise<PersonalBook | undefined> {
+  if (
+    typeof idOrQueryOrPlatform === 'string' &&
+    typeof usernameOrDb === 'string' &&
+    color !== undefined
+  ) {
+    return lookupPersonalBookByTuple(idOrQueryOrPlatform as PersonalBook['platform'], usernameOrDb, color, database);
+  }
+
+  if (typeof idOrQueryOrPlatform === 'string') {
+    const targetDb = typeof usernameOrDb === 'object' ? usernameOrDb : db;
+    return targetDb.personalBooks.get(idOrQueryOrPlatform);
+  }
+
+  const targetDb = typeof usernameOrDb === 'object' ? usernameOrDb : db;
+  if (idOrQueryOrPlatform.id) {
+    const byId = await targetDb.personalBooks.get(idOrQueryOrPlatform.id);
+    if (byId) return byId;
+  }
+  if (idOrQueryOrPlatform.platform && idOrQueryOrPlatform.username && idOrQueryOrPlatform.color) {
+    return lookupPersonalBookByTuple(
+      idOrQueryOrPlatform.platform,
+      idOrQueryOrPlatform.username,
+      idOrQueryOrPlatform.color,
+      targetDb,
+    );
+  }
+  return undefined;
+}
+
+async function lookupPersonalBookByTuple(
+  platform: PersonalBook['platform'],
+  username: string,
+  color: Color,
+  database: VenomRepDB,
+): Promise<PersonalBook | undefined> {
+  const trimmed = username.trim();
+  if (!trimmed) return undefined;
+
+  const exact = await database.personalBooks
+    .where('[platform+username+color]')
+    .equals([platform, trimmed, color])
+    .first();
+  if (exact) return exact;
+
+  const lowered = trimmed.toLowerCase();
+  if (lowered !== trimmed) {
+    const lowerExact = await database.personalBooks
+      .where('[platform+username+color]')
+      .equals([platform, lowered, color])
+      .first();
+    if (lowerExact) return lowerExact;
+  }
+
+  const candidates = await database.personalBooks
+    .where('platform')
+    .equals(platform)
+    .filter((entry) => entry.color === color && entry.username.trim().toLowerCase() === lowered)
+    .toArray();
+  return candidates[0];
+}
+
+/** Insert or update a PersonalBook (preserving `sealedArchiveMonths` and indexed nodes). */
+export async function savePersonalBook(
+  book: PersonalBook,
+  database: VenomRepDB = db,
+): Promise<void> {
+  await database.personalBooks.put(book);
+}
+
+/** Fetch all persisted PersonalBooks. */
+export async function getAllPersonalBooks(
+  database: VenomRepDB = db,
+): Promise<PersonalBook[]> {
+  return database.personalBooks.toArray();
+}
+
+/** Delete a persisted PersonalBook by `id`. */
+export async function deletePersonalBook(
+  id: string,
+  database: VenomRepDB = db,
+): Promise<void> {
+  await database.personalBooks.delete(id);
 }

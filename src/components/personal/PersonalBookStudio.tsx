@@ -1,0 +1,1563 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Chess } from 'chess.js';
+import clsx from 'clsx';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowLeft,
+  ChevronRight,
+  Database,
+  DownloadCloud,
+  Eye,
+  Flame,
+  Loader2,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Sparkles,
+  Swords,
+  Target,
+  TrendingUp,
+} from 'lucide-react';
+import { ChessgroundBoard } from '../board/ChessgroundBoard';
+import type { DrawShape } from 'chessground/draw';
+import { uciToArrow } from '../board/shapes';
+import { legalDests, toFullFen, turnOf } from '../board/chessUtils';
+import {
+  DEFAULT_VENOM_CONFIG,
+  cloneRepertoire,
+  ensureNodeOnRepertoire,
+  finalizeRepertoireCards,
+  upsertEdgeOnNode,
+} from '../builder/builderUtils';
+import {
+  LichessExplorerQueue,
+  computeVenomScore,
+  defaultExplorerQueue,
+  type LichessExplorerMove,
+  type LichessExplorerResponse,
+} from '../../core/lichessAutoBuilder';
+import { STANDARD_START_FEN, normalizeFen } from '../../core/pgnCompiler';
+import {
+  createEmptyPersonalBook,
+  scanPersonalBookForVenomTasks,
+  streamChessComArchives,
+  streamLichessPersonalGames,
+  type DualPersonalBooks,
+  type IndexingProgress,
+} from '../../core/personalBookEngine';
+import { StockfishUciBridge, getDefaultStockfishBridge } from '../../core/stockfishDiffEngine';
+import type {
+  Color,
+  NormalizedFen,
+  PersonalBook,
+  PersonalMoveStat,
+  PersonalNode,
+  Repertoire,
+  RepertoireInsightTask,
+  RepertoireNode,
+  VenomConfig,
+} from '../../core/types';
+import { VenomRepDB, db, getAllPersonalBooks, getPersonalBook, savePersonalBook } from '../../db';
+
+export type TimeControlOption = 'bullet' | 'blitz' | 'rapid';
+export type TaskFilter = 'all' | RepertoireInsightTask['type'];
+
+const TIME_CONTROL_LABELS: ReadonlyArray<{ id: TimeControlOption; label: string }> = [
+  { id: 'bullet', label: 'Bullet' },
+  { id: 'blitz', label: 'Blitz' },
+  { id: 'rapid', label: 'Rapid' },
+];
+
+const TASK_FILTERS: ReadonlyArray<{ id: TaskFilter; label: string }> = [
+  { id: 'all', label: 'All Tasks' },
+  { id: 'win-rate-leak', label: 'Win-Rate Leaks' },
+  { id: 'dry-habit-upgrade', label: 'Replace Dry Moves' },
+  { id: 'unpunished-opponent-mistake', label: 'Missed Punishments' },
+];
+
+export interface PersonalBookStudioProps {
+  /** Active repertoire into which Venom sidelines & continuations are injected. */
+  activeRepertoire: Repertoire;
+  /** Invoked after injecting a recommended branch + Stockfish continuation to start drilling. */
+  onInjectAndDrill: (
+    updatedRepertoire: Repertoire,
+    drillNodes: RepertoireNode[],
+    focusFen: NormalizedFen,
+  ) => void | Promise<void>;
+  /** Optional Dexie DB instance override (defaults to singleton `db`). */
+  database?: VenomRepDB;
+  /** Optional Lichess Explorer serialized queue override. */
+  explorerQueue?: LichessExplorerQueue;
+  /** Optional Stockfish UCI bridge override. */
+  stockfishBridge?: StockfishUciBridge;
+  /** Optional custom/mock Chess.com archive streamer. */
+  streamChessComFn?: typeof streamChessComArchives;
+  /** Optional custom/mock Lichess NDJSON streamer. */
+  streamLichessFn?: typeof streamLichessPersonalGames;
+  /** Optional custom/mock insight task scanner. */
+  scanTasksFn?: typeof scanPersonalBookForVenomTasks;
+  /** Optional Venom scoring/building configuration override. */
+  venomConfig?: VenomConfig;
+  /** Optional fetch implementation for HTTP streaming calls. */
+  fetchFn?: typeof fetch;
+  /** Optional clock provider for deterministic tests. */
+  now?: () => number;
+}
+
+interface HistoryStep {
+  fen: NormalizedFen;
+  san: string;
+  uci: string;
+}
+
+interface MergedExplorerRow {
+  uci: string;
+  san: string;
+  nextFen?: NormalizedFen;
+  isUserTurn: boolean;
+  personal?: PersonalMoveStat;
+  lichess?: LichessExplorerMove;
+  lichessGames: number;
+  lichessWinPct: number | null;
+  lichessDrawPct: number | null;
+  lichessLossPct: number | null;
+  venomScore: number | null;
+}
+
+const ROOT_NORMALIZED_FEN: NormalizedFen = normalizeFen(STANDARD_START_FEN);
+
+function isDualBooks(res: PersonalBook | DualPersonalBooks): res is DualPersonalBooks {
+  return !('nodes' in res);
+}
+
+function extractBookForColor(
+  res: PersonalBook | DualPersonalBooks,
+  color: Color,
+  fallback: PersonalBook,
+): PersonalBook {
+  if (!isDualBooks(res)) return res;
+  return (color === 'w' ? res.white : res.black) ?? fallback;
+}
+
+function mergeMoveStatRecord(
+  target: Record<string, PersonalMoveStat>,
+  source: Record<string, PersonalMoveStat>,
+): void {
+  for (const [uci, stat] of Object.entries(source)) {
+    const existing = target[uci];
+    if (!existing) {
+      target[uci] = { ...stat };
+    } else {
+      const totalGames = existing.games + stat.games;
+      const weightedRating =
+        totalGames > 0
+          ? Math.round(
+              (existing.avgOpponentRating * existing.games +
+                stat.avgOpponentRating * stat.games) /
+                totalGames,
+            )
+          : existing.avgOpponentRating;
+      target[uci] = {
+        ...existing,
+        games: totalGames,
+        wins: existing.wins + stat.wins,
+        draws: existing.draws + stat.draws,
+        losses: existing.losses + stat.losses,
+        lastPlayedMs: Math.max(existing.lastPlayedMs, stat.lastPlayedMs),
+        avgOpponentRating: weightedRating,
+      };
+    }
+  }
+}
+
+function mergePersonalBooksForView(
+  books: PersonalBook[],
+  color: Color,
+): PersonalBook | null {
+  if (books.length === 0) return null;
+  if (books.length === 1) return books[0]!;
+
+  const mergedNodes: Record<NormalizedFen, PersonalNode> = {};
+  const sealedSet = new Set<string>();
+  let totalGamesIndexed = 0;
+  let lastSyncedTimestampMs = 0;
+
+  for (const book of books) {
+    totalGamesIndexed += book.totalGamesIndexed;
+    lastSyncedTimestampMs = Math.max(lastSyncedTimestampMs, book.lastSyncedTimestampMs);
+    for (const month of book.sealedArchiveMonths) {
+      sealedSet.add(month);
+    }
+
+    for (const [fenKey, node] of Object.entries(book.nodes) as Array<
+      [NormalizedFen, PersonalNode]
+    >) {
+      const existing = mergedNodes[fenKey];
+      if (!existing) {
+        const playerMoves: Record<string, PersonalMoveStat> = {};
+        const opponentMoves: Record<string, PersonalMoveStat> = {};
+        mergeMoveStatRecord(playerMoves, node.playerMoves);
+        mergeMoveStatRecord(opponentMoves, node.opponentMoves);
+        mergedNodes[fenKey] = {
+          fen: node.fen,
+          turn: node.turn,
+          totalGames: node.totalGames,
+          wins: node.wins,
+          draws: node.draws,
+          losses: node.losses,
+          playerMoves,
+          opponentMoves,
+        };
+      } else {
+        existing.totalGames += node.totalGames;
+        existing.wins += node.wins;
+        existing.draws += node.draws;
+        existing.losses += node.losses;
+        mergeMoveStatRecord(existing.playerMoves, node.playerMoves);
+        mergeMoveStatRecord(existing.opponentMoves, node.opponentMoves);
+      }
+    }
+  }
+
+  return {
+    id: `merged:${books.map((b) => b.id).join('+')}`,
+    username: books.map((b) => b.username).join(' + '),
+    platform: books[0]!.platform,
+    color,
+    totalGamesIndexed,
+    sealedArchiveMonths: Array.from(sealedSet),
+    lastSyncedTimestampMs,
+    nodes: mergedNodes,
+  };
+}
+
+function computeNextFen(fen: NormalizedFen, uci: string): NormalizedFen | undefined {
+  try {
+    const chess = new Chess(toFullFen(fen));
+    const from = uci.slice(0, 2);
+    const to = uci.slice(2, 4);
+    const promotion = uci.length > 4 ? (uci[4] as 'q' | 'r' | 'b' | 'n') : undefined;
+    const move = chess.move({ from, to, promotion });
+    return move ? normalizeFen(chess.fen()) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function formatLineFromHistory(moves: string[]): string {
+  if (moves.length === 0) return 'Starting position';
+  const parts: string[] = [];
+  for (let i = 0; i < moves.length; i += 2) {
+    const moveNum = Math.floor(i / 2) + 1;
+    const white = moves[i];
+    const black = moves[i + 1];
+    parts.push(black ? `${moveNum}. ${white} ${black}` : `${moveNum}. ${white}`);
+  }
+  return parts.join(' ');
+}
+
+function computePct(part: number, total: number): number {
+  if (total <= 0) return 0;
+  return Math.round((part / total) * 100);
+}
+
+function makeFilteredFetchFn(
+  baseFetch: typeof fetch,
+  selectedSpeeds: TimeControlOption[],
+  onArchiveMonth: (monthLabel: string) => void,
+): typeof fetch {
+  const allowed = new Set<string>(selectedSpeeds);
+  const filterBySpeed = selectedSpeeds.length < TIME_CONTROL_LABELS.length;
+
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const rawUrl =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+
+    const chessComArchiveMatch = /\/games\/(\d{4})\/(\d{2})$/.exec(rawUrl);
+    if (chessComArchiveMatch) {
+      onArchiveMonth(`${chessComArchiveMatch[1]}/${chessComArchiveMatch[2]}`);
+    } else if (rawUrl.includes('lichess.org/api/games/user/')) {
+      onArchiveMonth('Lichess NDJSON');
+    }
+
+    let requestUrl = rawUrl;
+    if (filterBySpeed && rawUrl.includes('lichess.org/api/games/user/')) {
+      const sep = rawUrl.includes('?') ? '&' : '?';
+      if (!rawUrl.includes('perfType=')) {
+        requestUrl = `${rawUrl}${sep}perfType=${selectedSpeeds.join(',')}`;
+      }
+    }
+
+    const res = await baseFetch(requestUrl === rawUrl ? input : requestUrl, init);
+    if (!filterBySpeed || !res.ok) return res;
+
+    if (chessComArchiveMatch && typeof res.json === 'function') {
+      try {
+        const data = (await res.clone().json()) as {
+          games?: Array<{ time_class?: string }>;
+        };
+        if (Array.isArray(data.games)) {
+          const filtered = data.games.filter(
+            (g) => !g.time_class || allowed.has(g.time_class.toLowerCase()),
+          );
+          return new Response(JSON.stringify({ ...data, games: filtered }), {
+            status: res.status,
+            statusText: res.statusText,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+      } catch {
+        return res;
+      }
+    }
+
+    return res;
+  };
+}
+
+export function PersonalBookStudio({
+  activeRepertoire,
+  onInjectAndDrill,
+  database = db,
+  explorerQueue = defaultExplorerQueue,
+  stockfishBridge,
+  streamChessComFn = streamChessComArchives,
+  streamLichessFn = streamLichessPersonalGames,
+  scanTasksFn = scanPersonalBookForVenomTasks,
+  venomConfig = DEFAULT_VENOM_CONFIG,
+  fetchFn = globalThis.fetch.bind(globalThis),
+  now = () => Date.now(),
+}: PersonalBookStudioProps): React.ReactElement {
+  const [chessComUsername, setChessComUsername] = useState<string>('');
+  const [lichessUsername, setLichessUsername] = useState<string>('');
+  const [color, setColor] = useState<Color>(activeRepertoire.color);
+  const [selectedSpeeds, setSelectedSpeeds] = useState<TimeControlOption[]>([
+    'bullet',
+    'blitz',
+    'rapid',
+  ]);
+
+  const [personalBook, setPersonalBook] = useState<PersonalBook | null>(null);
+  const [streaming, setStreaming] = useState<boolean>(false);
+  const [progress, setProgress] = useState<IndexingProgress | null>(null);
+  const [currentArchiveLabel, setCurrentArchiveLabel] = useState<string>('');
+  const [cachedMonthsCount, setCachedMonthsCount] = useState<number>(0);
+  const [streamError, setStreamError] = useState<string | null>(null);
+
+  const [scanningTasks, setScanningTasks] = useState<boolean>(false);
+  const [tasks, setTasks] = useState<RepertoireInsightTask[]>([]);
+  const [taskFilter, setTaskFilter] = useState<TaskFilter>('all');
+  const [injectingTaskId, setInjectingTaskId] = useState<string | null>(null);
+
+  const [history, setHistory] = useState<HistoryStep[]>([]);
+  const [explorerFen, setExplorerFen] = useState<NormalizedFen>(ROOT_NORMALIZED_FEN);
+  const [previewTask, setPreviewTask] = useState<RepertoireInsightTask | null>(null);
+  const [hoveredMoveUci, setHoveredMoveUci] = useState<string | null>(null);
+  const [explorerState, setExplorerState] = useState<{
+    fen: NormalizedFen | null;
+    resp: LichessExplorerResponse | null;
+  }>({ fen: null, resp: null });
+
+  const explorerLoading = explorerState.fen !== explorerFen;
+  const explorerResp = explorerState.fen === explorerFen ? explorerState.resp : null;
+
+  const effectiveBridge = useMemo(
+    () => stockfishBridge ?? getDefaultStockfishBridge(),
+    [stockfishBridge],
+  );
+
+  // Restore last synced accounts cleanly on mount.
+  useEffect(() => {
+    let cancelled = false;
+    void getAllPersonalBooks(database).then((books) => {
+      if (cancelled || books.length === 0) return;
+      const latestChessCom = books.find((b) => b.platform === 'chesscom');
+      const latestLichess = books.find((b) => b.platform === 'lichess');
+      setChessComUsername((prev) => prev || latestChessCom?.username || '');
+      setLichessUsername((prev) => prev || latestLichess?.username || '');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [database]);
+
+  // Helper to run the Personal-Biased Venom Scanner against a PersonalBook.
+  const runTaskScan = useCallback(
+    async (bookToScan: PersonalBook) => {
+      setScanningTasks(true);
+      try {
+        const found = await scanTasksFn(
+          bookToScan,
+          async (fen: NormalizedFen) =>
+            explorerQueue.enqueue({
+              fen,
+              ratings: [2000, 2200],
+              speeds: selectedSpeeds,
+            }),
+          async (fen: NormalizedFen | string) => {
+            const result = await effectiveBridge.evaluatePosition(toFullFen(String(fen)), {
+              depth: 8,
+              multiPv: 3,
+            });
+            const multiPvScores =
+              result.lines && result.lines.length > 0
+                ? result.lines.map((l) => l.scoreCp)
+                : [result.scoreCp];
+            return {
+              multiPvEvalsCp: multiPvScores,
+              evalCp: result.scoreCp,
+              bestMoveUci: result.bestMoveUci,
+            };
+          },
+          venomConfig,
+        );
+        setTasks(found);
+      } catch (err) {
+        setStreamError(
+          err instanceof Error ? err.message : 'Failed to scan personal book for Venom tasks.',
+        );
+      } finally {
+        setScanningTasks(false);
+      }
+    },
+    [effectiveBridge, explorerQueue, scanTasksFn, selectedSpeeds, venomConfig],
+  );
+
+  // Auto-load persisted PersonalBook(s) from Dexie when account inputs or color change.
+  useEffect(() => {
+    const trimmedChess = chessComUsername.trim();
+    const trimmedLichess = lichessUsername.trim();
+    if (!trimmedChess && !trimmedLichess) return;
+
+    let cancelled = false;
+    void Promise.all([
+      trimmedChess
+        ? getPersonalBook('chesscom', trimmedChess, color, database)
+        : Promise.resolve(undefined),
+      trimmedLichess
+        ? getPersonalBook('lichess', trimmedLichess, color, database)
+        : Promise.resolve(undefined),
+    ]).then((loaded) => {
+      if (cancelled) return;
+      const present = loaded.filter((b): b is PersonalBook => Boolean(b));
+      const merged = mergePersonalBooksForView(present, color);
+      if (merged) {
+        setPersonalBook(merged);
+        setCachedMonthsCount(merged.sealedArchiveMonths.length);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [chessComUsername, lichessUsername, color, database]);
+
+  // Fetch Lichess 2000-2200 stats whenever Explorer FEN or speed filter changes.
+  useEffect(() => {
+    let cancelled = false;
+    void explorerQueue
+      .enqueue({
+        fen: explorerFen,
+        ratings: [2000, 2200],
+        speeds: selectedSpeeds,
+      })
+      .then((res) => {
+        if (!cancelled) {
+          setExplorerState({ fen: explorerFen, resp: res });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setExplorerState({ fen: explorerFen, resp: null });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [explorerFen, explorerQueue, selectedSpeeds]);
+
+  const toggleSpeed = (speed: TimeControlOption) => {
+    setSelectedSpeeds((prev) => {
+      if (prev.includes(speed)) {
+        return prev.length > 1 ? prev.filter((s) => s !== speed) : prev;
+      }
+      return [...prev, speed];
+    });
+  };
+
+  const handleStreamFullHistory = async () => {
+    const trimmedChess = chessComUsername.trim();
+    const trimmedLichess = lichessUsername.trim();
+    if (!trimmedChess && !trimmedLichess) {
+      setStreamError('Enter a Chess.com or Lichess username before streaming history.');
+      return;
+    }
+
+    setStreamError(null);
+    setStreaming(true);
+    setProgress({ monthsCompleted: 0, totalMonths: 1, gamesIndexed: 0 });
+    setCurrentArchiveLabel(trimmedChess ? 'archive' : 'Lichess NDJSON');
+
+    try {
+      const syncedBooks: PersonalBook[] = [];
+      const wrappedFetch = makeFilteredFetchFn(fetchFn, selectedSpeeds, (label) => {
+        setCurrentArchiveLabel(label);
+      });
+
+      if (trimmedChess) {
+        const existingChess = await getPersonalBook('chesscom', trimmedChess, color, database);
+        const seedBook =
+          existingChess ??
+          createEmptyPersonalBook({
+            username: trimmedChess,
+            platform: 'chesscom',
+            color,
+          });
+        setCachedMonthsCount(seedBook.sealedArchiveMonths.length);
+
+        const res = await streamChessComFn({
+          username: trimmedChess,
+          book: seedBook,
+          fetchFn: wrappedFetch,
+          politeDelayMs: 250,
+          now: new Date(now()),
+          onProgress: (p) => {
+            setProgress(p);
+          },
+        });
+        const updatedChess = extractBookForColor(res, color, seedBook);
+        // Only treat archive months as permanently sealed when indexing all time controls.
+        const bookToSave: PersonalBook =
+          selectedSpeeds.length < TIME_CONTROL_LABELS.length
+            ? {
+                ...updatedChess,
+                sealedArchiveMonths: seedBook.sealedArchiveMonths,
+              }
+            : updatedChess;
+
+        await savePersonalBook(bookToSave, database);
+        syncedBooks.push(bookToSave);
+        setCachedMonthsCount(bookToSave.sealedArchiveMonths.length);
+      }
+
+      if (trimmedLichess) {
+        const existingLichess = await getPersonalBook('lichess', trimmedLichess, color, database);
+        const seedBook =
+          existingLichess ??
+          createEmptyPersonalBook({
+            username: trimmedLichess,
+            platform: 'lichess',
+            color,
+          });
+
+        const res = await streamLichessFn({
+          username: trimmedLichess,
+          book: seedBook,
+          sinceMs: existingLichess?.lastSyncedTimestampMs || undefined,
+          fetchFn: wrappedFetch,
+          onProgress: (p) => {
+            setProgress(p);
+          },
+        });
+        const updatedLichess = extractBookForColor(res, color, seedBook);
+        await savePersonalBook(updatedLichess, database);
+        syncedBooks.push(updatedLichess);
+      }
+
+      const merged = mergePersonalBooksForView(syncedBooks, color);
+      if (merged) {
+        setPersonalBook(merged);
+        setCachedMonthsCount(merged.sealedArchiveMonths.length);
+        await runTaskScan(merged);
+      }
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : 'Failed to stream game history.');
+    } finally {
+      setStreaming(false);
+    }
+  };
+
+  // Current position node inside PersonalBook.
+  const currentPersonalNode: PersonalNode | undefined = useMemo(
+    () => personalBook?.nodes[explorerFen],
+    [personalBook, explorerFen],
+  );
+
+  // Merge Personal moves + Lichess 2000-2200 moves side-by-side for Explorer table.
+  const explorerRows: MergedExplorerRow[] = useMemo(() => {
+    const nodeTurn = turnOf(explorerFen);
+    const isUserTurn = nodeTurn === color;
+    const personalMap: Record<string, PersonalMoveStat> = currentPersonalNode
+      ? isUserTurn
+        ? currentPersonalNode.playerMoves
+        : currentPersonalNode.opponentMoves
+      : {};
+
+    const lichessByUci = new Map<string, LichessExplorerMove>();
+    for (const m of explorerResp?.moves ?? []) {
+      lichessByUci.set(m.uci, m);
+    }
+
+    const totalPosLichessGames =
+      (explorerResp?.white ?? 0) + (explorerResp?.draws ?? 0) + (explorerResp?.black ?? 0);
+
+    const allUcis = new Set<string>([...Object.keys(personalMap), ...lichessByUci.keys()]);
+    const rows: MergedExplorerRow[] = [];
+
+    for (const uci of allUcis) {
+      const pStat = personalMap[uci];
+      const lStat = lichessByUci.get(uci);
+      const san = pStat?.san ?? lStat?.san ?? uci;
+
+      let lGames = 0;
+      let lWinPct: number | null = null;
+      let lDrawPct: number | null = null;
+      let lLossPct: number | null = null;
+      let vScore: number | null = null;
+
+      if (lStat) {
+        lGames = lStat.white + lStat.draws + lStat.black;
+        if (lGames > 0) {
+          const winsForBookColor = color === 'w' ? lStat.white : lStat.black;
+          const lossesForBookColor = color === 'w' ? lStat.black : lStat.white;
+          lWinPct = computePct(winsForBookColor, lGames);
+          lDrawPct = computePct(lStat.draws, lGames);
+          lLossPct = computePct(lossesForBookColor, lGames);
+          const totalPos = totalPosLichessGames > 0 ? totalPosLichessGames : lGames;
+          vScore = computeVenomScore(
+            {
+              winRate: winsForBookColor / lGames,
+              drawRate: lStat.draws / lGames,
+              pickRate: totalPos > 0 ? lGames / totalPos : 0,
+            },
+            venomConfig,
+          );
+        }
+      }
+
+      rows.push({
+        uci,
+        san,
+        nextFen: pStat?.nextFen ?? computeNextFen(explorerFen, uci),
+        isUserTurn,
+        personal: pStat,
+        lichess: lStat,
+        lichessGames: lGames,
+        lichessWinPct: lWinPct,
+        lichessDrawPct: lDrawPct,
+        lichessLossPct: lLossPct,
+        venomScore: vScore !== null ? Math.round(vScore) : null,
+      });
+    }
+
+    rows.sort((a, b) => {
+      const personalDiff = (b.personal?.games ?? 0) - (a.personal?.games ?? 0);
+      if (personalDiff !== 0) return personalDiff;
+      return b.lichessGames - a.lichessGames;
+    });
+
+    return rows;
+  }, [color, currentPersonalNode, explorerFen, explorerResp, venomConfig]);
+
+  const navigateMove = useCallback(
+    (uci: string, san: string, explicitNextFen?: NormalizedFen) => {
+      const nextFen = explicitNextFen ?? computeNextFen(explorerFen, uci);
+      if (!nextFen) return;
+      setPreviewTask(null);
+      setHistory((prev) => [...prev, { fen: explorerFen, san, uci }]);
+      setExplorerFen(nextFen);
+    },
+    [explorerFen],
+  );
+
+  const handleBoardMove = useCallback(
+    (from: string, to: string) => {
+      const chess = new Chess(toFullFen(explorerFen));
+      const move = chess.move({ from, to, promotion: 'q' });
+      if (!move) return;
+      const uci = `${move.from}${move.to}${move.promotion ?? ''}`;
+      navigateMove(uci, move.san, normalizeFen(chess.fen()));
+    },
+    [explorerFen, navigateMove],
+  );
+
+  const handleStepBack = () => {
+    if (history.length === 0) return;
+    const prevStep = history[history.length - 1]!;
+    setPreviewTask(null);
+    setHistory((prev) => prev.slice(0, -1));
+    setExplorerFen(prevStep.fen);
+  };
+
+  const handleResetExplorer = () => {
+    setPreviewTask(null);
+    setHistory([]);
+    setExplorerFen(ROOT_NORMALIZED_FEN);
+  };
+
+  const handlePreviewTask = (task: RepertoireInsightTask) => {
+    setPreviewTask(task);
+    setExplorerFen(task.fen);
+
+    // Reconstruct clickable breadcrumbs from start FEN when possible.
+    const rebuilt: HistoryStep[] = [];
+    try {
+      const walk = new Chess();
+      for (const san of task.moveHistorySan) {
+        const before = normalizeFen(walk.fen());
+        const move = walk.move(san);
+        if (!move) break;
+        rebuilt.push({
+          fen: before,
+          san: move.san,
+          uci: `${move.from}${move.to}${move.promotion ?? ''}`,
+        });
+      }
+      if (normalizeFen(walk.fen()) === task.fen) {
+        setHistory(rebuilt);
+      } else {
+        setHistory([]);
+      }
+    } catch {
+      setHistory([]);
+    }
+  };
+
+  const handleInjectAndDrill = async (task: RepertoireInsightTask) => {
+    setInjectingTaskId(task.id);
+    setStreamError(null);
+    try {
+      const updated = cloneRepertoire(activeRepertoire);
+      const drillCandidateFens: NormalizedFen[] = [];
+
+      // 1. Reconstruct steps from ROOT_NORMALIZED_FEN through task.moveHistorySan
+      const prefixSteps: Array<{ fen: NormalizedFen; uci: string; san: string; nextFen: NormalizedFen }> = [];
+      const prefixChess = new Chess();
+      for (const san of task.moveHistorySan) {
+        const before = normalizeFen(prefixChess.fen());
+        const mv = prefixChess.move(san);
+        if (!mv) break;
+        const uci = `${mv.from}${mv.to}${mv.promotion ?? ''}`;
+        const after = normalizeFen(prefixChess.fen());
+        prefixSteps.push({ fen: before, uci, san: mv.san, nextFen: after });
+      }
+
+      // Connect from repertoire.rootFen onward if rootFen matches a point on the path.
+      const rootIdx =
+        updated.rootFen === ROOT_NORMALIZED_FEN
+          ? 0
+          : prefixSteps.findIndex((s) => s.fen === updated.rootFen);
+
+      if (rootIdx >= 0) {
+        for (let i = rootIdx; i < prefixSteps.length; i += 1) {
+          const step = prefixSteps[i]!;
+          const prefixNode = ensureNodeOnRepertoire(updated, step.fen);
+          upsertEdgeOnNode(prefixNode, {
+            uci: step.uci,
+            san: step.san,
+            nextFen: step.nextFen,
+            nags: [],
+            annotations: { arrows: [], circles: [] },
+          });
+          ensureNodeOnRepertoire(updated, step.nextFen);
+        }
+      } else {
+        ensureNodeOnRepertoire(updated, task.fen);
+      }
+
+      // 2. Add the recommended Venomous sideline at task.fen.
+      const branchChess = new Chess(toFullFen(task.fen));
+      const recFrom = task.recommendedMoveUci.slice(0, 2);
+      const recTo = task.recommendedMoveUci.slice(2, 4);
+      const recPromo =
+        task.recommendedMoveUci.length > 4
+          ? (task.recommendedMoveUci[4] as 'q' | 'r' | 'b' | 'n')
+          : undefined;
+      const recMove = branchChess.move({ from: recFrom, to: recTo, promotion: recPromo });
+      if (!recMove) {
+        throw new Error(`Illegal recommended move ${task.recommendedMoveUci} on position ${task.fen}`);
+      }
+
+      const afterRecFen = normalizeFen(branchChess.fen());
+      const taskNode = ensureNodeOnRepertoire(updated, task.fen);
+      upsertEdgeOnNode(taskNode, {
+        uci: task.recommendedMoveUci,
+        san: task.recommendedMoveSan || recMove.san,
+        nextFen: afterRecFen,
+        venomScore: Math.round(task.venomScore),
+        winRate: task.lichessWinRate,
+        comment: `Venom upgrade: ${task.recommendedMoveSan} (Venom ${Math.round(task.venomScore)}, Cliff +${Math.round(task.opponentCliffCp)}cp)`,
+        nags: [],
+        annotations: {
+          arrows: [{ orig: recMove.from, dest: recMove.to, brush: 'green' }],
+          circles: [],
+        },
+      });
+      if (taskNode.turn === updated.color) {
+        drillCandidateFens.push(task.fen);
+      }
+
+      ensureNodeOnRepertoire(updated, afterRecFen);
+
+      // 3. Extend with Stockfish PV continuation (up to 4 plies).
+      try {
+        const evalRes = await effectiveBridge.evaluatePosition(toFullFen(afterRecFen), {
+          depth: 8,
+          multiPv: 1,
+        });
+        const pvChess = new Chess(toFullFen(afterRecFen));
+        let cursorFen = afterRecFen;
+        for (const pvUci of evalRes.pv.slice(0, 4)) {
+          const from = pvUci.slice(0, 2);
+          const to = pvUci.slice(2, 4);
+          const promotion = pvUci.length > 4 ? (pvUci[4] as 'q' | 'r' | 'b' | 'n') : undefined;
+          const mv = pvChess.move({ from, to, promotion });
+          if (!mv) break;
+          const nextFen = normalizeFen(pvChess.fen());
+          const node = ensureNodeOnRepertoire(updated, cursorFen);
+          upsertEdgeOnNode(node, {
+            uci: pvUci,
+            san: mv.san,
+            nextFen,
+            nags: [],
+            annotations: { arrows: [], circles: [] },
+          });
+          if (node.turn === updated.color) {
+            drillCandidateFens.push(cursorFen);
+          }
+          ensureNodeOnRepertoire(updated, nextFen);
+          cursorFen = nextFen;
+        }
+      } catch {
+        // Proceed with the recommended sideline even if engine PV fails in offline mode.
+      }
+
+      finalizeRepertoireCards(updated, new Date(now()));
+
+      const seenDrillFens = new Set<NormalizedFen>();
+      const drillNodes: RepertoireNode[] = [];
+      for (const fen of drillCandidateFens) {
+        if (seenDrillFens.has(fen)) continue;
+        seenDrillFens.add(fen);
+        const node = updated.nodes[fen];
+        if (node && node.edges.length > 0) {
+          drillNodes.push(node);
+        }
+      }
+
+      if (drillNodes.length === 0) {
+        const fallbackNode = updated.nodes[task.fen];
+        if (fallbackNode && fallbackNode.edges.length > 0) {
+          drillNodes.push(fallbackNode);
+        }
+      }
+
+      await onInjectAndDrill(updated, drillNodes, task.fen);
+    } catch (err) {
+      setStreamError(
+        err instanceof Error ? err.message : 'Failed to inject Venom branch into repertoire.',
+      );
+    } finally {
+      setInjectingTaskId(null);
+    }
+  };
+
+  // Filter tasks & compute per-type counts.
+  const taskCounts = useMemo(() => {
+    const counts: Record<TaskFilter, number> = {
+      all: tasks.length,
+      'win-rate-leak': 0,
+      'dry-habit-upgrade': 0,
+      'unpunished-opponent-mistake': 0,
+    };
+    for (const t of tasks) {
+      counts[t.type] += 1;
+    }
+    return counts;
+  }, [tasks]);
+
+  const filteredTasks = useMemo(
+    () => (taskFilter === 'all' ? tasks : tasks.filter((t) => t.type === taskFilter)),
+    [tasks, taskFilter],
+  );
+
+  // Board arrows for previewed task or hovered explorer move.
+  const boardShapes: DrawShape[] = useMemo(() => {
+    const shapes: DrawShape[] = [];
+    if (previewTask && previewTask.fen === explorerFen) {
+      const green = uciToArrow(previewTask.recommendedMoveUci, 'green');
+      if (green) shapes.push(green);
+    }
+    if (hoveredMoveUci) {
+      const blue = uciToArrow(hoveredMoveUci, 'blue');
+      if (blue) shapes.push(blue);
+    }
+    return shapes;
+  }, [explorerFen, hoveredMoveUci, previewTask]);
+
+  const lastMoveTuple: [string, string] | undefined = useMemo(() => {
+    const last = history[history.length - 1];
+    if (!last || last.uci.length < 4) return undefined;
+    return [last.uci.slice(0, 2), last.uci.slice(2, 4)];
+  }, [history]);
+
+  const boardDests = useMemo(() => legalDests(toFullFen(explorerFen)), [explorerFen]);
+  const currentTotalGames = currentPersonalNode?.totalGames ?? 0;
+  const progressPct =
+    progress && progress.totalMonths > 0
+      ? Math.min(100, Math.round((progress.monthsCompleted / progress.totalMonths) * 100))
+      : streaming
+        ? 15
+        : personalBook
+          ? 100
+          : 0;
+
+  return (
+    <div
+      data-testid="personal-book-studio"
+      className="mx-auto flex w-full max-w-[1560px] flex-col gap-4 px-3 py-3 text-neutral-100 lg:px-6 lg:py-4"
+    >
+      {/* 1. Account Sync Header */}
+      <section
+        aria-label="Personal Game History Sync Header"
+        className="rounded-xl bg-neutral-900 p-4 ring-1 ring-white/10"
+      >
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+          <div className="grid flex-1 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {/* Chess.com Username */}
+            <label className="flex flex-col gap-1 text-xs">
+              <span className="font-medium text-neutral-300">Chess.com Username</span>
+              <input
+                type="text"
+                data-testid="chesscom-username-input"
+                value={chessComUsername}
+                onChange={(e) => setChessComUsername(e.target.value)}
+                placeholder="e.g. Hikaru"
+                className="rounded-lg bg-neutral-950 px-3 py-2 text-sm text-white ring-1 ring-white/15 placeholder:text-neutral-600 focus:ring-violet-400 focus:outline-none"
+              />
+            </label>
+
+            {/* Lichess Username */}
+            <label className="flex flex-col gap-1 text-xs">
+              <span className="font-medium text-neutral-300">Lichess Username</span>
+              <input
+                type="text"
+                data-testid="lichess-username-input"
+                value={lichessUsername}
+                onChange={(e) => setLichessUsername(e.target.value)}
+                placeholder="e.g. DrNykterstein"
+                className="rounded-lg bg-neutral-950 px-3 py-2 text-sm text-white ring-1 ring-white/15 placeholder:text-neutral-600 focus:ring-violet-400 focus:outline-none"
+              />
+            </label>
+
+            {/* Color Toggle */}
+            <div className="flex flex-col gap-1 text-xs">
+              <span className="font-medium text-neutral-300">Repertoire Color</span>
+              <div className="grid grid-cols-2 gap-1 rounded-lg bg-neutral-950 p-1 ring-1 ring-white/15">
+                <button
+                  type="button"
+                  data-testid="color-toggle-w"
+                  aria-pressed={color === 'w'}
+                  onClick={() => setColor('w')}
+                  className={clsx(
+                    'rounded-md px-3 py-1.5 text-xs font-semibold transition',
+                    color === 'w'
+                      ? 'bg-neutral-100 text-neutral-950 shadow-xs'
+                      : 'text-neutral-400 hover:text-white',
+                  )}
+                >
+                  White
+                </button>
+                <button
+                  type="button"
+                  data-testid="color-toggle-b"
+                  aria-pressed={color === 'b'}
+                  onClick={() => setColor('b')}
+                  className={clsx(
+                    'rounded-md px-3 py-1.5 text-xs font-semibold transition',
+                    color === 'b'
+                      ? 'bg-violet-600 text-white shadow-xs'
+                      : 'text-neutral-400 hover:text-white',
+                  )}
+                >
+                  Black
+                </button>
+              </div>
+            </div>
+
+            {/* Time Control Filters */}
+            <div className="flex flex-col gap-1 text-xs">
+              <span className="font-medium text-neutral-300">Time Controls</span>
+              <div className="grid grid-cols-3 gap-1 rounded-lg bg-neutral-950 p-1 ring-1 ring-white/15">
+                {TIME_CONTROL_LABELS.map((tc) => {
+                  const active = selectedSpeeds.includes(tc.id);
+                  return (
+                    <button
+                      key={tc.id}
+                      type="button"
+                      data-testid={`tc-${tc.id}`}
+                      aria-pressed={active}
+                      onClick={() => toggleSpeed(tc.id)}
+                      className={clsx(
+                        'rounded-md px-2 py-1.5 text-xs font-medium transition',
+                        active
+                          ? 'bg-emerald-600/30 text-emerald-200 ring-1 ring-emerald-400/50'
+                          : 'text-neutral-500 hover:text-neutral-200',
+                      )}
+                    >
+                      {tc.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Stream Action */}
+          <div className="flex shrink-0 items-center gap-2">
+            {personalBook && personalBook.totalGamesIndexed > 0 && (
+              <button
+                type="button"
+                data-testid="rescan-tasks-btn"
+                disabled={streaming || scanningTasks}
+                onClick={() => void runTaskScan(personalBook)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-white/5 px-3 py-2 text-xs font-medium text-neutral-200 ring-1 ring-white/10 transition hover:bg-white/10 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={clsx('h-3.5 w-3.5', scanningTasks && 'animate-spin')}
+                  aria-hidden="true"
+                />
+                <span>{scanningTasks ? 'Scanning...' : 'Rescan Leaks'}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-testid="stream-history-btn"
+              disabled={streaming}
+              onClick={() => void handleStreamFullHistory()}
+              className="inline-flex items-center gap-2 rounded-lg bg-violet-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {streaming ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <DownloadCloud className="h-4 w-4" aria-hidden="true" />
+              )}
+              <span>{streaming ? 'Streaming History...' : 'Stream Full History'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* OpeningTree-style Live Progress Bar */}
+        {(streaming || progress || (personalBook && personalBook.totalGamesIndexed > 0)) && (
+          <div
+            data-testid="indexing-progress-container"
+            className="mt-3 rounded-lg bg-neutral-950/80 px-3 py-2.5 ring-1 ring-white/10"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-neutral-200">
+                <Database className="h-3.5 w-3.5 text-violet-400" aria-hidden="true" />
+                <span data-testid="indexing-progress-text" className="font-medium">
+                  {streaming
+                    ? `Indexing ${currentArchiveLabel || 'history'}... ${(progress?.gamesIndexed ?? 0).toLocaleString()} games processed — ${cachedMonthsCount} historical months cached`
+                    : progress
+                      ? `Indexed ${currentArchiveLabel || 'full history'} — ${(personalBook?.totalGamesIndexed ?? progress.gamesIndexed).toLocaleString()} games processed — ${cachedMonthsCount} historical months cached`
+                      : `Loaded ${(personalBook?.totalGamesIndexed ?? 0).toLocaleString()} indexed games — ${cachedMonthsCount} historical months cached`}
+                </span>
+              </div>
+              <span className="tabular-nums text-neutral-400">{progressPct}%</span>
+            </div>
+            <div
+              role="progressbar"
+              aria-label="OpeningTree indexing progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={progressPct}
+              data-testid="indexing-progress-bar"
+              className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-neutral-800"
+            >
+              <div
+                className={clsx(
+                  'h-full rounded-full transition-all duration-300',
+                  streaming ? 'bg-violet-500' : 'bg-emerald-500',
+                )}
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {streamError && (
+          <div
+            role="alert"
+            data-testid="stream-error-banner"
+            className="mt-3 flex items-center gap-2 rounded-lg bg-rose-500/15 px-3 py-2 text-xs text-rose-200 ring-1 ring-rose-400/30"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
+            <span>{streamError}</span>
+          </div>
+        )}
+      </section>
+
+      {/* 2. Main Split Workspace: Board + Personal Explorer | Task-Based Venom Queue */}
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+        {/* Left & Center Column (7 cols on XL): Board Preview + Interactive OpeningTree Explorer */}
+        <div className="flex flex-col gap-4 xl:col-span-7">
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-12">
+            {/* Board Preview Card (5 cols) */}
+            <section
+              aria-label="Position Preview Board"
+              className="flex flex-col gap-2.5 rounded-xl bg-neutral-900 p-3 ring-1 ring-white/10 md:col-span-5"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold tracking-wide text-neutral-300 uppercase">
+                  Position Preview
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    data-testid="explorer-back-btn"
+                    disabled={history.length === 0}
+                    onClick={handleStepBack}
+                    aria-label="Step back one move"
+                    className="rounded-md bg-white/5 p-1.5 text-neutral-300 transition hover:bg-white/10 disabled:opacity-40"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="explorer-reset-btn"
+                    disabled={history.length === 0 && !previewTask}
+                    onClick={handleResetExplorer}
+                    aria-label="Reset to starting position"
+                    className="rounded-md bg-white/5 p-1.5 text-neutral-300 transition hover:bg-white/10 disabled:opacity-40"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="mx-auto w-full max-w-[340px]">
+                <ChessgroundBoard
+                  fen={toFullFen(explorerFen)}
+                  orientation={color}
+                  movableColor={turnOf(explorerFen)}
+                  dests={boardDests}
+                  lastMove={lastMoveTuple}
+                  shapes={boardShapes}
+                  onMove={handleBoardMove}
+                />
+              </div>
+
+              {/* Breadcrumbs */}
+              <div
+                data-testid="explorer-breadcrumbs"
+                className="flex flex-wrap items-center gap-1 rounded-lg bg-neutral-950/70 px-2.5 py-1.5 text-xs text-neutral-300 ring-1 ring-white/5"
+              >
+                <button
+                  type="button"
+                  onClick={handleResetExplorer}
+                  className="font-medium text-violet-300 hover:underline"
+                >
+                  Start
+                </button>
+                {history.map((step, idx) => (
+                  <React.Fragment key={`${step.fen}-${idx}`}>
+                    <ChevronRight className="h-3 w-3 text-neutral-600" aria-hidden="true" />
+                    <span>{step.san}</span>
+                  </React.Fragment>
+                ))}
+              </div>
+
+              {previewTask && (
+                <div
+                  data-testid="active-preview-banner"
+                  className="rounded-lg bg-emerald-500/10 p-2.5 text-xs text-emerald-100 ring-1 ring-emerald-400/30"
+                >
+                  <div className="flex items-center justify-between gap-2 font-semibold">
+                    <span>Previewing Venom Sideline: {previewTask.recommendedMoveSan}</span>
+                    <span>Score {Math.round(previewTask.venomScore)}</span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-emerald-200/80">
+                    Green arrow marks recommended {previewTask.recommendedMoveSan} (Lichess Win{' '}
+                    {Math.round(previewTask.lichessWinRate * 100)}%, Cliff +
+                    {Math.round(previewTask.opponentCliffCp)}cp).
+                  </p>
+                </div>
+              )}
+            </section>
+
+            {/* Interactive Personal OpeningTree Explorer Table (7 cols) */}
+            <section
+              aria-label="Personal OpeningTree Explorer"
+              className="flex flex-col gap-3 rounded-xl bg-neutral-900 p-3.5 ring-1 ring-white/10 md:col-span-7"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-white">
+                    Personal OpeningTree Explorer
+                  </h2>
+                  <p className="text-xs text-neutral-400">
+                    {turnOf(explorerFen) === color
+                      ? 'Your move — compare your actual results vs Lichess 2000–2200 & Venom'
+                      : 'Opponent move — your score vs Lichess 2000–2200 frequencies'}
+                  </p>
+                </div>
+                {explorerLoading && (
+                  <span className="inline-flex items-center gap-1 text-xs text-violet-300">
+                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                    <span>Lichess 2000–2200...</span>
+                  </span>
+                )}
+              </div>
+
+              {/* Position Personal Summary Bar */}
+              <div
+                data-testid="position-summary-bar"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-neutral-950 px-3 py-2 text-xs ring-1 ring-white/10"
+              >
+                <span className="font-medium text-neutral-200">
+                  {currentTotalGames > 0
+                    ? `${currentTotalGames.toLocaleString()} personal games`
+                    : 'No personal games at this position yet'}
+                </span>
+                {currentPersonalNode && currentTotalGames > 0 && (
+                  <div className="flex items-center gap-2 tabular-nums">
+                    <span className="text-emerald-400">
+                      {computePct(currentPersonalNode.wins, currentTotalGames)}% W
+                    </span>
+                    <span className="text-neutral-400">
+                      {computePct(currentPersonalNode.draws, currentTotalGames)}% D
+                    </span>
+                    <span className="text-rose-400">
+                      {computePct(currentPersonalNode.losses, currentTotalGames)}% L
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Side-by-side Move Table */}
+              <div className="overflow-x-auto">
+                <table
+                  data-testid="personal-explorer-table"
+                  className="w-full border-collapse text-left text-xs"
+                >
+                  <thead>
+                    <tr className="border-b border-white/10 text-[11px] font-medium text-neutral-400 uppercase">
+                      <th className="py-2 pr-2">Move</th>
+                      <th className="py-2 pr-2">Your Games</th>
+                      <th className="min-w-[120px] py-2 pr-2">Your W / D / L</th>
+                      <th className="min-w-[115px] py-2 pr-2">Lichess 2000–2200</th>
+                      <th className="py-2 text-right">Venom</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {explorerRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-6 text-center text-neutral-500">
+                          Stream your Chess.com or Lichess games above to populate your personal tree.
+                        </td>
+                      </tr>
+                    ) : (
+                      explorerRows.slice(0, 14).map((row) => {
+                        const pGames = row.personal?.games ?? 0;
+                        const pWin = row.personal ? computePct(row.personal.wins, pGames) : 0;
+                        const pDraw = row.personal ? computePct(row.personal.draws, pGames) : 0;
+                        const pLoss = row.personal ? Math.max(0, 100 - pWin - pDraw) : 0;
+
+                        return (
+                          <tr
+                            key={row.uci}
+                            data-testid={`explorer-row-${row.uci}`}
+                            onMouseEnter={() => setHoveredMoveUci(row.uci)}
+                            onMouseLeave={() => setHoveredMoveUci(null)}
+                            className="transition hover:bg-white/5"
+                          >
+                            <td className="py-2 pr-2 font-semibold">
+                              <button
+                                type="button"
+                                onClick={() => navigateMove(row.uci, row.san, row.nextFen)}
+                                className="inline-flex items-center gap-1 rounded bg-white/5 px-2 py-1 font-mono text-xs text-white ring-1 ring-white/10 hover:bg-violet-600/30 hover:ring-violet-400/50"
+                              >
+                                {row.san}
+                              </button>
+                            </td>
+                            <td className="py-2 pr-2 tabular-nums text-neutral-300">
+                              {pGames > 0 ? pGames.toLocaleString() : '—'}
+                            </td>
+                            <td className="py-2 pr-2">
+                              {pGames > 0 ? (
+                                <div className="flex flex-col gap-1">
+                                  <div className="flex h-2 w-full overflow-hidden rounded-full bg-neutral-800">
+                                    <div
+                                      className="bg-emerald-500"
+                                      style={{ width: `${pWin}%` }}
+                                    />
+                                    <div
+                                      className="bg-neutral-400"
+                                      style={{ width: `${pDraw}%` }}
+                                    />
+                                    <div
+                                      className="bg-rose-500"
+                                      style={{ width: `${pLoss}%` }}
+                                    />
+                                  </div>
+                                  <span className="text-[10px] tabular-nums text-neutral-400">
+                                    {pWin}% / {pDraw}% / {pLoss}%
+                                  </span>
+                                </div>
+                              ) : (
+                                <span className="text-neutral-600">Not played</span>
+                              )}
+                            </td>
+                            <td className="py-2 pr-2">
+                              {row.lichessWinPct !== null ? (
+                                <div className="flex flex-col gap-0.5 tabular-nums">
+                                  <span className="text-[11px] text-neutral-200">
+                                    {row.lichessWinPct}% W · {row.lichessDrawPct}% D ·{' '}
+                                    {row.lichessLossPct}% L
+                                  </span>
+                                  <span className="text-[10px] text-neutral-500">
+                                    {row.lichessGames.toLocaleString()} games
+                                  </span>
+                                </div>
+                              ) : (
+                                <span className="text-neutral-600">—</span>
+                              )}
+                            </td>
+                            <td className="py-2 text-right">
+                              {row.venomScore !== null ? (
+                                <span
+                                  data-testid={`venom-score-${row.uci}`}
+                                  className={clsx(
+                                    'inline-flex items-center rounded-md px-2 py-0.5 font-semibold tabular-nums ring-1',
+                                    row.venomScore >= 70
+                                      ? 'bg-emerald-500/15 text-emerald-300 ring-emerald-400/40'
+                                      : row.venomScore >= 45
+                                        ? 'bg-amber-500/15 text-amber-300 ring-amber-400/40'
+                                        : 'bg-white/5 text-neutral-300 ring-white/10',
+                                  )}
+                                >
+                                  {row.venomScore}
+                                </span>
+                              ) : (
+                                <span className="text-neutral-600">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        {/* Right Column (5 cols on XL): Task-Based Venom Upgrades & Leaks Queue */}
+        <section
+          aria-label="Venom Upgrades and Leaks Queue"
+          className="flex flex-col gap-3 rounded-xl bg-neutral-900 p-4 ring-1 ring-white/10 xl:col-span-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="flex items-center gap-1.5 text-sm font-semibold text-white">
+                <Flame className="h-4 w-4 text-amber-400" aria-hidden="true" />
+                <span>Venom Upgrades &amp; Leaks Queue</span>
+              </h2>
+              <p className="text-xs text-neutral-400">
+                Ranked by personal frequency × Venom sharpness score
+              </p>
+            </div>
+            {scanningTasks && (
+              <span className="inline-flex items-center gap-1.5 text-xs text-amber-300">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                <span>Analyzing habits...</span>
+              </span>
+            )}
+          </div>
+
+          {/* Filter Pills */}
+          <div
+            data-testid="task-filter-bar"
+            role="tablist"
+            aria-label="Filter insight tasks"
+            className="flex flex-wrap gap-1.5"
+          >
+            {TASK_FILTERS.map((filter) => {
+              const selected = taskFilter === filter.id;
+              return (
+                <button
+                  key={filter.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  data-testid={`task-filter-${filter.id}`}
+                  onClick={() => setTaskFilter(filter.id)}
+                  className={clsx(
+                    'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition',
+                    selected
+                      ? 'bg-violet-600 text-white shadow-xs'
+                      : 'bg-neutral-950 text-neutral-300 ring-1 ring-white/10 hover:bg-white/10',
+                  )}
+                >
+                  <span>{filter.label}</span>
+                  <span
+                    className={clsx(
+                      'rounded px-1.5 py-0.5 text-[10px] tabular-nums',
+                      selected ? 'bg-white/20 text-white' : 'bg-white/5 text-neutral-400',
+                    )}
+                  >
+                    {taskCounts[filter.id]}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Task Cards List */}
+          <div className="flex max-h-[680px] flex-col gap-3 overflow-y-auto pr-1">
+            {filteredTasks.length === 0 ? (
+              <div
+                data-testid="empty-tasks-state"
+                className="rounded-lg border border-dashed border-white/10 bg-neutral-950/60 p-6 text-center text-xs text-neutral-400"
+              >
+                {personalBook && personalBook.totalGamesIndexed > 0
+                  ? scanningTasks
+                    ? 'Scanning your most-reached positions with Lichess 2000–2200 & Stockfish...'
+                    : 'No matching leaks or dry habits found for this filter.'
+                  : 'Stream your game history to uncover win-rate leaks, dry habits, and unpunished opponent mistakes.'}
+              </div>
+            ) : (
+              filteredTasks.map((task) => {
+                const isInjecting = injectingTaskId === task.id;
+                const typeBadge =
+                  task.type === 'win-rate-leak'
+                    ? {
+                        label: 'Win-Rate Leak',
+                        classes: 'bg-rose-500/15 text-rose-300 ring-rose-400/30',
+                        icon: AlertTriangle,
+                      }
+                    : task.type === 'dry-habit-upgrade'
+                      ? {
+                          label: 'Replace Dry Move',
+                          classes: 'bg-amber-500/15 text-amber-300 ring-amber-400/30',
+                          icon: Sparkles,
+                        }
+                      : {
+                          label: 'Missed Punishment',
+                          classes: 'bg-cyan-500/15 text-cyan-300 ring-cyan-400/30',
+                          icon: Swords,
+                        };
+                const BadgeIcon = typeBadge.icon;
+
+                return (
+                  <article
+                    key={task.id}
+                    data-testid="insight-task-card"
+                    className="flex flex-col gap-2.5 rounded-xl bg-neutral-950 p-3.5 ring-1 ring-white/10"
+                  >
+                    {/* Top Row: Type Badge + Games Reached */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span
+                        className={clsx(
+                          'inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold ring-1',
+                          typeBadge.classes,
+                        )}
+                      >
+                        <BadgeIcon className="h-3 w-3" aria-hidden="true" />
+                        <span>{typeBadge.label}</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-xs font-medium text-neutral-300 tabular-nums">
+                        <Activity className="h-3.5 w-3.5 text-violet-400" aria-hidden="true" />
+                        <span>Reached {task.gamesReached} times</span>
+                      </span>
+                    </div>
+
+                    {/* Move Sequence */}
+                    <p className="font-mono text-xs text-neutral-300">
+                      {formatLineFromHistory(task.moveHistorySan)}
+                    </p>
+
+                    {/* Habit vs Recommended Sideline */}
+                    <div className="grid grid-cols-2 gap-2 rounded-lg bg-neutral-900/90 p-2.5 text-xs ring-1 ring-white/5">
+                      <div>
+                        <span className="block text-[10px] text-neutral-400 uppercase">
+                          Your Current Move
+                        </span>
+                        <span className="mt-0.5 block font-semibold text-rose-300">
+                          {task.userCurrentMoveSan ?? 'Missed refutation'} (
+                          {Math.round(task.userWinRate * 100)}% win)
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] text-neutral-400 uppercase">
+                          Venomous Sideline
+                        </span>
+                        <span className="mt-0.5 block font-semibold text-emerald-300">
+                          {task.recommendedMoveSan}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Quantitative Metrics Pills */}
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 font-semibold text-emerald-300 ring-1 ring-emerald-400/30">
+                        <Target className="h-3 w-3" aria-hidden="true" />
+                        <span>Venom {Math.round(task.venomScore)}</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-200 ring-1 ring-amber-400/30">
+                        <TrendingUp className="h-3 w-3" aria-hidden="true" />
+                        <span>
+                          Cliff {task.opponentCliffCp >= 0 ? '+' : ''}
+                          {Math.round(task.opponentCliffCp)} cp
+                        </span>
+                      </span>
+                      <span className="rounded bg-white/5 px-2 py-0.5 font-medium text-neutral-200 ring-1 ring-white/10">
+                        Lichess Win {Math.round(task.lichessWinRate * 100)}%
+                      </span>
+                    </div>
+
+                    {/* Actions */}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        data-testid="preview-task-btn"
+                        onClick={() => handlePreviewTask(task)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-white/5 px-2.5 py-1.5 text-xs font-medium text-neutral-200 ring-1 ring-white/10 transition hover:bg-white/10"
+                      >
+                        <Eye className="h-3.5 w-3.5 text-violet-300" aria-hidden="true" />
+                        <span>Preview on Board</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid="inject-drill-btn"
+                        disabled={isInjecting}
+                        onClick={() => void handleInjectAndDrill(task)}
+                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-500 disabled:opacity-60"
+                      >
+                        {isInjecting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        <span>1-Click Inject into Repertoire &amp; Drill Now</span>
+                      </button>
+                    </div>
+                  </article>
+                );
+              })
+            )}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

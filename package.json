@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:lan": "vite --host 0.0.0.0 --port 5173",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "typecheck": "tsc --noEmit -p tsconfig.app.json",
@@ -22,6 +23,7 @@
     "lucide-react": "1.72.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
+    "stockfish.js": "^10.0.2",
     "tailwind-merge": "3.7.0",
     "ts-fsrs": "6.0.0"
   },

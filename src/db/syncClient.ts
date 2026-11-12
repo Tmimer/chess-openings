@@ -1,8 +1,15 @@
 /**
  * Client-side sync (`POST /api/sync`) and offline JSON backup/restore.
  */
-import type { Color, Repertoire, RepertoireEdge, RepertoireNode, SyncPayload } from '../core/types';
-import { VenomRepDB, db, getAllRepertoires } from './dexie';
+import type {
+  Color,
+  PersonalBook,
+  Repertoire,
+  RepertoireEdge,
+  RepertoireNode,
+  SyncPayload,
+} from '../core/types';
+import { VenomRepDB, db, getAllPersonalBooks, getAllRepertoires } from './dexie';
 
 export const LAST_SYNCED_AT_KEY = 'venomrep:lastSyncedAt';
 export const BACKUP_FORMAT_VERSION = 1;
@@ -12,6 +19,7 @@ export interface BackupPayload {
   exportedAt: string;
   syncedAt: number;
   repertoires: Repertoire[];
+  personalBooks?: PersonalBook[];
 }
 
 export interface SyncOptions {
@@ -46,9 +54,40 @@ export function getLastSyncedAt(
 }
 
 /**
- * Push all local repertoires to `POST /api/sync`, persist the server-merged
- * repertoires back into Dexie, save `lastSyncedAt` in `localStorage`, and return
- * the merged `SyncPayload`.
+ * Merge two `PersonalBook` instances sharing the same `id`:
+ * - Unions `sealedArchiveMonths` (sorted & deduped).
+ * - Takes the copy with the higher `(totalGamesIndexed, lastSyncedTimestampMs)`.
+ */
+export function mergePersonalBooks(a: PersonalBook, b: PersonalBook): PersonalBook {
+  const sealed = Array.from(
+    new Set([...(a.sealedArchiveMonths ?? []), ...(b.sealedArchiveMonths ?? [])]),
+  ).sort();
+
+  const aGames = Number(a.totalGamesIndexed ?? 0);
+  const bGames = Number(b.totalGamesIndexed ?? 0);
+  const aTs = Number(a.lastSyncedTimestampMs ?? 0);
+  const bTs = Number(b.lastSyncedTimestampMs ?? 0);
+
+  let winner: PersonalBook;
+  if (aGames !== bGames) {
+    winner = aGames > bGames ? a : b;
+  } else if (aTs !== bTs) {
+    winner = aTs > bTs ? a : b;
+  } else {
+    winner = JSON.stringify(a) >= JSON.stringify(b) ? a : b;
+  }
+
+  return {
+    ...winner,
+    sealedArchiveMonths: sealed,
+    nodes: { ...winner.nodes },
+  };
+}
+
+/**
+ * Push all local repertoires and personalBooks to `POST /api/sync`, persist the
+ * server-merged repertoires and personalBooks back into Dexie, save `lastSyncedAt`
+ * in `localStorage`, and return the merged `SyncPayload`.
  */
 export async function syncWithServer(
   apiBaseUrl = '',
@@ -62,9 +101,13 @@ export async function syncWithServer(
     throw new Error('Fetch API is unavailable in this environment');
   }
 
-  const localRepertoires = await getAllRepertoires(database);
+  const [localRepertoires, localPersonalBooks] = await Promise.all([
+    getAllRepertoires(database),
+    getAllPersonalBooks(database),
+  ]);
   const outgoing: SyncPayload = {
     repertoires: localRepertoires,
+    ...(localPersonalBooks.length > 0 ? { personalBooks: localPersonalBooks } : {}),
     syncedAt: getLastSyncedAt(storage) ?? 0,
   };
 
@@ -101,9 +144,27 @@ export async function syncWithServer(
     validateRepertoire(item, `server repertoires[${idx}]`),
   );
 
-  await database.transaction('rw', database.repertoires, async () => {
+  const remotePersonalBooks = Array.isArray(merged.personalBooks)
+    ? merged.personalBooks.map((item, idx) =>
+        validatePersonalBook(item, `server personalBooks[${idx}]`),
+      )
+    : [];
+
+  const mergedBooksById = new Map<string, PersonalBook>();
+  for (const pb of [...localPersonalBooks, ...remotePersonalBooks]) {
+    const existing = mergedBooksById.get(pb.id);
+    mergedBooksById.set(pb.id, existing ? mergePersonalBooks(existing, pb) : mergePersonalBooks(pb, pb));
+  }
+  const mergedPersonalBooks = Array.from(mergedBooksById.values()).sort((a, b) =>
+    a.id.localeCompare(b.id),
+  );
+
+  await database.transaction('rw', database.repertoires, database.personalBooks, async () => {
     if (validatedRepertoires.length > 0) {
       await database.repertoires.bulkPut(validatedRepertoires);
+    }
+    if (mergedPersonalBooks.length > 0) {
+      await database.personalBooks.bulkPut(mergedPersonalBooks);
     }
   });
 
@@ -111,29 +172,37 @@ export async function syncWithServer(
     storage.setItem(LAST_SYNCED_AT_KEY, String(merged.syncedAt));
   }
 
-  return {
+  const result: SyncPayload = {
     ...merged,
     repertoires: validatedRepertoires,
   };
+  if (merged.personalBooks !== undefined || mergedPersonalBooks.length > 0) {
+    result.personalBooks = mergedPersonalBooks;
+  }
+  return result;
 }
 
 /**
- * Serialize all local repertoires into a formatted JSON backup string.
+ * Serialize all local repertoires (and personalBooks if present) into a formatted JSON backup string.
  */
 export async function exportBackupJson(database: VenomRepDB = db): Promise<string> {
-  const repertoires = await getAllRepertoires(database);
+  const [repertoires, personalBooks] = await Promise.all([
+    getAllRepertoires(database),
+    getAllPersonalBooks(database),
+  ]);
   const backup: BackupPayload = {
     version: BACKUP_FORMAT_VERSION,
     exportedAt: new Date().toISOString(),
     syncedAt: Date.now(),
     repertoires,
+    ...(personalBooks.length > 0 ? { personalBooks } : {}),
   };
   return JSON.stringify(backup, null, 2);
 }
 
 /**
- * Validate and restore repertoires from an exported backup JSON string (or raw
- * `SyncPayload` / `Repertoire[]`). Returns the restored repertoires.
+ * Validate and restore repertoires (and optional personalBooks) from an exported backup JSON string
+ * (or raw `SyncPayload` / `Repertoire[]`). Returns the restored repertoires.
  */
 export async function importBackupJson(
   jsonString: string,
@@ -152,13 +221,23 @@ export async function importBackupJson(
     validateRepertoire(item, `backup repertoires[${idx}]`),
   );
 
+  const rawPersonalBooks =
+    isRecord(parsed) && Array.isArray(parsed.personalBooks) ? parsed.personalBooks : [];
+  const personalBooks = rawPersonalBooks.map((item, idx) =>
+    validatePersonalBook(item, `backup personalBooks[${idx}]`),
+  );
+
   const database = options.database ?? db;
-  await database.transaction('rw', database.repertoires, async () => {
+  await database.transaction('rw', database.repertoires, database.personalBooks, async () => {
     if (options.replaceExisting) {
       await database.repertoires.clear();
+      await database.personalBooks.clear();
     }
     if (repertoires.length > 0) {
       await database.repertoires.bulkPut(repertoires);
+    }
+    if (personalBooks.length > 0) {
+      await database.personalBooks.bulkPut(personalBooks);
     }
   });
 
@@ -277,5 +356,41 @@ function validateRepertoire(raw: unknown, ctx: string): Repertoire {
   return {
     ...(raw as unknown as Repertoire),
     nodes: nodes as Repertoire['nodes'],
+  };
+}
+
+function validatePersonalBook(raw: unknown, ctx: string): PersonalBook {
+  if (!isRecord(raw)) {
+    throw new Error(`${ctx} must be an object`);
+  }
+  if (typeof raw.id !== 'string' || raw.id.length === 0) {
+    throw new Error(`${ctx}.id must be a non-empty string`);
+  }
+  if (typeof raw.username !== 'string') {
+    throw new Error(`${ctx}.username must be a string`);
+  }
+  if (raw.platform !== 'chesscom' && raw.platform !== 'lichess') {
+    throw new Error(`${ctx}.platform must be 'chesscom' or 'lichess'`);
+  }
+  if (!isColor(raw.color)) {
+    throw new Error(`${ctx}.color must be 'w' or 'b'`);
+  }
+  if (typeof raw.totalGamesIndexed !== 'number' || !Number.isFinite(raw.totalGamesIndexed)) {
+    throw new Error(`${ctx}.totalGamesIndexed must be a finite number`);
+  }
+  const sealedArchiveMonths = Array.isArray(raw.sealedArchiveMonths)
+    ? raw.sealedArchiveMonths.filter((m): m is string => typeof m === 'string')
+    : [];
+  const lastSyncedTimestampMs =
+    typeof raw.lastSyncedTimestampMs === 'number' && Number.isFinite(raw.lastSyncedTimestampMs)
+      ? raw.lastSyncedTimestampMs
+      : 0;
+  const nodes = isRecord(raw.nodes) ? (raw.nodes as PersonalBook['nodes']) : {};
+
+  return {
+    ...(raw as unknown as PersonalBook),
+    sealedArchiveMonths,
+    lastSyncedTimestampMs,
+    nodes,
   };
 }

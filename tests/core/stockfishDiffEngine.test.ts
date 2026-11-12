@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   StockfishUciBridge,
@@ -6,6 +8,10 @@ import {
   diffMoves,
 } from '../../src/core/stockfishDiffEngine';
 import type { UciMessageListener, UciWorkerLike } from '../../src/core/stockfishDiffEngine';
+import {
+  createStockfishWorkerEngine,
+  createWasmLowLevelEngine,
+} from '../../src/workers/stockfish.worker';
 
 /** Helper to create a controllable mocked UCI worker for deterministic unit tests. */
 function createMockUciWorker(
@@ -122,6 +128,52 @@ describe('StockfishUciBridge — MultiPV 3, cancellation (stop), and WASM fallba
     expect(res.bestMoveUci).toMatch(/^[a-h][1-8][a-h][1-8]/);
     expect(res.pv.length).toBeGreaterThanOrEqual(1);
     expect(res.lines).toHaveLength(3);
+    bridge.terminate();
+  });
+
+  it('executes genuine Stockfish WASM from public/stockfish/ with MultiPV 3', async () => {
+    const wasmJsPath = resolve(process.cwd(), 'public/stockfish/stockfish.wasm.js');
+    const wasmBinPath = resolve(process.cwd(), 'public/stockfish/stockfish.wasm');
+    const wasmJsSource = readFileSync(wasmJsPath, 'utf8');
+    const wasmNodeBuf = readFileSync(wasmBinPath);
+    const wasmArrayBuf = wasmNodeBuf.buffer.slice(
+      wasmNodeBuf.byteOffset,
+      wasmNodeBuf.byteOffset + wasmNodeBuf.byteLength,
+    );
+
+    const wasmLowLevel = createWasmLowLevelEngine(wasmJsSource, wasmArrayBuf, 'public/stockfish/');
+    const listeners = new Set<UciMessageListener>();
+    const controller = createStockfishWorkerEngine((line) => {
+      for (const l of [...listeners]) {
+        l({ data: line });
+      }
+    }, wasmLowLevel);
+
+    const realWasmWorker: UciWorkerLike = {
+      postMessage(cmd) {
+        controller.handleCommand(cmd);
+      },
+      addEventListener(_type, listener) {
+        listeners.add(listener);
+      },
+      removeEventListener(_type, listener) {
+        listeners.delete(listener);
+      },
+      terminate() {
+        controller.terminate();
+      },
+    };
+
+    const bridge = new StockfishUciBridge(realWasmWorker, 3);
+    const res = await bridge.evaluatePosition(
+      'rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq c6 0 2',
+      { depth: 6 },
+    );
+
+    expect(res.bestMoveUci).toMatch(/^[a-h][1-8][a-h][1-8]/);
+    expect(res.lines).toHaveLength(3);
+    expect(res.lines.map((l) => l.multipv)).toEqual([1, 2, 3]);
+    expect(res.pv.length).toBeGreaterThanOrEqual(2);
     bridge.terminate();
   });
 });

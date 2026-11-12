@@ -1,9 +1,22 @@
+import { Chess } from 'chess.js';
 import { createEmptyCard } from 'ts-fsrs';
+import {
+  computeSharpnessAndCliff,
+  selectOpponentReplies,
+} from '../../core/lichessAutoBuilder';
+import type {
+  AutoBuildBranchOptions,
+  LichessExplorerMove,
+  LichessExplorerResponse,
+} from '../../core/lichessAutoBuilder';
+import type { SharpnessAndCliffResult } from '../../core/personalBookEngine';
 import { normalizeFen, STANDARD_START_FEN } from '../../core/pgnCompiler';
 import { fromFsrsCard } from '../../core/types';
 import type {
   Color,
   NormalizedFen,
+  PersonalBook,
+  PersonalMoveStat,
   Repertoire,
   RepertoireEdge,
   RepertoireNode,
@@ -186,4 +199,334 @@ export function mergeRepertoires(base: Repertoire | undefined, incoming: Reperto
     }
   }
   return merged;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Personal Book Bias & Habit Replacement Helpers                             */
+/* -------------------------------------------------------------------------- */
+
+export interface PersonalHabitSummary {
+  uci: string;
+  san: string;
+  nextFen: NormalizedFen;
+  games: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  winRate: number;
+  drawRate: number;
+  totalNodeGames: number;
+  playerMovesByUci: Record<string, PersonalMoveStat>;
+}
+
+export interface HabitReplacementEntry {
+  fen: NormalizedFen;
+  previousHabitUci: string;
+  previousHabitSan: string;
+  previousGames: number;
+  previousWinRate: number;
+  previousDrawRate: number;
+  replacementUci: string;
+  replacementSan: string;
+  replacementVenomScore?: number;
+  replacementWinRate?: number;
+}
+
+/**
+ * Inspect `personalBook` at `fenBefore` and return the user's most-played personal habit
+ * (if any played move with `games > 0` exists).
+ */
+export function detectPersonalHabitAtNode(
+  fenBefore: NormalizedFen,
+  personalBook?: PersonalBook | null,
+): PersonalHabitSummary | null {
+  if (!personalBook) return null;
+  const node = personalBook.nodes[fenBefore];
+  if (!node) return null;
+
+  const playerMoves = Object.values(node.playerMoves)
+    .filter((m) => m.games > 0)
+    .sort((a, b) => b.games - a.games || b.lastPlayedMs - a.lastPlayedMs);
+
+  const top = playerMoves[0];
+  if (!top) return null;
+
+  return {
+    uci: top.uci,
+    san: top.san,
+    nextFen: top.nextFen,
+    games: top.games,
+    wins: top.wins,
+    draws: top.draws,
+    losses: top.losses,
+    winRate: top.games > 0 ? top.wins / top.games : 0,
+    drawRate: top.games > 0 ? top.draws / top.games : 0,
+    totalNodeGames: Math.max(node.totalGames, top.games),
+    playerMovesByUci: node.playerMoves,
+  };
+}
+
+/**
+ * Return a map of opponent move UCI -> games faced in the player's personal book at `fenBefore`.
+ */
+export function getPersonalOpponentMoveCounts(
+  fenBefore: NormalizedFen,
+  personalBook?: PersonalBook | null,
+): Record<string, number> {
+  if (!personalBook) return {};
+  const node = personalBook.nodes[fenBefore];
+  if (!node) return {};
+  const map: Record<string, number> = {};
+  for (const opp of Object.values(node.opponentMoves)) {
+    if (opp.games > 0) {
+      map[opp.uci] = opp.games;
+    }
+  }
+  return map;
+}
+
+/**
+ * Select and prioritize opponent replies by combining `selectOpponentReplies` with the
+ * opponent replies the player actually faces in `personalBook.nodes[fenBefore].opponentMoves`.
+ *
+ * - Opponent replies actually faced in the player's indexed games (`games > 0`) are included
+ *   (even if below Lichess population `minOpponentFreq`) and ordered first by personal frequency.
+ */
+export function selectPersonalBiasedOpponentReplies(
+  fenBefore: NormalizedFen,
+  response: LichessExplorerResponse,
+  config: VenomConfig,
+  personalBook?: PersonalBook | null,
+): RepertoireEdge[] {
+  const baseReplies = selectOpponentReplies(fenBefore, response, config);
+  if (!personalBook) return baseReplies;
+
+  const personalNode = personalBook.nodes[fenBefore];
+  if (!personalNode) return baseReplies;
+
+  const personalOppMoves = Object.values(personalNode.opponentMoves)
+    .filter((m) => m.games > 0)
+    .sort((a, b) => b.games - a.games);
+
+  if (personalOppMoves.length === 0) return baseReplies;
+
+  const turn: Color = fenBefore.split(' ')[1] === 'b' ? 'b' : 'w';
+  const byUci = new Map<string, RepertoireEdge>();
+  for (const edge of baseReplies) {
+    byUci.set(edge.uci, edge);
+  }
+
+  for (const pm of personalOppMoves) {
+    if (byUci.has(pm.uci)) continue;
+    const rawMatch = response.moves.find((m) => m.uci === pm.uci || m.san === pm.san);
+    if (rawMatch) {
+      const gameCount = (rawMatch.white ?? 0) + (rawMatch.draws ?? 0) + (rawMatch.black ?? 0);
+      const wins = turn === 'w' ? (rawMatch.white ?? 0) : (rawMatch.black ?? 0);
+      byUci.set(pm.uci, {
+        uci: pm.uci,
+        san: pm.san,
+        nextFen: pm.nextFen,
+        nags: [],
+        annotations: { arrows: [], circles: [] },
+        gameCount: Math.max(gameCount, pm.games),
+        winRate: gameCount > 0 ? wins / gameCount : pm.wins / pm.games,
+        drawRate: gameCount > 0 ? (rawMatch.draws ?? 0) / gameCount : pm.draws / pm.games,
+        evalCp: rawMatch.evalCp,
+      });
+    } else {
+      byUci.set(pm.uci, {
+        uci: pm.uci,
+        san: pm.san,
+        nextFen: pm.nextFen,
+        nags: [],
+        annotations: { arrows: [], circles: [] },
+        gameCount: pm.games,
+        winRate: pm.games > 0 ? pm.losses / pm.games : 0.5,
+        drawRate: pm.games > 0 ? pm.draws / pm.games : 0,
+      });
+    }
+  }
+
+  const personalGamesByUci = getPersonalOpponentMoveCounts(fenBefore, personalBook);
+
+  return Array.from(byUci.values()).sort((a, b) => {
+    const pA = personalGamesByUci[a.uci] ?? 0;
+    const pB = personalGamesByUci[b.uci] ?? 0;
+    if (pA !== pB) return pB - pA;
+    return (b.gameCount ?? 0) - (a.gameCount ?? 0);
+  });
+}
+
+/**
+ * Scan a built `repertoire` against `personalBook` and return all positions where the
+ * builder's recommended move replaces the user's most-played personal habit.
+ */
+export function findHabitReplacementsInRepertoire(
+  repertoire: Repertoire,
+  personalBook?: PersonalBook | null,
+): HabitReplacementEntry[] {
+  if (!personalBook) return [];
+  const entries: HabitReplacementEntry[] = [];
+
+  for (const node of Object.values(repertoire.nodes)) {
+    if (node.turn !== repertoire.color || node.edges.length === 0) continue;
+    const habit = detectPersonalHabitAtNode(node.fen, personalBook);
+    if (!habit) continue;
+
+    const chosen = node.edges[0]!;
+    if (chosen.uci !== habit.uci) {
+      entries.push({
+        fen: node.fen,
+        previousHabitUci: habit.uci,
+        previousHabitSan: habit.san,
+        previousGames: habit.games,
+        previousWinRate: habit.winRate,
+        previousDrawRate: habit.drawRate,
+        replacementUci: chosen.uci,
+        replacementSan: chosen.san,
+        replacementVenomScore: chosen.venomScore,
+        replacementWinRate: chosen.winRate,
+      });
+    }
+  }
+
+  return entries.sort((a, b) => b.previousGames - a.previousGames);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Anti-Dry Sharpness & Opponent Cliff Filtering Helpers                      */
+/* -------------------------------------------------------------------------- */
+
+function resolveNextFenForExplorerMove(
+  fenBefore: NormalizedFen,
+  rawMove: LichessExplorerMove,
+  fallbackUci?: string,
+): NormalizedFen | null {
+  try {
+    const chess = new Chess(`${fenBefore} 0 1`);
+    let played = null;
+    if (rawMove.san) {
+      try {
+        played = chess.move(rawMove.san);
+      } catch {
+        played = null;
+      }
+    }
+    const uci = rawMove.uci || fallbackUci || '';
+    if (!played && uci.length >= 4) {
+      const from = uci.slice(0, 2);
+      const to = uci.slice(2, 4);
+      const promotion = uci.slice(4, 5) || undefined;
+      try {
+        played = chess.move({ from, to, promotion });
+      } catch {
+        played = null;
+      }
+    }
+    return played ? normalizeFen(chess.fen()) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Synthesize fallback MultiPV evaluations when a Lichess Explorer move does not carry
+ * explicit `multiPvEvalsCp` (e.g., from evalCp + drawRate/pickRate heuristic).
+ */
+function resolveMultiPvEvals(rawMove: LichessExplorerMove | undefined, edge?: RepertoireEdge): number[] {
+  if (rawMove?.multiPvEvalsCp && rawMove.multiPvEvalsCp.length > 0) {
+    return rawMove.multiPvEvalsCp;
+  }
+  const baseEval = rawMove?.evalCp ?? edge?.evalCp ?? 0;
+  const drawRate =
+    edge?.drawRate ??
+    (() => {
+      if (!rawMove) return 0.25;
+      const total = (rawMove.white ?? 0) + (rawMove.draws ?? 0) + (rawMove.black ?? 0);
+      return total > 0 ? (rawMove.draws ?? 0) / total : 0.25;
+    })();
+  // Estimate MultiPV spread from decisiveness when explicit MultiPV lines aren't attached
+  const spread = Math.max(0, Math.round((1 - drawRate) * 70));
+  return [baseEval, baseEval - Math.round(spread * 0.75), baseEval - spread];
+}
+
+/**
+ * Compute `SharpnessAndCliffResult` (`{ sharpnessIndex, opponentCliffCp, isDry }`) for
+ * a set of candidate edges at `fenBefore` using `computeSharpnessAndCliff`.
+ */
+export function evaluateCandidatesSharpness(
+  candidates: RepertoireEdge[],
+  response?: LichessExplorerResponse,
+): Record<string, SharpnessAndCliffResult> {
+  const result: Record<string, SharpnessAndCliffResult> = {};
+  for (const cand of candidates) {
+    const rawMatch = response?.moves.find((m) => m.uci === cand.uci || m.san === cand.san);
+    const drawRate =
+      cand.drawRate ??
+      (() => {
+        if (!rawMatch) return 0;
+        const total = (rawMatch.white ?? 0) + (rawMatch.draws ?? 0) + (rawMatch.black ?? 0);
+        return total > 0 ? (rawMatch.draws ?? 0) / total : 0;
+      })();
+    const multiPv = resolveMultiPvEvals(rawMatch, cand);
+    result[cand.uci] = computeSharpnessAndCliff(multiPv, drawRate, cand.nextFen);
+  }
+  return result;
+}
+
+/**
+ * Filter out dry (`isDry === true`) and flat-cliff (`opponentCliffCp < minOpponentCliffCp`)
+ * candidates when Anti-Dry / Force Sharpness is enabled.
+ */
+export function filterAntiDryCandidates(
+  candidates: RepertoireEdge[],
+  sharpnessMap: Record<string, SharpnessAndCliffResult>,
+  antiDryEnabled: boolean,
+  minOpponentCliffCp: number,
+): { filtered: RepertoireEdge[]; removedCount: number } {
+  if (!antiDryEnabled) {
+    return { filtered: candidates, removedCount: 0 };
+  }
+  const filtered = candidates.filter((cand) => {
+    const metrics = sharpnessMap[cand.uci] ?? computeSharpnessAndCliff([], cand.drawRate ?? 0, cand.nextFen);
+    return !metrics.isDry && metrics.opponentCliffCp >= minOpponentCliffCp;
+  });
+  return {
+    filtered,
+    removedCount: Math.max(0, candidates.length - filtered.length),
+  };
+}
+
+/**
+ * Wrap `evaluateMoveDropCp` so that when `antiDryEnabled` is active, any move flagged as
+ * `isDry` or with `opponentCliffCp < minOpponentCliffCp` by `computeSharpnessAndCliff`
+ * receives a disqualifying centipawn loss (`maxEvalDropCp + 1000`).
+ */
+export function createAntiDryEvalDropGate(options: {
+  antiDryEnabled: boolean;
+  minOpponentCliffCp: number;
+  maxEvalDropCp: number;
+  baseEvaluateMoveDropCp?: AutoBuildBranchOptions['evaluateMoveDropCp'];
+}): AutoBuildBranchOptions['evaluateMoveDropCp'] {
+  const { antiDryEnabled, minOpponentCliffCp, maxEvalDropCp, baseEvaluateMoveDropCp } = options;
+  if (!antiDryEnabled) {
+    return baseEvaluateMoveDropCp;
+  }
+
+  return async (fenBefore: NormalizedFen, uci: string, rawMove: LichessExplorerMove) => {
+    const total = (rawMove.white ?? 0) + (rawMove.draws ?? 0) + (rawMove.black ?? 0);
+    const drawRate = total > 0 ? (rawMove.draws ?? 0) / total : 0;
+    const nextFen = resolveNextFenForExplorerMove(fenBefore, rawMove, uci) ?? fenBefore;
+    const multiPv = resolveMultiPvEvals(rawMove);
+    const metrics = computeSharpnessAndCliff(multiPv, drawRate, nextFen);
+
+    if (metrics.isDry || metrics.opponentCliffCp < minOpponentCliffCp) {
+      return maxEvalDropCp + 1000;
+    }
+
+    if (baseEvaluateMoveDropCp) {
+      return await baseEvaluateMoveDropCp(fenBefore, uci, rawMove);
+    }
+    return rawMove.evalLossCp ?? 0;
+  };
 }

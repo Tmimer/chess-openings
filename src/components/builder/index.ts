@@ -7,10 +7,19 @@ export {
   OPENING_PRESETS,
   STYLE_PRESET_META,
   cloneRepertoire,
+  createAntiDryEvalDropGate,
+  detectPersonalHabitAtNode,
+  evaluateCandidatesSharpness,
+  filterAntiDryCandidates,
+  findHabitReplacementsInRepertoire,
+  getPersonalOpponentMoveCounts,
   mergeRepertoires,
+  selectPersonalBiasedOpponentReplies,
 } from './builderUtils';
 export type {
+  HabitReplacementEntry,
   LichessSpeed,
   OpeningPreset,
+  PersonalHabitSummary,
   StylePreset,
 } from './builderUtils';

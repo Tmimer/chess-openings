@@ -251,12 +251,14 @@ export class StockfishUciBridge {
             return;
           }
         }
-        // Also provide a microtask fallback in case a mock worker does not emit `bestmove` on `stop`
-        queueMicrotask(() => {
-          if (this.activeEval === previous && this.pendingNextEval === startThisEval) {
-            this.finishActiveEvaluation('0000');
-          }
-        });
+        // Provide a short timeout fallback in case an async mock worker does not emit `bestmove` on `stop`
+        if (this.activeEval === previous) {
+          setTimeout(() => {
+            if (this.activeEval === previous && this.pendingNextEval === startThisEval) {
+              this.finishActiveEvaluation('0000');
+            }
+          }, 250);
+        }
       } else {
         startThisEval();
       }

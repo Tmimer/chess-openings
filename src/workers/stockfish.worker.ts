@@ -285,6 +285,118 @@ export function createStockfishWorkerEngine(
   };
 }
 
+/**
+ * Instantiate a `LowLevelUciEngine` from Stockfish Emscripten JS source (`stockfish.wasm.js`
+ * or `stockfish.js`) and an optional preloaded `stockfish.wasm` binary buffer.
+ */
+export function createWasmLowLevelEngine(
+  wasmJsSource: string,
+  wasmBinary?: ArrayBuffer,
+  basePath = '/stockfish/',
+): LowLevelUciEngine {
+  const listeners = new Set<(line: string) => void>();
+  const normalizedBase = basePath.endsWith('/') ? basePath : `${basePath}/`;
+
+  const emitLine = (raw: unknown) => {
+    const text = typeof raw === 'string' ? raw : String(raw ?? '');
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      for (const listener of [...listeners]) {
+        listener(trimmed);
+      }
+    }
+  };
+
+  const moduleSeed: {
+    wasmBinary?: ArrayBuffer;
+    locateFile: (file: string) => string;
+    print: (line: string) => void;
+    sendUciCommand?: (cmd: string) => void;
+  } = {
+    wasmBinary,
+    locateFile: (file: string) => `${normalizedBase}${file}`,
+    print: (line: string) => emitLine(line),
+  };
+
+  const runner = new Function(
+    'Module',
+    'postMessage',
+    'close',
+    'process',
+    `${wasmJsSource}\nreturn Module;`,
+  ) as (
+    mod: typeof moduleSeed,
+    postMsg: (line: string) => void,
+    closeFn: () => void,
+    proc: undefined,
+  ) => typeof moduleSeed;
+
+  const initializedModule = runner(
+    moduleSeed,
+    (line: string) => emitLine(line),
+    () => {
+      listeners.clear();
+    },
+    undefined,
+  );
+
+  return {
+    postMessage(command: string) {
+      initializedModule.sendUciCommand?.(command);
+    },
+    addMessageListener(listener: (line: string) => void) {
+      listeners.add(listener);
+    },
+    terminate() {
+      try {
+        initializedModule.sendUciCommand?.('quit');
+      } catch {
+        // Ignore quit errors on teardown
+      }
+      listeners.clear();
+    },
+  };
+}
+
+/**
+ * Load the real single-threaded Stockfish WASM (or ASM.js fallback) from `public/stockfish/`
+ * inside a browser Web Worker.
+ */
+export async function loadBrowserStockfishWasmEngine(
+  baseUrl = '/stockfish',
+): Promise<LowLevelUciEngine> {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const wasmSupported =
+    typeof WebAssembly === 'object' &&
+    typeof WebAssembly.validate === 'function' &&
+    WebAssembly.validate(Uint8Array.of(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00));
+
+  if (wasmSupported) {
+    const [jsRes, wasmRes] = await Promise.all([
+      fetch(`${cleanBase}/stockfish.wasm.js`, { credentials: 'same-origin' }),
+      fetch(`${cleanBase}/stockfish.wasm`, { credentials: 'same-origin' }),
+    ]);
+    if (!jsRes.ok || !wasmRes.ok) {
+      throw new Error(
+        `Failed to fetch Stockfish WASM assets (${jsRes.status}/${wasmRes.status})`,
+      );
+    }
+    const [jsSource, wasmBuffer] = await Promise.all([
+      jsRes.text(),
+      wasmRes.arrayBuffer(),
+    ]);
+    return createWasmLowLevelEngine(jsSource, wasmBuffer, `${cleanBase}/`);
+  }
+
+  const asmRes = await fetch(`${cleanBase}/stockfish.js`, { credentials: 'same-origin' });
+  if (!asmRes.ok) {
+    throw new Error(`Failed to fetch Stockfish ASM.js asset (${asmRes.status})`);
+  }
+  const asmSource = await asmRes.text();
+  return createWasmLowLevelEngine(asmSource, undefined, `${cleanBase}/`);
+}
+
 // Bind to Web Worker global scope when executed inside a Worker thread.
 const isDedicatedWorkerScope =
   typeof globalThis !== 'undefined' &&
@@ -295,10 +407,35 @@ if (isDedicatedWorkerScope) {
     postMessage: (data: string) => void;
     addEventListener: (type: 'message', listener: (event: MessageEvent<string>) => void) => void;
   };
-  const controller = createStockfishWorkerEngine((line) => {
-    workerGlobal.postMessage(line);
-  });
+
+  let activeController: StockfishWorkerController | null = null;
+  const pendingCommands: string[] = [];
+
   workerGlobal.addEventListener('message', (event: MessageEvent<string>) => {
-    controller.handleCommand(typeof event.data === 'string' ? event.data : String(event.data ?? ''));
+    const cmd = typeof event.data === 'string' ? event.data : String(event.data ?? '');
+    if (activeController) {
+      activeController.handleCommand(cmd);
+    } else {
+      pendingCommands.push(cmd);
+    }
   });
+
+  void loadBrowserStockfishWasmEngine('/stockfish')
+    .then((wasmEngine) => {
+      activeController = createStockfishWorkerEngine((line) => {
+        workerGlobal.postMessage(line);
+      }, wasmEngine);
+    })
+    .catch(() => {
+      activeController = createStockfishWorkerEngine((line) => {
+        workerGlobal.postMessage(line);
+      }, null);
+    })
+    .finally(() => {
+      if (activeController) {
+        for (const cmd of pendingCommands.splice(0, pendingCommands.length)) {
+          activeController.handleCommand(cmd);
+        }
+      }
+    });
 }

@@ -1,0 +1,649 @@
+/**
+ * Fast Ply-30 PGN & Game Stream Indexer Web Worker (`src/workers/pgnIndexer.worker.ts`).
+ *
+ * Parses game moves up to ply 30 (15 full moves), normalizes each position's FEN via
+ * 4-field `normalizeFen` (invariant #1) so transpositions merge into a single `PersonalNode`,
+ * and incrementally aggregates personal statistics (`games`, `wins`, `draws`, `losses`,
+ * `lastPlayedMs`, `avgOpponentRating`) for both White and Black `PersonalBook` instances.
+ */
+import { Chess } from 'chess.js';
+import type { Move, Square } from 'chess.js';
+import { normalizeFen, STANDARD_START_FEN } from '../core/pgnCompiler';
+import type {
+  Color,
+  NormalizedFen,
+  PersonalBook,
+  PersonalMoveStat,
+  PersonalNode,
+} from '../core/types';
+
+export const MAX_OPENING_PLIES = 30;
+
+export interface IndexingProgress {
+  monthsCompleted: number;
+  totalMonths: number;
+  gamesIndexed: number;
+}
+
+/** Chess.com monthly archive game shape. */
+export interface ChessComArchiveGame {
+  url?: string;
+  pgn?: string;
+  end_time?: number;
+  time_class?: string;
+  rules?: string;
+  white?: {
+    username?: string;
+    rating?: number;
+    result?: string;
+  };
+  black?: {
+    username?: string;
+    rating?: number;
+    result?: string;
+  };
+}
+
+/** Lichess NDJSON game shape (`/api/games/user/{username}`). */
+export interface LichessNdjsonGame {
+  id?: string;
+  variant?: string;
+  speed?: string;
+  createdAt?: number;
+  lastMoveAt?: number;
+  status?: string;
+  winner?: 'white' | 'black';
+  moves?: string;
+  pgn?: string;
+  initialFen?: string;
+  players?: {
+    white?: {
+      user?: { name?: string; id?: string };
+      rating?: number;
+    };
+    black?: {
+      user?: { name?: string; id?: string };
+      rating?: number;
+    };
+  };
+}
+
+export type IndexableGameInput = string | ChessComArchiveGame | LichessNdjsonGame;
+
+export interface DualPersonalBooks {
+  white?: PersonalBook;
+  black?: PersonalBook;
+}
+
+/** Create an empty `PersonalBook` initialized with the root position node. */
+export function createEmptyPersonalBook(params: {
+  id?: string;
+  username: string;
+  platform: 'chesscom' | 'lichess';
+  color: Color;
+  lastSyncedTimestampMs?: number;
+  sealedArchiveMonths?: string[];
+}): PersonalBook {
+  const rootFen = normalizeFen(STANDARD_START_FEN);
+  const rootNode: PersonalNode = {
+    fen: rootFen,
+    turn: 'w',
+    totalGames: 0,
+    wins: 0,
+    draws: 0,
+    losses: 0,
+    playerMoves: {},
+    opponentMoves: {},
+  };
+
+  return {
+    id: params.id ?? `${params.platform}-${params.username.toLowerCase()}-${params.color}`,
+    username: params.username,
+    platform: params.platform,
+    color: params.color,
+    totalGamesIndexed: 0,
+    sealedArchiveMonths: params.sealedArchiveMonths ? [...params.sealedArchiveMonths] : [],
+    lastSyncedTimestampMs: params.lastSyncedTimestampMs ?? 0,
+    nodes: {
+      [rootFen]: rootNode,
+    } as Record<NormalizedFen, PersonalNode>,
+  };
+}
+
+interface ExtractedGameData {
+  whiteUsername: string;
+  blackUsername: string;
+  whiteRating: number;
+  blackRating: number;
+  winner: 'w' | 'b' | 'd';
+  playedAtMs: number;
+  startFen: string;
+  sanOrUciMoves: string[];
+}
+
+const CHESSCOM_LOSS_RESULTS = new Set([
+  'checkmated',
+  'timeout',
+  'resigned',
+  'lose',
+  'abandoned',
+  'kingofthehill',
+  'threecheck',
+  'bughousepartnerlose',
+]);
+
+const CHESSCOM_DRAW_RESULTS = new Set([
+  'agreed',
+  'repetition',
+  'stalemate',
+  'insufficient',
+  '50move',
+  'timevsinsufficient',
+]);
+
+function parsePgnTagsAndMovetext(pgn: string): {
+  tags: Record<string, string>;
+  moves: string[];
+} {
+  const tags: Record<string, string> = {};
+  const tagRegex = /\[\s*(\w+)\s+"((?:[^"\\]|\\.)*)"\s*\]/g;
+  for (const match of pgn.matchAll(tagRegex)) {
+    const key = match[1]?.toLowerCase();
+    const val = (match[2] ?? '').replace(/\\(.)/g, '$1');
+    if (key) tags[key] = val;
+  }
+
+  // Strip tag pairs, comments `{...}`, `;...`, variations `(...)` (keep only main game played),
+  // NAGs `$1`, move numbers, and game termination markers.
+  let body = pgn.replace(/\[\s*\w+\s+"(?:[^"\\]|\\.)*"\s*\]/g, ' ');
+  body = body.replace(/\{[^}]*\}/g, ' ');
+  body = body.replace(/;[^\n]*/g, ' ');
+
+  // Remove parenthetical side variations (since personal games index the actual move played)
+  let prev = '';
+  while (prev !== body) {
+    prev = body;
+    body = body.replace(/\([^()]*\)/g, ' ');
+  }
+
+  body = body
+    .replace(/\$\d+/g, ' ')
+    .replace(/\b\d+\s*\.+/g, ' ')
+    .replace(/\b(?:1-0|0-1|1\/2-1\/2|\*)\b/g, ' ');
+
+  const rawTokens = body
+    .split(/\s+/)
+    .map((t) => t.replace(/[!?]+$/g, '').trim())
+    .filter(Boolean);
+
+  const moves: string[] = [];
+  for (const tok of rawTokens) {
+    if (moves.length >= MAX_OPENING_PLIES) break;
+    const normalizedCastle = /^[O0](-[O0]){1,2}[+#]?$/.test(tok)
+      ? tok.replace(/0/g, 'O')
+      : tok;
+    moves.push(normalizedCastle);
+  }
+
+  return { tags, moves };
+}
+
+function parseTimestampFromPgnTags(tags: Record<string, string>): number {
+  const dateStr = tags['utcdate'] ?? tags['date'];
+  const timeStr = tags['utctime'] ?? tags['endtime'] ?? '00:00:00';
+  if (!dateStr || dateStr.includes('?')) return 0;
+  const isoDate = dateStr.replace(/\./g, '-');
+  const cleanTime = timeStr.split(' ')[0] ?? '00:00:00';
+  const parsed = Date.parse(`${isoDate}T${cleanTime}Z`);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function extractGameData(input: IndexableGameInput): ExtractedGameData | null {
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed) return null;
+    // Check if the string is an NDJSON line (starts with `{`)
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsedJson = JSON.parse(trimmed) as LichessNdjsonGame & ChessComArchiveGame;
+        return extractGameData(parsedJson);
+      } catch {
+        return null;
+      }
+    }
+    const { tags, moves } = parsePgnTagsAndMovetext(trimmed);
+    if (moves.length === 0) return null;
+    if (tags['variant'] && tags['variant'].toLowerCase() !== 'standard') {
+      return null;
+    }
+
+    const res = tags['result'] ?? '*';
+    const winner: 'w' | 'b' | 'd' =
+      res === '1-0' ? 'w' : res === '0-1' ? 'b' : 'd';
+
+    return {
+      whiteUsername: tags['white'] ?? '',
+      blackUsername: tags['black'] ?? '',
+      whiteRating: Number(tags['whiteelo'] ?? 1500) || 1500,
+      blackRating: Number(tags['blackelo'] ?? 1500) || 1500,
+      winner,
+      playedAtMs: parseTimestampFromPgnTags(tags),
+      startFen: tags['fen'] ?? STANDARD_START_FEN,
+      sanOrUciMoves: moves,
+    };
+  }
+
+  // Lichess NDJSON object check
+  if ('players' in input || 'moves' in input || 'createdAt' in input || 'lastMoveAt' in input) {
+    const lichess = input as LichessNdjsonGame;
+    if (lichess.variant && lichess.variant !== 'standard') return null;
+
+    let sanOrUciMoves: string[] = [];
+    let tags: Record<string, string> = {};
+    if (typeof lichess.moves === 'string' && lichess.moves.trim().length > 0) {
+      sanOrUciMoves = lichess.moves
+        .trim()
+        .split(/\s+/)
+        .slice(0, MAX_OPENING_PLIES);
+    } else if (typeof lichess.pgn === 'string' && lichess.pgn.trim().length > 0) {
+      const parsed = parsePgnTagsAndMovetext(lichess.pgn);
+      sanOrUciMoves = parsed.moves;
+      tags = parsed.tags;
+    }
+    if (sanOrUciMoves.length === 0) return null;
+
+    const whiteUsername =
+      lichess.players?.white?.user?.name ??
+      lichess.players?.white?.user?.id ??
+      tags['white'] ??
+      '';
+    const blackUsername =
+      lichess.players?.black?.user?.name ??
+      lichess.players?.black?.user?.id ??
+      tags['black'] ??
+      '';
+    const whiteRating =
+      lichess.players?.white?.rating ?? (Number(tags['whiteelo'] ?? 1500) || 1500);
+    const blackRating =
+      lichess.players?.black?.rating ?? (Number(tags['blackelo'] ?? 1500) || 1500);
+
+    const winner: 'w' | 'b' | 'd' =
+      lichess.winner === 'white'
+        ? 'w'
+        : lichess.winner === 'black'
+          ? 'b'
+          : tags['result'] === '1-0'
+            ? 'w'
+            : tags['result'] === '0-1'
+              ? 'b'
+              : 'd';
+
+    const playedAtMs =
+      lichess.lastMoveAt ?? lichess.createdAt ?? parseTimestampFromPgnTags(tags);
+    const startFen =
+      lichess.initialFen && lichess.initialFen !== 'startpos'
+        ? lichess.initialFen
+        : (tags['fen'] ?? STANDARD_START_FEN);
+
+    return {
+      whiteUsername,
+      blackUsername,
+      whiteRating,
+      blackRating,
+      winner,
+      playedAtMs,
+      startFen,
+      sanOrUciMoves,
+    };
+  }
+
+  // Chess.com archive game object
+  const cc = input as ChessComArchiveGame;
+  if (cc.rules && cc.rules !== 'chess') return null;
+
+  let sanOrUciMoves: string[] = [];
+  let tags: Record<string, string> = {};
+  if (typeof cc.pgn === 'string' && cc.pgn.trim().length > 0) {
+    const parsed = parsePgnTagsAndMovetext(cc.pgn);
+    sanOrUciMoves = parsed.moves;
+    tags = parsed.tags;
+  }
+  if (sanOrUciMoves.length === 0) return null;
+
+  const whiteUsername = cc.white?.username ?? tags['white'] ?? '';
+  const blackUsername = cc.black?.username ?? tags['black'] ?? '';
+  const whiteRating = cc.white?.rating ?? (Number(tags['whiteelo'] ?? 1500) || 1500);
+  const blackRating = cc.black?.rating ?? (Number(tags['blackelo'] ?? 1500) || 1500);
+
+  let winner: 'w' | 'b' | 'd' = 'd';
+  if (cc.white?.result === 'win' || CHESSCOM_LOSS_RESULTS.has(cc.black?.result ?? '')) {
+    winner = 'w';
+  } else if (cc.black?.result === 'win' || CHESSCOM_LOSS_RESULTS.has(cc.white?.result ?? '')) {
+    winner = 'b';
+  } else if (
+    CHESSCOM_DRAW_RESULTS.has(cc.white?.result ?? '') ||
+    CHESSCOM_DRAW_RESULTS.has(cc.black?.result ?? '')
+  ) {
+    winner = 'd';
+  } else if (tags['result'] === '1-0') {
+    winner = 'w';
+  } else if (tags['result'] === '0-1') {
+    winner = 'b';
+  }
+
+  const playedAtMs =
+    typeof cc.end_time === 'number'
+      ? cc.end_time * 1000
+      : parseTimestampFromPgnTags(tags);
+
+  return {
+    whiteUsername,
+    blackUsername,
+    whiteRating,
+    blackRating,
+    winner,
+    playedAtMs,
+    startFen: tags['fen'] ?? STANDARD_START_FEN,
+    sanOrUciMoves,
+  };
+}
+
+function ensurePersonalNode(book: PersonalBook, fen: NormalizedFen): PersonalNode {
+  let node = book.nodes[fen];
+  if (!node) {
+    const turn: Color = fen.split(' ')[1] === 'b' ? 'b' : 'w';
+    node = {
+      fen,
+      turn,
+      totalGames: 0,
+      wins: 0,
+      draws: 0,
+      losses: 0,
+      playerMoves: {},
+      opponentMoves: {},
+    };
+    book.nodes[fen] = node;
+  }
+  return node;
+}
+
+function updateMoveStatMap(
+  map: Record<string, PersonalMoveStat>,
+  uci: string,
+  san: string,
+  nextFen: NormalizedFen,
+  winInc: number,
+  drawInc: number,
+  lossInc: number,
+  playedAtMs: number,
+  opponentRating: number,
+): void {
+  const existing = map[uci];
+  if (!existing) {
+    map[uci] = {
+      uci,
+      san,
+      nextFen,
+      games: 1,
+      wins: winInc,
+      draws: drawInc,
+      losses: lossInc,
+      lastPlayedMs: playedAtMs,
+      avgOpponentRating: opponentRating,
+    };
+    return;
+  }
+
+  const totalRating = existing.avgOpponentRating * existing.games + opponentRating;
+  existing.games += 1;
+  existing.wins += winInc;
+  existing.draws += drawInc;
+  existing.losses += lossInc;
+  existing.lastPlayedMs = Math.max(existing.lastPlayedMs, playedAtMs);
+  existing.avgOpponentRating = Number((totalRating / existing.games).toFixed(1));
+}
+
+function playFlexibleMove(chess: Chess, token: string): Move | null {
+  try {
+    return chess.move(token);
+  } catch {
+    if (/^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(token)) {
+      const from = token.slice(0, 2) as Square;
+      const to = token.slice(2, 4) as Square;
+      const promotion = token.slice(4, 5)?.toLowerCase() || undefined;
+      try {
+        return chess.move({ from, to, promotion });
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+/**
+ * Index a single game up to `maxPlies` (default 30) into a target `PersonalBook`.
+ * Returns `true` if the game matched `book.username` and `book.color` and was indexed.
+ */
+export function indexGameIntoBook(
+  gameInput: IndexableGameInput,
+  book: PersonalBook,
+  maxPlies = MAX_OPENING_PLIES,
+): boolean {
+  const data = extractGameData(gameInput);
+  if (!data) return false;
+
+  const targetUser = book.username.trim().toLowerCase();
+  const isWhite = data.whiteUsername.trim().toLowerCase() === targetUser;
+  const isBlack = data.blackUsername.trim().toLowerCase() === targetUser;
+
+  const playerColor: Color | null =
+    book.color === 'w' && isWhite ? 'w' : book.color === 'b' && isBlack ? 'b' : null;
+  if (!playerColor) return false;
+
+  let chess: Chess;
+  try {
+    chess = new Chess(data.startFen);
+  } catch {
+    return false;
+  }
+
+  const winInc = data.winner === playerColor ? 1 : 0;
+  const drawInc = data.winner === 'd' ? 1 : 0;
+  const lossInc = data.winner !== 'd' && data.winner !== playerColor ? 1 : 0;
+  const opponentRating = playerColor === 'w' ? data.blackRating : data.whiteRating;
+  const playedAtMs = data.playedAtMs;
+
+  const visitedNodesInGame = new Set<NormalizedFen>();
+  const recordNodeVisit = (fen: NormalizedFen): PersonalNode => {
+    const node = ensurePersonalNode(book, fen);
+    if (!visitedNodesInGame.has(fen)) {
+      visitedNodesInGame.add(fen);
+      node.totalGames += 1;
+      node.wins += winInc;
+      node.draws += drawInc;
+      node.losses += lossInc;
+    }
+    return node;
+  };
+
+  let curFen = normalizeFen(chess.fen());
+  let curNode = recordNodeVisit(curFen);
+
+  const pliesLimit = Math.min(maxPlies, data.sanOrUciMoves.length);
+  let playedAnyMove = false;
+
+  for (let ply = 0; ply < pliesLimit; ply++) {
+    const token = data.sanOrUciMoves[ply]!;
+    const move = playFlexibleMove(chess, token);
+    if (!move) break;
+
+    playedAnyMove = true;
+    const uci = `${move.from}${move.to}${move.promotion ?? ''}`;
+    const san = move.san;
+    const nextFen = normalizeFen(chess.fen());
+
+    const targetMap =
+      curNode.turn === playerColor ? curNode.playerMoves : curNode.opponentMoves;
+    updateMoveStatMap(
+      targetMap,
+      uci,
+      san,
+      nextFen,
+      winInc,
+      drawInc,
+      lossInc,
+      playedAtMs,
+      opponentRating,
+    );
+
+    curFen = nextFen;
+    curNode = recordNodeVisit(curFen);
+  }
+
+  if (!playedAnyMove) return false;
+
+  book.totalGamesIndexed += 1;
+  if (playedAtMs > book.lastSyncedTimestampMs) {
+    book.lastSyncedTimestampMs = playedAtMs;
+  }
+  return true;
+}
+
+/**
+ * Index a single game into a `{ white, black }` pair of `PersonalBook`s.
+ * Automatically routes the game to the White or Black book depending on which color `username` played.
+ */
+export function indexGameIntoPersonalBooks(
+  gameInput: IndexableGameInput,
+  books: DualPersonalBooks,
+  maxPlies = MAX_OPENING_PLIES,
+): boolean {
+  let indexed = false;
+  if (books.white && indexGameIntoBook(gameInput, books.white, maxPlies)) {
+    indexed = true;
+  }
+  if (books.black && indexGameIntoBook(gameInput, books.black, maxPlies)) {
+    indexed = true;
+  }
+  return indexed;
+}
+
+/**
+ * Index a batch of games (or multi-game PGN text) into `PersonalBook`(s) and emit progress.
+ */
+export function indexGamesBatch(
+  games: Iterable<IndexableGameInput>,
+  books: PersonalBook | DualPersonalBooks,
+  options: {
+    maxPlies?: number;
+    monthsCompleted?: number;
+    totalMonths?: number;
+    onProgress?: (progress: IndexingProgress) => void;
+  } = {},
+): number {
+  const dualBooks: DualPersonalBooks =
+    'color' in books
+      ? books.color === 'w'
+        ? { white: books }
+        : { black: books }
+      : books;
+
+  const maxPlies = options.maxPlies ?? MAX_OPENING_PLIES;
+  let newlyIndexed = 0;
+
+  for (const item of games) {
+    if (indexGameIntoPersonalBooks(item, dualBooks, maxPlies)) {
+      newlyIndexed += 1;
+    }
+  }
+
+  const totalIndexed =
+    (dualBooks.white?.totalGamesIndexed ?? 0) + (dualBooks.black?.totalGamesIndexed ?? 0);
+
+  options.onProgress?.({
+    monthsCompleted: options.monthsCompleted ?? 1,
+    totalMonths: options.totalMonths ?? 1,
+    gamesIndexed: totalIndexed,
+  });
+
+  return newlyIndexed;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Web Worker Message Bridge                                                  */
+/* -------------------------------------------------------------------------- */
+
+export interface PgnIndexerWorkerRequest {
+  type: 'index-batch';
+  games: IndexableGameInput[];
+  whiteBook?: PersonalBook;
+  blackBook?: PersonalBook;
+  monthsCompleted?: number;
+  totalMonths?: number;
+  maxPlies?: number;
+}
+
+export interface PgnIndexerWorkerResponse {
+  type: 'progress' | 'complete';
+  progress: IndexingProgress;
+  whiteBook?: PersonalBook;
+  blackBook?: PersonalBook;
+}
+
+export function handlePgnIndexerWorkerMessage(
+  request: PgnIndexerWorkerRequest,
+  emit: (response: PgnIndexerWorkerResponse) => void,
+): void {
+  const books: DualPersonalBooks = {
+    white: request.whiteBook,
+    black: request.blackBook,
+  };
+
+  indexGamesBatch(request.games, books, {
+    maxPlies: request.maxPlies ?? MAX_OPENING_PLIES,
+    monthsCompleted: request.monthsCompleted ?? 1,
+    totalMonths: request.totalMonths ?? 1,
+    onProgress: (progress) => {
+      emit({
+        type: 'progress',
+        progress,
+        whiteBook: books.white,
+        blackBook: books.black,
+      });
+    },
+  });
+
+  const gamesIndexed =
+    (books.white?.totalGamesIndexed ?? 0) + (books.black?.totalGamesIndexed ?? 0);
+
+  emit({
+    type: 'complete',
+    progress: {
+      monthsCompleted: request.monthsCompleted ?? 1,
+      totalMonths: request.totalMonths ?? 1,
+      gamesIndexed,
+    },
+    whiteBook: books.white,
+    blackBook: books.black,
+  });
+}
+
+const isDedicatedWorkerScope =
+  typeof globalThis !== 'undefined' &&
+  typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope !== 'undefined';
+
+if (isDedicatedWorkerScope) {
+  const workerGlobal = globalThis as unknown as {
+    postMessage: (data: PgnIndexerWorkerResponse) => void;
+    addEventListener: (
+      type: 'message',
+      listener: (event: MessageEvent<PgnIndexerWorkerRequest>) => void,
+    ) => void;
+  };
+  workerGlobal.addEventListener('message', (event: MessageEvent<PgnIndexerWorkerRequest>) => {
+    if (event.data && event.data.type === 'index-batch') {
+      handlePgnIndexerWorkerMessage(event.data, (res) => workerGlobal.postMessage(res));
+    }
+  });
+}

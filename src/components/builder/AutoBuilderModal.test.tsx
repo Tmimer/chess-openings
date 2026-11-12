@@ -5,7 +5,7 @@ import { DexieExplorerCache, LichessExplorerQueue } from '../../core/lichessAuto
 import type { LichessExplorerResponse } from '../../core/lichessAutoBuilder';
 import { normalizeFen, STANDARD_START_FEN } from '../../core/pgnCompiler';
 import { fromFsrsCard } from '../../core/types';
-import type { Repertoire } from '../../core/types';
+import type { PersonalBook, Repertoire } from '../../core/types';
 import { AutoBuilderModal } from './AutoBuilderModal';
 import { OPENING_PRESETS } from './builderUtils';
 
@@ -400,5 +400,257 @@ describe('AutoBuilderModal', () => {
     await waitFor(() => {
       expect(screen.getByRole('alert').textContent).toContain('500');
     });
+  });
+
+  it('prioritizes opponent replies from PersonalBook and highlights where the builder replaces an existing habit', async () => {
+    const startFen = normalizeFen(STANDARD_START_FEN);
+    const afterE4 = normalizeFen('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -');
+    const afterE4C5 = normalizeFen('rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq -');
+    const afterE4E5 = normalizeFen('rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq -');
+    const afterMorraD4 = normalizeFen('rnbqkbnr/pp1ppppp/8/2p5/3PP3/8/PPP2PPP/RNBQKBNR b KQkq -');
+    const afterAlapinC3 = normalizeFen('rnbqkbnr/pp1ppppp/8/2p5/4P3/2P5/PP1P1PPP/RNBQKBNR b KQkq -');
+
+    // In Lichess population, 1...e5 is more common (70%) than 1...c5 (25%),
+    // but in the user's personal games, they face 1...c5 in 18 games vs 1...e5 in 2 games.
+    // At 1.e4 c5, the user's existing habit is 2.c3 (12 games, 4W 5D 3L = 33% W),
+    // while the builder recommends 2.d4 (Smith-Morra setup) with higher Venom Score.
+    const personalBook: PersonalBook = {
+      id: 'personal-white',
+      username: 'tal_attacker',
+      platform: 'lichess',
+      color: 'w',
+      totalGamesIndexed: 20,
+      sealedArchiveMonths: [],
+      lastSyncedTimestampMs: NOW.getTime(),
+      nodes: {
+        [afterE4]: {
+          fen: afterE4,
+          turn: 'b',
+          totalGames: 20,
+          wins: 10,
+          draws: 4,
+          losses: 6,
+          playerMoves: {},
+          opponentMoves: {
+            c7c5: {
+              uci: 'c7c5',
+              san: 'c5',
+              nextFen: afterE4C5,
+              games: 18,
+              wins: 7,
+              draws: 5,
+              losses: 6,
+              lastPlayedMs: NOW.getTime(),
+              avgOpponentRating: 1980,
+            },
+            e7e5: {
+              uci: 'e7e5',
+              san: 'e5',
+              nextFen: afterE4E5,
+              games: 2,
+              wins: 1,
+              draws: 0,
+              losses: 1,
+              lastPlayedMs: NOW.getTime() - 1000,
+              avgOpponentRating: 1950,
+            },
+          },
+        },
+        [afterE4C5]: {
+          fen: afterE4C5,
+          turn: 'w',
+          totalGames: 18,
+          wins: 6,
+          draws: 6,
+          losses: 6,
+          playerMoves: {
+            c2c3: {
+              uci: 'c2c3',
+              san: 'c3',
+              nextFen: afterAlapinC3,
+              games: 14,
+              wins: 4,
+              draws: 6,
+              losses: 4,
+              lastPlayedMs: NOW.getTime(),
+              avgOpponentRating: 1990,
+            },
+          },
+          opponentMoves: {},
+        },
+      },
+    };
+
+    const queue = makeMockExplorerQueue({
+      [startFen]: {
+        white: 550,
+        draws: 200,
+        black: 250,
+        moves: [{ uci: 'e2e4', san: 'e4', white: 550, draws: 200, black: 250, evalCp: 30, evalLossCp: 0 }],
+      },
+      [afterE4]: {
+        white: 500,
+        draws: 200,
+        black: 300,
+        moves: [
+          { uci: 'e7e5', san: 'e5', white: 360, draws: 140, black: 200 },
+          { uci: 'c7c5', san: 'c5', white: 140, draws: 60, black: 100 },
+        ],
+      },
+      [afterE4C5]: {
+        white: 520,
+        draws: 180,
+        black: 300,
+        moves: [
+          {
+            uci: 'd2d4',
+            san: 'd4',
+            white: 62,
+            draws: 8,
+            black: 30,
+            evalCp: 25,
+            evalLossCp: 5,
+            multiPvEvalsCp: [25, -45, -90],
+          },
+          {
+            uci: 'c2c3',
+            san: 'c3',
+            white: 45,
+            draws: 55,
+            black: 50,
+            evalCp: 10,
+            evalLossCp: 12,
+            multiPvEvalsCp: [10, 5, 2],
+          },
+        ],
+      },
+      [afterE4E5]: { white: 0, draws: 0, black: 0, moves: [] },
+      [afterMorraD4]: { white: 0, draws: 0, black: 0, moves: [] },
+      [afterAlapinC3]: { white: 0, draws: 0, black: 0, moves: [] },
+    });
+
+    render(
+      <AutoBuilderModal
+        open={true}
+        onClose={vi.fn()}
+        onComplete={vi.fn()}
+        personalBook={personalBook}
+        queue={queue}
+        now={() => NOW}
+      />,
+    );
+
+    const biasToggle = screen.getByTestId('toggle-personal-bias') as HTMLInputElement;
+    expect(biasToggle.checked).toBe(true);
+    expect(screen.getByTestId('personal-book-status').textContent).toContain('@tal_attacker');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start Cyborg Mode' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('cyborg-panel')).toBeDefined();
+    });
+
+    // Pick 1. e4 at root
+    fireEvent.click(screen.getByRole('button', { name: 'Choose e4' }));
+
+    // Because 1...c5 was faced 18 times in personalBook vs 2 times for 1...e5,
+    // 1...c5 is prioritized first despite 1...e5 having higher Lichess population frequency!
+    await waitFor(() => {
+      expect(screen.getByTestId('cyborg-line').textContent).toBe('1. e4 1... c5');
+    });
+
+    expect(screen.getByTestId('cyborg-personal-faced-badge').textContent).toContain('Faced 18× in your games');
+
+    // Habit replacement banner & candidate badge highlight that d4 replaces existing habit c3
+    const banner = screen.getByTestId('habit-replacement-banner');
+    expect(banner.textContent).toContain('Habit Upgrade Detected');
+    expect(banner.textContent).toContain('d4');
+    expect(banner.textContent).toContain('c3');
+    expect(banner.textContent).toContain('14 games');
+
+    expect(screen.getByTestId('habit-replacement-badge-d2d4').textContent).toContain('Replaces habit c3');
+    expect(screen.getByTestId('current-habit-badge-c2c3').textContent).toContain('Your habit');
+  });
+
+  it('filters out high-draw and flat-cliff lines when Anti-Dry / Force Sharpness and Min Opponent Cliff (cp) are enabled', async () => {
+    const startFen = normalizeFen(STANDARD_START_FEN);
+    const afterE4 = normalizeFen('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -');
+
+    const queue = makeMockExplorerQueue({
+      [startFen]: {
+        white: 500,
+        draws: 300,
+        black: 200,
+        moves: [
+          // High draw (55% draw) + flat MultiPV (cliff = 4 cp) -> should be filtered out by Anti-Dry
+          {
+            uci: 'e2e4',
+            san: 'e4',
+            white: 250,
+            draws: 550,
+            black: 200,
+            evalCp: 20,
+            evalLossCp: 0,
+            multiPvEvalsCp: [20, 17, 15],
+          },
+          // Sharp, low draw (10% draw) + high opponent cliff (|35 - (-55)| = 90cp, |35 - (-80)| = 115cp -> cliff = 100 cp)
+          {
+            uci: 'd2d4',
+            san: 'd4',
+            white: 70,
+            draws: 10,
+            black: 20,
+            evalCp: 28,
+            evalLossCp: 4,
+            multiPvEvalsCp: [35, -55, -80],
+          },
+          // Low draw (15%) but modest cliff (|22 - (-3)| = 25cp) -> filtered out when Min Opponent Cliff is set to 60 cp
+          {
+            uci: 'c2c4',
+            san: 'c4',
+            white: 60,
+            draws: 15,
+            black: 25,
+            evalCp: 22,
+            evalLossCp: 6,
+            multiPvEvalsCp: [22, -3, -8],
+          },
+        ],
+      },
+      [afterE4]: { white: 0, draws: 0, black: 0, moves: [] },
+    });
+
+    render(
+      <AutoBuilderModal
+        open={true}
+        onClose={vi.fn()}
+        onComplete={vi.fn()}
+        queue={queue}
+        now={() => NOW}
+      />,
+    );
+
+    const antiDryToggle = screen.getByTestId('toggle-anti-dry') as HTMLInputElement;
+    expect(antiDryToggle.checked).toBe(false);
+    fireEvent.click(antiDryToggle);
+    expect(antiDryToggle.checked).toBe(true);
+
+    const cliffSlider = screen.getByTestId('min-opponent-cliff-slider');
+    fireEvent.change(cliffSlider, { target: { value: '60' } });
+    expect(screen.getByTestId('min-opponent-cliff-value').textContent).toBe('60 cp');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start Cyborg Mode' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('cyborg-panel')).toBeDefined();
+    });
+
+    // Both e4 (dry 55% draw + 4cp cliff) and c4 (26cp cliff < 60cp threshold) were filtered out,
+    // leaving only d4 (100cp cliff)!
+    expect(screen.queryByTestId('cyborg-candidate-e2e4')).toBeNull();
+    expect(screen.queryByTestId('cyborg-candidate-c2c4')).toBeNull();
+    expect(screen.getByTestId('cyborg-candidate-d2d4')).toBeDefined();
+    expect(screen.getByTestId('candidate-cliff-d2d4').textContent).toContain('Cliff 100 cp');
+    expect(screen.getByTestId('anti-dry-filtered-badge').textContent).toContain('Filtered 2 dry/flat lines');
   });
 });
