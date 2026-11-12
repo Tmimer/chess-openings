@@ -1,9 +1,8 @@
 import { Rating, State, createEmptyCard } from 'ts-fsrs'
 import { describe, expect, it } from 'vitest'
 import Dexie from 'dexie'
-import { normalizeFen } from './pgnCompiler'
-import { fromFsrsCard, toFsrsCard, toNormalizedFen } from './types'
-import type { FSRSCardState } from './types'
+import { fromFsrsCard, normalizeFen, toFsrsCard, toNormalizedFen } from './index'
+import type { FSRSCardState } from './index'
 
 const FULL = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1'
 
@@ -11,10 +10,10 @@ describe('toNormalizedFen', () => {
   it('strips halfmove and fullmove counters', () => {
     expect(toNormalizedFen(FULL)).toBe('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3')
   })
-  it('is idempotent and aliased as normalizeFen', () => {
+  it('is idempotent and normalizeFen additionally strips pseudo en-passant squares', () => {
     const once = toNormalizedFen(FULL)
     expect(toNormalizedFen(once)).toBe(once)
-    expect(normalizeFen).toBe(toNormalizedFen)
+    expect(normalizeFen(FULL)).toBe('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -')
   })
 })
 

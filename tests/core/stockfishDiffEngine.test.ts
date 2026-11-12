@@ -1,0 +1,268 @@
+import { describe, expect, it } from 'vitest';
+import {
+  StockfishUciBridge,
+  compareMoves,
+  createFallbackUciWorker,
+  diffMoves,
+} from '../../src/core/stockfishDiffEngine';
+import type { UciMessageListener, UciWorkerLike } from '../../src/core/stockfishDiffEngine';
+
+/** Helper to create a controllable mocked UCI worker for deterministic unit tests. */
+function createMockUciWorker(
+  onGo: (positionCmd: string, goCmd: string, emit: (line: string) => void) => void,
+  options: { autoEmitBestMoveOnStop?: boolean } = {},
+) {
+  const listeners = new Set<UciMessageListener>();
+  const receivedCommands: string[] = [];
+  let lastPositionCmd = '';
+
+  const emit = (line: string) => {
+    for (const listener of [...listeners]) {
+      listener({ data: line });
+    }
+  };
+
+  const worker: UciWorkerLike = {
+    postMessage(command: string) {
+      const cmd = command.trim();
+      receivedCommands.push(cmd);
+      if (cmd === 'uci') {
+        emit('id name MockStockfish');
+        emit('uciok');
+      } else if (cmd === 'isready') {
+        emit('readyok');
+      } else if (cmd.startsWith('position ')) {
+        lastPositionCmd = cmd;
+      } else if (cmd.startsWith('go')) {
+        onGo(lastPositionCmd, cmd, emit);
+      } else if (cmd === 'stop' && (options.autoEmitBestMoveOnStop ?? true)) {
+        emit('bestmove 0000');
+      }
+    },
+    addEventListener(_type: 'message', listener: UciMessageListener) {
+      listeners.add(listener);
+    },
+    removeEventListener(_type: 'message', listener: UciMessageListener) {
+      listeners.delete(listener);
+    },
+  };
+
+  return { worker, receivedCommands, emit };
+}
+
+describe('StockfishUciBridge — MultiPV 3, cancellation (stop), and WASM fallback', () => {
+  it('configures MultiPV 3 and parses all 3 principal variations', async () => {
+    const { worker, receivedCommands } = createMockUciWorker((_pos, _go, emit) => {
+      emit('info depth 12 multipv 1 score cp 35 pv g1f3 b8c6 f1c4 g8f6');
+      emit('info depth 12 multipv 2 score cp 20 pv f1c4 g8f6 d2d3 f8c5');
+      emit('info depth 12 multipv 3 score cp 10 pv b1c3 g8f6 g1f3 b8c6');
+      emit('bestmove g1f3');
+    });
+
+    const bridge = new StockfishUciBridge(worker, 3);
+    const res = await bridge.evaluatePosition(
+      'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2',
+      { depth: 12 },
+    );
+
+    expect(receivedCommands).toContain('setoption name MultiPV value 3');
+    expect(res.bestMoveUci).toBe('g1f3');
+    expect(res.scoreCp).toBe(35);
+    expect(res.pv).toEqual(['g1f3', 'b8c6', 'f1c4', 'g8f6']);
+    expect(res.lines).toHaveLength(3);
+    expect(res.lines.map((l) => l.multipv)).toEqual([1, 2, 3]);
+  });
+
+  it('sends "stop" to cancel an in-flight search when a new request arrives', async () => {
+    let callCount = 0;
+    const { worker, receivedCommands } = createMockUciWorker((_pos, _go, emit) => {
+      callCount += 1;
+      if (callCount === 1) {
+        // First request stays in-flight until `stop` arrives
+        emit('info depth 6 multipv 1 score cp 15 pv e2e4 e7e5');
+        return;
+      }
+      // Second request completes normally
+      emit('info depth 10 multipv 1 score cp 42 pv d2d4 d7d5 c2c4 e7e6');
+      emit('bestmove d2d4');
+    });
+
+    const bridge = new StockfishUciBridge(worker, 3);
+
+    const firstPromise = bridge.evaluatePosition(
+      'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+      { depth: 12 },
+    );
+    // Allow handshake microtask to dispatch first `go`
+    await Promise.resolve();
+
+    const secondPromise = bridge.evaluatePosition(
+      'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+      { depth: 10 },
+    );
+
+    const [firstResult, secondResult] = await Promise.all([firstPromise, secondPromise]);
+
+    expect(receivedCommands).toContain('stop');
+    expect(firstResult.cancelled).toBe(true);
+    expect(secondResult.cancelled).toBe(false);
+    expect(secondResult.bestMoveUci).toBe('d2d4');
+    expect(secondResult.scoreCp).toBe(42);
+  });
+
+  it('falls back cleanly when WASM binary is not loaded in unit test environments', async () => {
+    const fallbackWorker = createFallbackUciWorker();
+    const bridge = new StockfishUciBridge(fallbackWorker, 3);
+
+    const res = await bridge.evaluatePosition(
+      'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2',
+      { depth: 4 },
+    );
+
+    expect(res.bestMoveUci).toMatch(/^[a-h][1-8][a-h][1-8]/);
+    expect(res.pv.length).toBeGreaterThanOrEqual(1);
+    expect(res.lines).toHaveLength(3);
+    bridge.terminate();
+  });
+});
+
+describe('compareMoves — refutation extraction and 4-ply visual board diffing', () => {
+  it('extracts refutationMoveUci & refutationSan and computes 4-ply squareDiffs & summaryDiffs', async () => {
+    // Position after 1.e4 e5 2.Nf3 Nc6 3.d4 exd4 (White to move):
+    // FEN: r1bqkbnr/pppp1ppp/2n5/8/3pP3/5N2/PPP2PPP/RNBQKB1R w KQkq - 0 4
+    //
+    //Suppose White makes a terrible mistake: 4.Ke2?? (e1e2) losing castling rights and leaving e4 hanging,
+    // vs Book move: 4.Nxd4 (f3d4) followed by 4...Nf6 5.Nc3 Bb4 6.Nxc6 bxc6.
+    //
+    // After 4.Ke2?? (e1e2):
+    //   PV[0] (4 plies):
+    //     1) 4...Nf6 (g8f6) — immediate refutation
+    //     2) 5.Nbd2 (b1d2)
+    //     3) 5...Nxe4 (f6e4) — captures White's e4 pawn! (material delta: -1p)
+    //     4) 6.Nxe4 (d2e4) -> wait: let's keep Black's pawn on d4 as an outpost on d4,
+    //        and have Black capture White's pawn on e4 without losing a piece:
+    //        Let's trace:
+    //        Position: r1bqkbnr/pppp1ppp/2n5/8/3pP3/5N2/PPP2PPP/RNBQKB1R w KQkq - 0 4
+    //        User move: e1e2 (4.Ke2?? — loses castling rights!)
+    //        User PV (4 plies):
+    //          4...Nf6 (g8f6) [refutationMoveUci = 'g8f6', refutationSan = 'Nf6']
+    //          5.a3 (a2a3)
+    //          5...Nxe4 (f6e4) [captures White's e4 pawn -> White is down 1 pawn, Black has pawn on d4 & knight on e4!]
+    //          6.Ke1 (e2e1)
+    //        Book move: f3d4 (4.Nxd4 — recaptures d4 pawn!)
+    //        Book PV (4 plies):
+    //          4...Nf6 (g8f6)
+    //          5.Nc3 (b1c3)
+    //          5...Bb4 (f8b4)
+    //          6.Be3 (c1e3)
+    //        Note: after Book line, d4 has White's Knight (not Black's pawn), material is equal (0),
+    //        and White retains castling rights `KQkq`!
+    //        After User line, White lost castling rights (`Ke2`), Black has a pawn outpost on `d4`
+    //        (and knight outpost on `e4`), White's `e4` pawn was captured (`material-lost`), and
+    //        White is down 2 pawns relative to book (didn't recapture d4 AND lost e4) — or if White
+    //        captured d4 earlier, let's check a position where material delta is exactly -1p!
+
+    // Let's use the exact Italian / Open Game position after 1.e4 e5 2.Nf3 Nc6 3.Bc4 Nf6 (White to move):
+    // FEN: r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4
+    //
+    // User mistake: 4.Ke2?? (e1e2) — loses castling rights and hangs e4!
+    //   User PV (4 plies):
+    //     4...Nxe4 (f6e4) -> immediate refutation capturing the e4 pawn (`refutationSan = 'Nxe4'`)
+    //     5.d3 (d2d3)
+    //     5...Nd4+ (c6d4) -> Black knight lands on outpost `d4`!
+    //     6.Ke1 (e2e1)
+    //   End state of User branch:
+    //     - White lost 1 pawn (`e4`), so Material delta vs Book is `-1p`!
+    //     - White lost castling rights (`4.Ke2`)!
+    //     - Black has a Knight outpost on `d4` (`c6d4`) and `e4` (`f6e4`)!
+    //
+    // Book move: 4.d3 (d2d3) — solid book move protecting e4 and keeping castling rights!
+    //   Book PV (4 plies):
+    //     4...Bc5 (f8c5)
+    //     5.O-O (e1g1)
+    //     5...d6 (d7d6)
+    //     6.Nc3 (b1c3)
+    const startFen = 'r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4';
+
+    const { worker } = createMockUciWorker((posCmd, _goCmd, emit) => {
+      if (posCmd.includes('RNBQ1K1R') || posCmd.includes('K2R b')) {
+        // Position after book move 4.d3 (castling rights KQkq still intact in FEN):
+        emit('info depth 12 multipv 1 score cp -25 pv f8c5 e1g1 d7d6 b1c3');
+        emit('bestmove f8c5');
+      } else {
+        // Position after user mistake 4.Ke2?? (castling rights for White are '-' in FEN):
+        emit('info depth 12 multipv 1 score cp 210 pv f6e4 d2d3 c6d4 e2e1');
+        emit('bestmove f6e4');
+      }
+    });
+
+    const bridge = new StockfishUciBridge(worker, 3);
+    const diff = await compareMoves(startFen, 'e1e2', 'd2d3', 12, bridge);
+
+    // 1. Refutation arrow extraction
+    expect(diff.userMoveUci).toBe('e1e2');
+    expect(diff.bookMoveUci).toBe('d2d3');
+    expect(diff.refutationMoveUci).toBe('f6e4');
+    expect(diff.refutationSan).toBe('Nxe4');
+
+    // 2. Evaluations from user's perspective
+    expect(diff.userEvalCp).toBe(-210);
+    expect(diff.bookEvalCp).toBe(25);
+    expect(diff.evalDeltaCp).toBe(235);
+
+    // 3. 4-ply PVs recorded
+    expect(diff.userPv).toEqual(['f6e4', 'd2d3', 'c6d4', 'e2e1']);
+    expect(diff.bookPv).toEqual(['f8c5', 'e1g1', 'd7d6', 'b1c3']);
+
+    // 4. Summary pills
+    expect(diff.summaryDiffs).toContain('Lost castling rights');
+    expect(diff.summaryDiffs).toContain('Opponent outpost on d4');
+    expect(diff.summaryDiffs).toContain('Material delta: -1p');
+
+    // 5. Square diffs
+    const bySquare = new Map(diff.squareDiffs.map((d) => [d.square, d.status]));
+    expect(bySquare.get('d4')).toBe('opponent-outpost');
+    // Either e4 is opponent-outpost or material-lost, and squareDiffs includes control changes
+    expect(
+      diff.squareDiffs.some(
+        (d) =>
+          d.status === 'opponent-outpost' ||
+          d.status === 'material-lost' ||
+          d.status === 'lost-control' ||
+          d.status === 'gained-control',
+      ),
+    ).toBe(true);
+    expect(diff.squareDiffs.some((d) => d.status === 'lost-control')).toBe(true);
+  });
+
+  it('marks captured squares as material-lost when captured piece square is vacated by opponent', async () => {
+    // Same position after 1.e4 e5 2.Nf3 Nc6 3.Bc4 Nf6:
+    // User mistake: 4.Ng5?! d5 5.exd5 Nxd5 6.Nxf7?? Kxf7 (White loses a Knight on f7 for a pawn = -2p)
+    // Here let's test from 1.e4 e5 2.Nf3 Nc6 3.Bc4 Nf6:
+    // User mistake: 4.Bxf7+?? (c4f7)
+    //   PV (4 plies): 4...Kxf7 (e8f7) 5.Ng5+ (f3g5) 5...Kg8 (f7g8) 6.Nc3 (b1c3)
+    //   Notice Black King captured on f7 and then retreated to g8, so f7 is not an outpost on c3..f6,
+    //   meaning f7 is flagged directly as `material-lost`!
+    const startFen = 'r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4';
+
+    const { worker } = createMockUciWorker((posCmd, _goCmd, emit) => {
+      if (posCmd.includes('2B1P3')) {
+        // After book move 4.d3
+        emit('info depth 10 multipv 1 score cp -15 pv f8c5 e1g1 d7d6 b1c3');
+        emit('bestmove f8c5');
+      } else {
+        // After blunder 4.Bxf7+??
+        emit('info depth 10 multipv 1 score cp 280 pv e8f7 f3g5 f7g8 b1c3');
+        emit('bestmove e8f7');
+      }
+    });
+
+    const bridge = new StockfishUciBridge(worker, 3);
+    const diff = await diffMoves(startFen, 'c4f7', 'd2d3', { plies: 4, bridge });
+
+    expect(diff.refutationMoveUci).toBe('e8f7');
+    expect(diff.refutationSan).toBe('Kxf7');
+    expect(diff.summaryDiffs).toContain('Material delta: -2p');
+    expect(diff.squareDiffs).toContainEqual({ square: 'f7', status: 'material-lost' });
+  });
+});

@@ -1,10 +1,555 @@
 /**
- * Lichess auto-builder.  STUB (Phase 0) — implementation owned by a later phase.
+ * Lichess Explorer rate-limited queue & Venom Score auto-builder.
  *
- * Invariant #2: every request to explorer.lichess.ovh MUST go through a serialized
- * single-concurrency queue with IndexedDB caching and 60 s backoff on HTTP 429.
+ * Invariants (GEMINI.md):
+ *  - #1: 4-field normalized FEN keys (`toNormalizedFen` / `normalizeFen`) so transpositions merge.
+ *  - #2: Serialized single-concurrency queue for `https://explorer.lichess.ovh/lichess` (and `/masters`)
+ *        with local memory / IndexedDB caching and automatic 60-second backoff on HTTP 429.
+ *  - #3: Venom Score combining target-bracket win rate, decisiveness (`1 - drawRate`), a surprise
+ *        bonus peaking in `[minSurpriseFreq, maxSurpriseFreq]` (1.5%..15%), and a Stockfish
+ *        soundness gate (`evalDropCp <= maxEvalDropCp`).
  */
-import type { Color, NormalizedFen, Repertoire, RepertoireEdge, VenomConfig } from './types';
+import { Chess } from 'chess.js';
+import Dexie from 'dexie';
+import { createEmptyCard } from 'ts-fsrs';
+import { normalizeFen, STANDARD_START_FEN } from './pgnCompiler';
+import { fromFsrsCard, toNormalizedFen } from './types';
+import type {
+  Color,
+  NormalizedFen,
+  Repertoire,
+  RepertoireEdge,
+  RepertoireNode,
+  VenomConfig,
+} from './types';
+
+/* -------------------------------------------------------------------------- */
+/* Constants & Explorer API shapes                                            */
+/* -------------------------------------------------------------------------- */
+
+export const LICHESS_EXPLORER_URL = 'https://explorer.lichess.ovh/lichess';
+export const MASTERS_EXPLORER_URL = 'https://explorer.lichess.ovh/masters';
+export const DEFAULT_RATE_LIMIT_BACKOFF_MS = 60_000;
+export const OPPONENT_CUMULATIVE_COVERAGE_CAP = 0.9;
+
+/** Raw move entry returned by `https://explorer.lichess.ovh/lichess` or `/masters`. */
+export interface LichessExplorerMove {
+  uci: string;
+  san: string;
+  white: number;
+  draws: number;
+  black: number;
+  averageRating?: number;
+  /** Optional pre-computed centipawn loss from Stockfish for this candidate. */
+  evalLossCp?: number;
+  /** Optional Stockfish evaluation in centipawns (White's perspective). */
+  evalCp?: number;
+}
+
+/** Raw position response returned by the Lichess Opening Explorer. */
+export interface LichessExplorerResponse {
+  white: number;
+  draws: number;
+  black: number;
+  moves: LichessExplorerMove[];
+}
+
+/** Pluggable cache hook for Lichess Explorer responses (memory and/or IndexedDB). */
+export interface ExplorerCacheAdapter {
+  get(key: string): Promise<LichessExplorerResponse | undefined> | LichessExplorerResponse | undefined;
+  set(key: string, value: LichessExplorerResponse): Promise<void> | void;
+  clear?(): Promise<void> | void;
+}
+
+interface CachedExplorerRow {
+  key: string;
+  response: LichessExplorerResponse;
+  cachedAt: number;
+}
+
+/**
+ * Two-tier cache backed by an in-memory `Map` plus a Dexie IndexedDB table.
+ * Gracefully falls back to the in-memory `Map` if IndexedDB is unavailable or fails.
+ */
+export class DexieExplorerCache implements ExplorerCacheAdapter {
+  private readonly memory = new Map<string, LichessExplorerResponse>();
+  private db: Dexie | null = null;
+  private readonly dbName: string;
+
+  constructor(dbName = 'venomrep-lichess-cache') {
+    this.dbName = dbName;
+  }
+
+  private getTable(): Dexie.Table<CachedExplorerRow, string> | null {
+    if (typeof globalThis.indexedDB === 'undefined') return null;
+    if (!this.db) {
+      const db = new Dexie(this.dbName);
+      db.version(1).stores({
+        explorerCache: 'key, cachedAt',
+      });
+      this.db = db;
+    }
+    return this.db.table<CachedExplorerRow, string>('explorerCache');
+  }
+
+  async get(key: string): Promise<LichessExplorerResponse | undefined> {
+    const inMem = this.memory.get(key);
+    if (inMem !== undefined) return inMem;
+    const table = this.getTable();
+    if (!table) return undefined;
+    try {
+      const row = await table.get(key);
+      if (row) {
+        this.memory.set(key, row.response);
+        return row.response;
+      }
+    } catch {
+      // Ignore IndexedDB errors and rely on in-memory cache.
+    }
+    return undefined;
+  }
+
+  async set(key: string, value: LichessExplorerResponse): Promise<void> {
+    this.memory.set(key, value);
+    const table = this.getTable();
+    if (!table) return;
+    try {
+      await table.put({ key, response: value, cachedAt: Date.now() });
+    } catch {
+      // Ignore IndexedDB errors.
+    }
+  }
+
+  async clear(): Promise<void> {
+    this.memory.clear();
+    const table = this.getTable();
+    if (!table) return;
+    try {
+      await table.clear();
+    } catch {
+      // Ignore IndexedDB errors.
+    }
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Part 1.1: Serialized Single-Concurrency Request Queue                      */
+/* -------------------------------------------------------------------------- */
+
+export interface LichessExplorerQueueOptions {
+  /** Custom `fetch` implementation (defaults to `globalThis.fetch`). */
+  fetchFn?: typeof fetch;
+  /** Custom delay function (defaults to `setTimeout`), injected in tests to verify 60s backoff. */
+  sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Custom cache hook (defaults to a `DexieExplorerCache` instance). */
+  cache?: ExplorerCacheAdapter;
+  /** Backoff duration in ms on HTTP 429. Defaults to `60_000` (60 seconds). */
+  backoffMs?: number;
+  /** Base endpoint URL. Defaults to `https://explorer.lichess.ovh/lichess`. */
+  baseUrl?: string;
+  /** Maximum retries on HTTP 429 before throwing. Defaults to `3`. */
+  maxRetries?: number;
+}
+
+export interface ExplorerQueryParams {
+  fen: string;
+  ratings?: number[];
+  speeds?: Array<'bullet' | 'blitz' | 'rapid' | 'classical'>;
+  endpoint?: 'lichess' | 'masters';
+  moves?: number;
+  topGames?: number;
+  recentGames?: number;
+  signal?: AbortSignal;
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** Build a deterministic cache key and URL for a Lichess Explorer query. */
+export function buildExplorerRequestUrl(
+  params: ExplorerQueryParams,
+  baseUrl = LICHESS_EXPLORER_URL,
+): { url: string; cacheKey: string } {
+  const endpointUrl =
+    params.endpoint === 'masters' && baseUrl === LICHESS_EXPLORER_URL
+      ? MASTERS_EXPLORER_URL
+      : baseUrl;
+  const normFen = toNormalizedFen(params.fen);
+  const fullFen = `${normFen} 0 1`;
+
+  const search = new URLSearchParams();
+  search.set('fen', fullFen);
+
+  const ratings = params.ratings ? [...params.ratings].sort((a, b) => a - b) : [];
+  const speeds = params.speeds ? [...params.speeds].sort() : [];
+
+  if (params.endpoint !== 'masters') {
+    if (ratings.length > 0) search.set('ratings', ratings.join(','));
+    if (speeds.length > 0) search.set('speeds', speeds.join(','));
+    search.set('recentGames', String(params.recentGames ?? 0));
+  }
+  search.set('topGames', String(params.topGames ?? 0));
+  if (params.moves !== undefined) {
+    search.set('moves', String(params.moves));
+  }
+
+  const url = `${endpointUrl}?${search.toString()}`;
+  const cacheKey = `${endpointUrl}|${normFen}|r:${ratings.join(',')}|s:${speeds.join(',')}`;
+  return { url, cacheKey };
+}
+
+/**
+ * Serialized single-concurrency request queue for `https://explorer.lichess.ovh/lichess`
+ * and `/masters`.
+ *
+ * Guarantees:
+ *  1. At most 1 request is in flight at any moment (FIFO serialization).
+ *  2. Local memory + IndexedDB cache is checked prior to network fetch.
+ *  3. HTTP 429 triggers an automatic 60-second backoff while holding the queue lock
+ *     before retrying the request.
+ */
+export class LichessExplorerQueue {
+  private readonly fetchFn: typeof fetch;
+  private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private readonly cache: ExplorerCacheAdapter;
+  private readonly backoffMs: number;
+  private readonly baseUrl: string;
+  private readonly maxRetries: number;
+
+  private tail: Promise<unknown> = Promise.resolve();
+  private activeCount = 0;
+  private maxObservedConcurrency = 0;
+
+  constructor(options: LichessExplorerQueueOptions = {}) {
+    this.fetchFn = options.fetchFn ?? ((...args) => globalThis.fetch(...args));
+    this.sleepFn = options.sleepFn ?? defaultSleep;
+    this.cache = options.cache ?? new DexieExplorerCache();
+    this.backoffMs = options.backoffMs ?? DEFAULT_RATE_LIMIT_BACKOFF_MS;
+    this.baseUrl = options.baseUrl ?? LICHESS_EXPLORER_URL;
+    this.maxRetries = options.maxRetries ?? 3;
+  }
+
+  /** Number of currently active in-flight network tasks (0 or 1). */
+  get inFlightCount(): number {
+    return this.activeCount;
+  }
+
+  /** Peak concurrency observed over the lifetime of this queue (always <= 1). */
+  get peakConcurrency(): number {
+    return this.maxObservedConcurrency;
+  }
+
+  /** Access the underlying cache adapter. */
+  getCache(): ExplorerCacheAdapter {
+    return this.cache;
+  }
+
+  /** Enqueue a Lichess Explorer query through the single-concurrency pipeline. */
+  enqueue(params: ExplorerQueryParams): Promise<LichessExplorerResponse> {
+    const run = async (): Promise<LichessExplorerResponse> => {
+      if (params.signal?.aborted) {
+        throw params.signal.reason ?? new DOMException('Aborted', 'AbortError');
+      }
+
+      const { url, cacheKey } = buildExplorerRequestUrl(params, this.baseUrl);
+      const cached = await this.cache.get(cacheKey);
+      if (cached !== undefined) {
+        return cached;
+      }
+
+      this.activeCount += 1;
+      if (this.activeCount > this.maxObservedConcurrency) {
+        this.maxObservedConcurrency = this.activeCount;
+      }
+
+      try {
+        let attempt = 0;
+        for (;;) {
+          if (params.signal?.aborted) {
+            throw params.signal.reason ?? new DOMException('Aborted', 'AbortError');
+          }
+
+          const response = await this.fetchFn(url, {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            signal: params.signal,
+          });
+
+          if (response.status === 429) {
+            attempt += 1;
+            if (attempt > this.maxRetries) {
+              throw new Error(`Lichess Explorer HTTP 429 rate limit exceeded after ${this.maxRetries} retries`);
+            }
+            await this.sleepFn(this.backoffMs, params.signal);
+            continue;
+          }
+
+          if (!response.ok) {
+            throw new Error(`Lichess Explorer request failed with status ${response.status}`);
+          }
+
+          const data = (await response.json()) as LichessExplorerResponse;
+          const normalizedData: LichessExplorerResponse = {
+            white: data.white ?? 0,
+            draws: data.draws ?? 0,
+            black: data.black ?? 0,
+            moves: Array.isArray(data.moves) ? data.moves : [],
+          };
+          await this.cache.set(cacheKey, normalizedData);
+          return normalizedData;
+        }
+      } finally {
+        this.activeCount -= 1;
+      }
+    };
+
+    const taskPromise = this.tail.then(run, run);
+    // Keep the tail alive even if an individual task rejects.
+    this.tail = taskPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    return taskPromise;
+  }
+}
+
+/** Shared singleton queue used when no custom queue is passed. */
+export const defaultExplorerQueue = new LichessExplorerQueue();
+
+/* -------------------------------------------------------------------------- */
+/* Part 1.2: Venom Score Calculation                                          */
+/* -------------------------------------------------------------------------- */
+
+/** Candidate-move statistics from the Lichess explorer (inputs to the Venom Score). */
+export interface VenomScoreInput {
+  /** Win rate (0..1) for the repertoire owner in the target rating bracket. */
+  winRate: number;
+  /** Draw rate (0..1) in the target rating bracket. */
+  drawRate: number;
+  /** Fraction (0..1) of games in which this move was chosen. */
+  pickRate?: number;
+  /** Alias for `pickRate` (0..1) supported for convenience in callers/tests. */
+  frequency?: number;
+  /** Centipawns lost vs. the engine's best move (Stockfish soundness gate). */
+  evalLossCp?: number;
+}
+
+function clamp01(value: number): number {
+  if (Number.isNaN(value) || value <= 0) return 0;
+  if (value >= 1) return 1;
+  return value;
+}
+
+/**
+ * Compute the surprise bonus in `[0, 1]` for a move's pick frequency.
+ * Peaks inside `[config.minSurpriseFreq, config.maxSurpriseFreq]` (default 1.5%..15%),
+ * with maximum value near the sweet spot (~5%..8% frequency), and tapers outside the band.
+ */
+export function computeSurpriseBonus(pickRate: number, config: VenomConfig): number {
+  const freq = clamp01(pickRate);
+  const minF = Math.max(0.0001, config.minSurpriseFreq);
+  const maxF = Math.max(minF, config.maxSurpriseFreq);
+
+  if (freq >= minF && freq <= maxF) {
+    // Inside the target surprise band [1.5%, 15%]: high bonus (0.85..1.0), peaking near center.
+    const mid = (minF + maxF) / 2;
+    const halfSpan = Math.max(1e-6, (maxF - minF) / 2);
+    const distFromMid = Math.abs(freq - mid) / halfSpan;
+    return 1 - 0.15 * distFromMid;
+  }
+
+  if (freq < minF) {
+    // Very rare sidelines (< 1.5%) get a partial bonus proportional to frequency.
+    return 0.4 * (freq / minF);
+  }
+
+  // Above maxSurpriseFreq (> 15%): decays rapidly toward 0 as the move becomes a heavily-booked mainline.
+  const decaySpan = Math.max(0.05, 0.35 - maxF);
+  const excess = freq - maxF;
+  return Math.max(0, 0.25 * (1 - excess / decaySpan));
+}
+
+/**
+ * Compute the Venom Score for a candidate repertoire move (GEMINI.md invariant #3).
+ *
+ * - Combines target-bracket `winRate`, `decisiveness` (`1 - drawRate`), and a `surpriseBonus`
+ *   that peaks when the move's pick frequency lies in `[config.minSurpriseFreq, config.maxSurpriseFreq]`.
+ * - Enforces the Stockfish soundness gate: if `evalDropCp > config.maxEvalDropCp`, returns a
+ *   heavily penalized negative score (`< 0`) to disqualify the move.
+ *
+ * @param moveStats Candidate move statistics (`winRate`, `drawRate`, `pickRate` / `frequency`, `evalLossCp`)
+ * @param config Venom configuration parameters
+ * @param stockfishEvalDropCp Optional explicit centipawn loss vs. Stockfish best move
+ * @returns Numeric Venom Score (`> 0` for sound moves, `< 0` when disqualified by soundness gate)
+ */
+export function computeVenomScore(
+  moveStats: VenomScoreInput,
+  config: VenomConfig,
+  stockfishEvalDropCp?: number,
+): number {
+  const evalDrop = Math.max(0, stockfishEvalDropCp ?? moveStats.evalLossCp ?? 0);
+  if (evalDrop > config.maxEvalDropCp) {
+    return -1000 - (evalDrop - config.maxEvalDropCp);
+  }
+
+  const winRate = clamp01(moveStats.winRate);
+  const drawRate = clamp01(moveStats.drawRate);
+  const pickRate = clamp01(moveStats.pickRate ?? moveStats.frequency ?? 0);
+  const decisiveness = clamp01(1 - drawRate);
+  const surprise = computeSurpriseBonus(pickRate, config);
+
+  // Small soundness friction within the allowed window (0..maxEvalDropCp)
+  const maxAllowed = Math.max(1, config.maxEvalDropCp);
+  const soundnessRatio = 1 - 0.12 * (evalDrop / maxAllowed);
+
+  let rawScore: number;
+  switch (config.style) {
+    case 'solid': {
+      // Solid mode: prioritize non-loss rate (winRate + 0.5 * drawRate), mainline reliability (pickRate), and winRate.
+      const nonLossRate = clamp01(winRate + 0.5 * drawRate);
+      rawScore =
+        100 * (0.5 * nonLossRate + 0.35 * pickRate + 0.15 * winRate) * soundnessRatio -
+        0.15 * evalDrop;
+      break;
+    }
+    case 'sharp': {
+      // Sharp mode: prioritize decisive wins and moderate surprise.
+      rawScore =
+        100 *
+          (0.45 * winRate +
+            0.35 * (winRate * decisiveness) +
+            0.2 * surprise * (0.5 + 0.5 * winRate)) *
+          soundnessRatio;
+      break;
+    }
+    case 'venomous':
+    default: {
+      // Venomous mode: maximize practical ambush value — high win-rate, high decisiveness, and peak surprise bonus.
+      rawScore =
+        100 *
+          (0.4 * winRate +
+            0.3 * (winRate * decisiveness) +
+            0.3 * (surprise * winRate * decisiveness)) *
+          soundnessRatio;
+      break;
+    }
+  }
+
+  return Math.max(0.01, Number(rawScore.toFixed(4)));
+}
+
+/** Check whether a candidate move passes the Stockfish soundness gate. */
+export function isSoundCandidate(
+  evalDropCp: number | undefined,
+  config: VenomConfig,
+): boolean {
+  return (evalDropCp ?? 0) <= config.maxEvalDropCp;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Part 1.3: Candidate Ranking & Repertoire Branch Auto-Builder               */
+/* -------------------------------------------------------------------------- */
+
+/** Rank candidate edges (best first) for a position under the given config. */
+export function rankCandidates(
+  candidates: RepertoireEdge[],
+  config: VenomConfig,
+): RepertoireEdge[] {
+  const totalGames = candidates.reduce((acc, c) => acc + (c.gameCount ?? 0), 0);
+
+  // Best known eval among candidates to derive relative evalDropCp if needed
+  const evals = candidates
+    .map((c) => c.evalCp)
+    .filter((v): v is number => typeof v === 'number');
+  const bestAbsEval = evals.length > 0 ? Math.max(...evals) : undefined;
+
+  const scored = candidates.map((edge) => {
+    const winRate = edge.winRate ?? 0.5;
+    const drawRate = edge.drawRate ?? 0.2;
+    const pickRate =
+      totalGames > 0 && edge.gameCount !== undefined
+        ? edge.gameCount / totalGames
+        : 0.05;
+    const evalDrop =
+      bestAbsEval !== undefined && edge.evalCp !== undefined
+        ? Math.max(0, bestAbsEval - edge.evalCp)
+        : 0;
+    const score =
+      edge.venomScore !== undefined
+        ? edge.venomScore
+        : computeVenomScore({ winRate, drawRate, pickRate, evalLossCp: evalDrop }, config, evalDrop);
+    return {
+      edge: { ...edge, venomScore: score },
+      score,
+    };
+  });
+
+  return scored
+    .filter((item) => item.score >= 0)
+    .sort((a, b) => b.score - a.score)
+    .map((item) => item.edge);
+}
+
+export interface AutoBuildBranchOptions {
+  /** Repertoire ID (defaults to `repertoire?.id` or a fresh UUID). */
+  id?: string;
+  /** Repertoire name (defaults to `repertoire?.name` or `'Auto Repertoire'`). */
+  name?: string;
+  /** Color the user plays (`'w'` or `'b'`). */
+  color: Color;
+  /** Starting FEN for this branch (defaults to `repertoire?.rootFen` or standard start FEN). */
+  fen?: string;
+  /** Alias for `fen` matching `BuildRepertoireOptions`. */
+  rootFen?: NormalizedFen;
+  /** Existing repertoire to extend in place (a new copy is returned). */
+  repertoire?: Repertoire;
+  /** Venom scoring and tree depth configuration. */
+  config: VenomConfig;
+  /**
+   * `'auto'`: automatically commits the #1 ranked move at user nodes and crawls up to `config.maxDepthPlies`.
+   * `'cyborg'`: evaluates the root user node and returns the top 3 candidates in `topCandidates` for interactive selection.
+   */
+  mode?: 'auto' | 'cyborg';
+  /** Number of top candidate moves to return for Cyborg selection (defaults to `3`). */
+  cyborgTopN?: number;
+  /** Optional Stockfish evaluation callback returning centipawn loss (`>= 0`) for a candidate move. */
+  evaluateMoveDropCp?: (
+    fen: NormalizedFen,
+    uci: string,
+    move: LichessExplorerMove,
+  ) => Promise<number | undefined> | number | undefined;
+  /** Custom Lichess Explorer request queue (defaults to `defaultExplorerQueue`). */
+  queue?: LichessExplorerQueue;
+  /** AbortSignal to cancel in-flight crawling. */
+  signal?: AbortSignal;
+  /** Progress callback invoked with the current node count as the DAG grows. */
+  onProgress?: (nodeCount: number) => void;
+  /** Timestamp for FSRS card creation (defaults to `new Date()`). */
+  now?: Date;
+}
+
+export interface AutoBuildBranchResult {
+  repertoire: Repertoire;
+  rootFen: NormalizedFen;
+  nodes: Record<NormalizedFen, RepertoireNode>;
+  /** Top 3 ranked candidate edges at the branch's first user node (for interactive Cyborg selection). */
+  topCandidates: RepertoireEdge[];
+}
 
 export interface BuildRepertoireOptions {
   id: string;
@@ -16,36 +561,360 @@ export interface BuildRepertoireOptions {
   signal?: AbortSignal;
   /** Called as the tree grows with the current node count. */
   onProgress?: (nodeCount: number) => void;
+  queue?: LichessExplorerQueue;
+  evaluateMoveDropCp?: AutoBuildBranchOptions['evaluateMoveDropCp'];
 }
 
-/** Candidate-move statistics from the Lichess explorer (inputs to the Venom Score). */
-export interface VenomScoreInput {
-  winRate: number;
-  drawRate: number;
-  /** Fraction (0..1) of games in which this move was chosen. */
-  pickRate: number;
-  /** Centipawns lost vs. the engine's best move (Stockfish soundness gate). */
-  evalLossCp: number;
-}
+function resolveMoveEdge(
+  fenBefore: NormalizedFen,
+  rawMove: LichessExplorerMove,
+): { uci: string; san: string; nextFen: NormalizedFen } | null {
+  const chess = new Chess(`${fenBefore} 0 1`);
+  // Try SAN first, then UCI (from/to/promotion)
+  let played = null;
+  if (rawMove.san) {
+    try {
+      played = chess.move(rawMove.san);
+    } catch {
+      played = null;
+    }
+  }
+  if (!played && rawMove.uci && rawMove.uci.length >= 4) {
+    const from = rawMove.uci.slice(0, 2);
+    const to = rawMove.uci.slice(2, 4);
+    const promotion = rawMove.uci.slice(4, 5) || undefined;
+    try {
+      played = chess.move({ from, to, promotion });
+    } catch {
+      played = null;
+    }
+  }
+  if (!played) return null;
 
-/** Build a repertoire by walking the Lichess explorer and scoring candidates. */
-export function buildRepertoire(_opts: BuildRepertoireOptions): Promise<Repertoire> {
-  throw new Error('not implemented: buildRepertoire');
+  const uci = `${played.from}${played.to}${played.promotion ?? ''}`;
+  const nextFen = normalizeFen(chess.fen());
+  return { uci, san: played.san, nextFen };
 }
 
 /**
- * Venom Score: win-rate in bracket x decisiveness (1 - drawRate) + surprise bonus for
- * 1.5% <= pickRate <= 15%, gated by `evalLossCp <= config.maxEvalDropCp`.
- * Returns `null` when the soundness gate rejects the move.
+ * Select opponent replies at an opponent node:
+ * - Includes replies with `pickRate >= config.minOpponentFreq`
+ * - Sorted by frequency descending
+ * - Stops once cumulative coverage reaches `OPPONENT_CUMULATIVE_COVERAGE_CAP` (90%).
  */
-export function computeVenomScore(_input: VenomScoreInput, _config: VenomConfig): number | null {
-  throw new Error('not implemented: computeVenomScore');
+export function selectOpponentReplies(
+  fenBefore: NormalizedFen,
+  response: LichessExplorerResponse,
+  config: VenomConfig,
+): RepertoireEdge[] {
+  const totalFromMoves = response.moves.reduce(
+    (sum, m) => sum + (m.white ?? 0) + (m.draws ?? 0) + (m.black ?? 0),
+    0,
+  );
+  const totalPositionGames = Math.max(
+    totalFromMoves,
+    (response.white ?? 0) + (response.draws ?? 0) + (response.black ?? 0),
+  );
+  if (totalPositionGames <= 0) return [];
+
+  const turn: Color = fenBefore.split(' ')[1] === 'b' ? 'b' : 'w';
+
+  const candidates = response.moves
+    .map((m) => {
+      const gameCount = (m.white ?? 0) + (m.draws ?? 0) + (m.black ?? 0);
+      const freq = gameCount / totalPositionGames;
+      return { raw: m, gameCount, freq };
+    })
+    .filter((item) => item.gameCount > 0 && item.freq >= config.minOpponentFreq)
+    .sort((a, b) => b.freq - a.freq);
+
+  const selected: RepertoireEdge[] = [];
+  let cumulativeFreq = 0;
+
+  for (const item of candidates) {
+    if (cumulativeFreq >= OPPONENT_CUMULATIVE_COVERAGE_CAP - 1e-9) {
+      break;
+    }
+    const resolved = resolveMoveEdge(fenBefore, item.raw);
+    if (!resolved) continue;
+
+    const wins = turn === 'w' ? item.raw.white : item.raw.black;
+    const winRate = wins / item.gameCount;
+    const drawRate = item.raw.draws / item.gameCount;
+
+    selected.push({
+      uci: resolved.uci,
+      san: resolved.san,
+      nextFen: resolved.nextFen,
+      nags: [],
+      annotations: { arrows: [], circles: [] },
+      gameCount: item.gameCount,
+      winRate,
+      drawRate,
+      evalCp: item.raw.evalCp,
+    });
+
+    cumulativeFreq += item.freq;
+  }
+
+  return selected;
 }
 
-/** Rank candidate edges (best first) for a position under the given config. */
-export function rankCandidates(
-  _candidates: RepertoireEdge[],
-  _config: VenomConfig,
-): RepertoireEdge[] {
-  throw new Error('not implemented: rankCandidates');
+/**
+ * Score and rank candidate user moves at a user node:
+ * - Filters out moves exceeding `config.maxEvalDropCp` (Stockfish soundness gate).
+ * - Ranks remaining moves by Venom Score (`'venomous'` / `'sharp'`) or Master/Win weight (`'solid'`).
+ */
+export async function rankUserNodeCandidates(
+  fenBefore: NormalizedFen,
+  userColor: Color,
+  response: LichessExplorerResponse,
+  config: VenomConfig,
+  evaluateMoveDropCp?: AutoBuildBranchOptions['evaluateMoveDropCp'],
+): Promise<RepertoireEdge[]> {
+  const totalFromMoves = response.moves.reduce(
+    (sum, m) => sum + (m.white ?? 0) + (m.draws ?? 0) + (m.black ?? 0),
+    0,
+  );
+  const totalPositionGames = Math.max(
+    totalFromMoves,
+    (response.white ?? 0) + (response.draws ?? 0) + (response.black ?? 0),
+  );
+  if (totalPositionGames <= 0) return [];
+
+  const scoredEdges: RepertoireEdge[] = [];
+
+  for (const raw of response.moves) {
+    const gameCount = (raw.white ?? 0) + (raw.draws ?? 0) + (raw.black ?? 0);
+    if (gameCount <= 0) continue;
+
+    const resolved = resolveMoveEdge(fenBefore, raw);
+    if (!resolved) continue;
+
+    const wins = userColor === 'w' ? raw.white : raw.black;
+    const winRate = wins / gameCount;
+    const drawRate = raw.draws / gameCount;
+    const pickRate = gameCount / totalPositionGames;
+
+    const explicitDrop =
+      evaluateMoveDropCp !== undefined
+        ? await evaluateMoveDropCp(fenBefore, resolved.uci, raw)
+        : undefined;
+    const evalLossCp = explicitDrop ?? raw.evalLossCp ?? 0;
+
+    const venomScore = computeVenomScore(
+      { winRate, drawRate, pickRate, evalLossCp },
+      config,
+      evalLossCp,
+    );
+
+    // Soundness gate: skip moves disqualified by Stockfish eval drop
+    if (venomScore < 0) continue;
+
+    const orig = resolved.uci.slice(0, 2);
+    const dest = resolved.uci.slice(2, 4);
+
+    scoredEdges.push({
+      uci: resolved.uci,
+      san: resolved.san,
+      nextFen: resolved.nextFen,
+      nags: [],
+      annotations: {
+        arrows: [{ orig, dest, brush: 'green' }],
+        circles: [],
+      },
+      gameCount,
+      winRate,
+      drawRate,
+      venomScore,
+      evalCp: raw.evalCp,
+    });
+  }
+
+  scoredEdges.sort((a, b) => (b.venomScore ?? 0) - (a.venomScore ?? 0));
+  return scoredEdges;
+}
+
+/**
+ * Crawl the Lichess Explorer and build or extend a repertoire branch.
+ *
+ * - At opponent nodes (`turn !== color`), includes all replies with `freq >= config.minOpponentFreq`
+ *   up to 90% cumulative coverage.
+ * - At user nodes (`turn === color`), ranks sound candidates by `computeVenomScore` and records
+ *   the top 3 candidates in `topCandidates` for interactive Cyborg selection.
+ * - In `'auto'` mode (default), commits the best candidate at each user node and crawls to
+ *   `config.maxDepthPlies`. In `'cyborg'` mode, returns the top 3 candidates at the first user node
+ *   for interactive selection.
+ */
+export async function autoBuildRepertoireBranch(
+  opts: AutoBuildBranchOptions,
+): Promise<AutoBuildBranchResult> {
+  const now = opts.now ?? new Date();
+  const id = opts.repertoire?.id ?? opts.id ?? globalThis.crypto.randomUUID();
+  const name = opts.repertoire?.name ?? opts.name ?? 'Venom Repertoire';
+  const color = opts.color;
+  const startFen = normalizeFen(
+    opts.fen ?? opts.rootFen ?? opts.repertoire?.rootFen ?? STANDARD_START_FEN,
+  );
+  const rootFen = opts.repertoire?.rootFen ?? startFen;
+  const queue = opts.queue ?? defaultExplorerQueue;
+  const mode = opts.mode ?? 'auto';
+  const cyborgTopN = opts.cyborgTopN ?? 3;
+  const maxDepth = Math.max(1, opts.config.maxDepthPlies);
+
+  const nodes: Record<NormalizedFen, RepertoireNode> = {};
+  if (opts.repertoire) {
+    for (const [k, v] of Object.entries(opts.repertoire.nodes)) {
+      nodes[k as NormalizedFen] = {
+        ...v,
+        edges: v.edges.map((e) => ({
+          ...e,
+          nags: [...e.nags],
+          annotations: {
+            arrows: [...e.annotations.arrows],
+            circles: [...e.annotations.circles],
+          },
+        })),
+      };
+    }
+  }
+
+  const ensureNode = (fen: NormalizedFen): RepertoireNode => {
+    let node = nodes[fen];
+    if (!node) {
+      node = {
+        fen,
+        turn: fen.split(' ')[1] === 'b' ? 'b' : 'w',
+        edges: [],
+      };
+      nodes[fen] = node;
+      opts.onProgress?.(Object.keys(nodes).length);
+    }
+    return node;
+  };
+
+  ensureNode(rootFen);
+  ensureNode(startFen);
+
+  let topCandidates: RepertoireEdge[] = [];
+  let capturedTopCandidates = false;
+
+  // Track max remaining plies visited per normalized FEN to avoid redundant work on transpositions.
+  const visitedRemainingPlies = new Map<NormalizedFen, number>();
+
+  const crawl = async (fen: NormalizedFen, ply: number): Promise<void> => {
+    if (opts.signal?.aborted) {
+      throw opts.signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
+    const remaining = maxDepth - ply;
+    if (remaining <= 0) return;
+
+    const prevRemaining = visitedRemainingPlies.get(fen);
+    if (prevRemaining !== undefined && prevRemaining >= remaining) {
+      return;
+    }
+    visitedRemainingPlies.set(fen, remaining);
+
+    const node = ensureNode(fen);
+    const response = await queue.enqueue({
+      fen,
+      ratings: opts.config.ratings,
+      speeds: opts.config.speeds,
+      signal: opts.signal,
+    });
+
+    if (node.turn === color) {
+      const ranked = await rankUserNodeCandidates(
+        fen,
+        color,
+        response,
+        opts.config,
+        opts.evaluateMoveDropCp,
+      );
+      if (!capturedTopCandidates) {
+        topCandidates = ranked.slice(0, cyborgTopN);
+        capturedTopCandidates = true;
+      }
+
+      if (mode === 'cyborg') {
+        // In interactive Cyborg mode, surface the top 3 candidates without auto-crawling deeper.
+        for (const cand of ranked.slice(0, cyborgTopN)) {
+          ensureNode(cand.nextFen);
+          if (!node.edges.some((e) => e.uci === cand.uci)) {
+            node.edges.push(cand);
+          }
+        }
+        return;
+      }
+
+      const best = ranked[0];
+      if (!best) return;
+
+      ensureNode(best.nextFen);
+      const existingIdx = node.edges.findIndex((e) => e.uci === best.uci);
+      if (existingIdx >= 0) {
+        node.edges[existingIdx] = best;
+      } else {
+        node.edges.push(best);
+      }
+
+      await crawl(best.nextFen, ply + 1);
+    } else {
+      const replies = selectOpponentReplies(fen, response, opts.config);
+      for (const reply of replies) {
+        ensureNode(reply.nextFen);
+        if (!node.edges.some((e) => e.uci === reply.uci)) {
+          node.edges.push(reply);
+        }
+      }
+      for (const reply of replies) {
+        await crawl(reply.nextFen, ply + 1);
+      }
+    }
+  };
+
+  await crawl(startFen, 0);
+
+  // Initialize FSRS cards on trainable user nodes that do not already have one.
+  for (const node of Object.values(nodes)) {
+    if (node.turn === color && node.edges.length > 0 && !node.card) {
+      node.card = fromFsrsCard(createEmptyCard(now), {
+        nodeFen: node.fen,
+        repertoireId: id,
+      });
+    }
+  }
+
+  const repertoire: Repertoire = {
+    id,
+    name,
+    color,
+    rootFen,
+    nodes,
+    updatedAt: now.getTime(),
+  };
+
+  return {
+    repertoire,
+    rootFen,
+    nodes,
+    topCandidates,
+  };
+}
+
+/** Build a complete repertoire (Phase 0 contract wrapper around `autoBuildRepertoireBranch`). */
+export async function buildRepertoire(opts: BuildRepertoireOptions): Promise<Repertoire> {
+  const result = await autoBuildRepertoireBranch({
+    id: opts.id,
+    name: opts.name,
+    color: opts.color,
+    rootFen: opts.rootFen,
+    config: opts.config,
+    signal: opts.signal,
+    onProgress: opts.onProgress,
+    queue: opts.queue,
+    evaluateMoveDropCp: opts.evaluateMoveDropCp,
+    mode: 'auto',
+  });
+  return result.repertoire;
 }
