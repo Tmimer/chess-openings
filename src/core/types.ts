@@ -1,0 +1,273 @@
+/**
+ * VenomRep — locked core contracts (Phase 0).
+ *
+ * Every module (pgnCompiler, lichessAutoBuilder, stockfishDiffEngine, drillEngine,
+ * Dexie schema, sync client, UI) imports its shared shapes from THIS file only.
+ * Do not change an existing field without coordinating across all agents.
+ *
+ * Everything here must survive `JSON.stringify` / `JSON.parse` unchanged, because
+ * the same shapes are stored in IndexedDB and exchanged with the FastAPI sync
+ * server (`backend/main.py`). The one exception is `ts-fsrs` `Date` fields, which
+ * are stored as ISO strings and hydrated by `toFsrsCard` (see below).
+ */
+
+import type { Card } from 'ts-fsrs';
+
+/* -------------------------------------------------------------------------- */
+/* FEN normalization                                                          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A 4-field FEN: `<piece placement> <active color> <castling> <en-passant>`.
+ * The halfmove clock and fullmove number are stripped so that transpositions
+ * reached by different move orders collapse into ONE `RepertoireNode` (one DAG
+ * node, one shared FSRS schedule). (GEMINI.md invariant #1)
+ *
+ * Branded so a raw 6-field FEN cannot be used as a key by accident; obtain one
+ * only via {@link toNormalizedFen}.
+ */
+export type NormalizedFen = string & { readonly __brand: 'NormalizedFen' };
+
+/**
+ * Strip the halfmove and fullmove counters from a FEN.
+ * `fen.split(' ').slice(0, 4).join(' ')`.
+ *
+ * NOTE: Phase 1 may refine the en-passant field (keep it only when a legal
+ * en-passant capture exists). That change belongs here; `normalizeFen` in
+ * `pgnCompiler.ts` is an alias, so there is a single place to edit.
+ */
+export function toNormalizedFen(fen: string): NormalizedFen {
+  return fen.split(' ').slice(0, 4).join(' ') as NormalizedFen;
+}
+
+/** Side to move / repertoire owner: white or black. */
+export type Color = 'w' | 'b';
+
+/* -------------------------------------------------------------------------- */
+/* Board annotations                                                          */
+/* -------------------------------------------------------------------------- */
+
+/** Arrow brush colors understood by the chessground `autoShapes` layer. */
+export type ArrowBrush = 'green' | 'red' | 'blue' | 'yellow';
+
+/** Arrows and circles drawn on the board for a given edge. Squares are algebraic (`e4`). */
+export interface BoardAnnotation {
+  arrows: Array<{ orig: string; dest: string; brush: ArrowBrush }>;
+  /** `brush` is a free-form chessground brush name. */
+  circles: Array<{ square: string; brush: string }>;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Repertoire graph                                                           */
+/* -------------------------------------------------------------------------- */
+
+/** A move leading from one {@link RepertoireNode} to the next. Identified by `uci` within its node. */
+export interface RepertoireEdge {
+  /** Move in UCI notation, e.g. `e2e4`, `e7e8q`. Unique key within a node's `edges`. */
+  uci: string;
+  /** Move in SAN, e.g. `Nf3`. */
+  san: string;
+  /** Normalized FEN of the position after this move. */
+  nextFen: NormalizedFen;
+  /** Numeric Annotation Glyphs (`1` = `!`, `2` = `?`, `3` = `!!`, …). */
+  nags: number[];
+  /** Free-text coaching comment shown on reveal / in the PGN. */
+  comment?: string;
+  annotations: BoardAnnotation;
+  /** Lichess games that reached this move in the sampled rating/speed bracket. */
+  gameCount?: number;
+  /** Win rate (0..1) for the side playing this move. */
+  winRate?: number;
+  /** Draw rate (0..1). */
+  drawRate?: number;
+  /** Venom Score (GEMINI.md invariant #3). */
+  venomScore?: number;
+  /** Stockfish evaluation in centipawns, White's perspective. */
+  evalCp?: number;
+}
+
+/**
+ * Serializable ts-fsrs card state. Equal to ts-fsrs's `Card`, except `due` and
+ * `last_review` are `string | Date` so the record survives JSON round-trips
+ * (IndexedDB / FastAPI). Convert with {@link toFsrsCard} / {@link fromFsrsCard}.
+ *
+ * Extra fields:
+ *  - `nodeFen`: the node this card schedules.
+ *  - `repertoireId`: owning repertoire.
+ *  - `lastReviewMs`: epoch ms of the last review. THE sync merge key — the
+ *    FastAPI server keeps whichever record has the larger value.
+ *  - `lapses`: redeclared from `Card` for explicitness.
+ *  - `consecutiveColdHits`: consecutive unassisted successes in the current
+ *    session; the 3-tier protocol requires 2 to clear a weak node.
+ */
+export interface FSRSCardState extends Omit<Card, 'due' | 'last_review'> {
+  /** ISO-8601 string (preferred when persisted) or `Date`. */
+  due: string | Date;
+  /** ISO-8601 string (preferred when persisted) or `Date`. */
+  last_review?: string | Date;
+  nodeFen: NormalizedFen;
+  repertoireId: string;
+  /** Epoch milliseconds; `0` if the card has never been reviewed. */
+  lastReviewMs: number;
+  lapses: number;
+  consecutiveColdHits: number;
+}
+
+/** Metadata `fromFsrsCard` needs besides the ts-fsrs `Card`. */
+export interface FSRSCardMeta {
+  nodeFen: NormalizedFen;
+  repertoireId: string;
+  /** Defaults to `card.last_review` in ms, else `0`. */
+  lastReviewMs?: number;
+  /** Defaults to `0`. */
+  consecutiveColdHits?: number;
+}
+
+function toDate(value: string | Date, field: string): Date {
+  const d = value instanceof Date ? new Date(value.getTime()) : new Date(value);
+  if (Number.isNaN(d.getTime())) {
+    throw new RangeError(`FSRSCardState.${field} is not a valid date: ${String(value)}`);
+  }
+  return d;
+}
+
+/**
+ * Hydrate a persisted {@link FSRSCardState} into a ts-fsrs `Card`
+ * (`due` / `last_review` become `Date` instances). Pure; does not mutate the input.
+ * Our extra fields (`nodeFen`, `lastReviewMs`, …) are NOT copied onto the card.
+ */
+export function toFsrsCard(state: FSRSCardState): Card {
+  const { due, last_review, nodeFen: _nodeFen, repertoireId: _repertoireId, lastReviewMs: _lastReviewMs, consecutiveColdHits: _cold, ...rest } = state;
+  const card: Card = { ...rest, due: toDate(due, 'due') };
+  if (last_review !== undefined) card.last_review = toDate(last_review, 'last_review');
+  return card;
+}
+
+/**
+ * Wrap a ts-fsrs `Card` into a JSON-safe {@link FSRSCardState}
+ * (`due` / `last_review` serialized as ISO strings). Pure.
+ */
+export function fromFsrsCard(card: Card, meta: FSRSCardMeta): FSRSCardState {
+  const { due, last_review, ...rest } = card;
+  const state: FSRSCardState = {
+    ...rest,
+    due: toDate(due, 'due').toISOString(),
+    nodeFen: meta.nodeFen,
+    repertoireId: meta.repertoireId,
+    lastReviewMs: meta.lastReviewMs ?? (last_review ? toDate(last_review, 'last_review').getTime() : 0),
+    lapses: card.lapses,
+    consecutiveColdHits: meta.consecutiveColdHits ?? 0,
+  };
+  if (last_review !== undefined) state.last_review = toDate(last_review, 'last_review').toISOString();
+  return state;
+}
+
+/** A position in the repertoire DAG, keyed by its {@link NormalizedFen}. */
+export interface RepertoireNode {
+  fen: NormalizedFen;
+  /** Side to move in `fen`. */
+  turn: Color;
+  /** Outgoing moves; unique by `uci`. */
+  edges: RepertoireEdge[];
+  /** FSRS schedule for this node (present on nodes the user must play). */
+  card?: FSRSCardState;
+}
+
+/** A complete opening repertoire for one color. */
+export interface Repertoire {
+  /** Stable unique id (UUID). Sync union key. */
+  id: string;
+  name: string;
+  /** The color the user plays. */
+  color: Color;
+  rootFen: NormalizedFen;
+  /** DAG nodes keyed by normalized FEN, so transpositions merge. */
+  nodes: Record<NormalizedFen, RepertoireNode>;
+  /** Epoch ms of the last modification. Sync metadata tie-break. */
+  updatedAt: number;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Lichess auto-builder                                                       */
+/* -------------------------------------------------------------------------- */
+
+/** Parameters for the Lichess auto-builder and Venom Score (GEMINI.md invariant #3). */
+export interface VenomConfig {
+  /** Lichess explorer rating buckets, e.g. `[1600, 1800, 2000]`. */
+  ratings: number[];
+  speeds: Array<'bullet' | 'blitz' | 'rapid' | 'classical'>;
+  style: 'solid' | 'sharp' | 'venomous';
+  /** Minimum frequency (0..1) for an opponent reply to be covered in the tree. */
+  minOpponentFreq: number;
+  /** Lower bound (0..1) of the "surprise" pick-rate band. Default `0.015`. */
+  minSurpriseFreq: number;
+  /** Upper bound (0..1) of the "surprise" pick-rate band. Default `0.15`. */
+  maxSurpriseFreq: number;
+  /** Stockfish soundness gate: max centipawns a candidate may lose vs. the best move. */
+  maxEvalDropCp: number;
+  /** Maximum tree depth in plies. */
+  maxDepthPlies: number;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Visual position diffing (GEMINI.md invariant #4)                           */
+/* -------------------------------------------------------------------------- */
+
+/** Result of comparing the user's (mistaken) move with the book move over a 4-ply continuation. */
+export interface MoveDiffResult {
+  userMoveUci: string;
+  bookMoveUci: string;
+  /** Centipawns, from the user's perspective, after the user move. */
+  userEvalCp: number;
+  /** Centipawns, from the user's perspective, after the book move. */
+  bookEvalCp: number;
+  /** `bookEvalCp - userEvalCp`; positive means the book move is better. */
+  evalDeltaCp: number;
+  /** Opponent's immediate `PV[0]` reply to the user's move (drawn as the red arrow). */
+  refutationMoveUci: string;
+  refutationSan: string;
+  /** Principal variation (UCI) after the user's move. */
+  userPv: string[];
+  /** Principal variation (UCI) after the book move. */
+  bookPv: string[];
+  /** Per-square overlay comparing both branches after 4 plies. */
+  squareDiffs: Array<{
+    square: string;
+    status: 'gained-control' | 'lost-control' | 'opponent-outpost' | 'material-lost';
+  }>;
+  /** Human-readable bullets, e.g. "Loses castling rights". */
+  summaryDiffs: string[];
+}
+
+/* -------------------------------------------------------------------------- */
+/* Drill engine — 3-tier FSRS second-chance protocol (GEMINI.md invariant #5) */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Outcome of one attempt at a drill node.
+ *  - `cold-pass`:  1st try correct -> Good (Easy if < 2500 ms).
+ *  - `second-chance-hint`: 1st try wrong; origin square hinted, one more try allowed (no rating yet).
+ *  - `assisted-pass`: 2nd try correct; flagged `AssistedRecall`, graded Again, queued for cold re-drill.
+ *  - `full-miss`: 2nd try wrong; arrow + comment revealed, user must play it, graded Again, needs 2 cold hits.
+ */
+export interface DrillAttemptResult {
+  attemptNumber: 1 | 2;
+  correct: boolean;
+  status: 'cold-pass' | 'second-chance-hint' | 'assisted-pass' | 'full-miss';
+  /** Origin square of the correct move; set when `status === 'second-chance-hint'`. */
+  hintOriginSquare?: string;
+  /** ts-fsrs `Rating` applied (1 Again, 2 Hard, 3 Good, 4 Easy); absent while a second chance is pending. */
+  fsrsRatingApplied?: 1 | 2 | 3 | 4;
+  /** Nodes still in the end-of-session cold re-drill queue. */
+  sessionRemainingWeakCount: number;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Sync                                                                       */
+/* -------------------------------------------------------------------------- */
+
+/** Body of `GET`/`POST /api/sync`. `syncedAt` is epoch ms, assigned by the server on responses. */
+export interface SyncPayload {
+  repertoires: Repertoire[];
+  syncedAt: number;
+}

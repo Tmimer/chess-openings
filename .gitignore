@@ -1,0 +1,29 @@
+# Node / frontend
+node_modules/
+dist/
+coverage/
+.vite/
+*.tsbuildinfo
+*.log
+
+# Python / backend
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Databases
+*.db
+*.sqlite3
+
+# Test artifacts
+test-results/
+playwright-report/
+
+# Env / OS / editor
+.env
+.env.*
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
