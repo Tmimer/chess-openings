@@ -1,7 +1,653 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { clsx } from 'clsx';
+import {
+  CheckCircle2,
+  CloudUpload,
+  Database,
+  Download,
+  FileText,
+  Flame,
+  GitBranch,
+  Loader2,
+  PanelRightClose,
+  PanelRightOpen,
+  RefreshCw,
+  RotateCcw,
+  Settings2,
+  Sparkles,
+  Swords,
+  Upload,
+  X,
+} from 'lucide-react';
+import { DrillArena } from './components/drill';
+import { AutoBuilderModal } from './components/builder';
+import { VariationTree } from './components/tree';
+import { dueNodes } from './core/drillEngine';
+import type {
+  FSRSCardState,
+  NormalizedFen,
+  Repertoire,
+  RepertoireNode,
+} from './core/types';
+import {
+  db,
+  ensureSeedRepertoiresLoaded,
+  exportBackupJson,
+  getLastSyncedAt,
+  importBackupJson,
+  saveRepertoire,
+  syncWithServer,
+} from './db';
+import { createSeedRepertoires } from './seeds';
+
+const API_URL_STORAGE_KEY = 'venomrep:apiBaseUrl';
+const DEFAULT_REPERTOIRE_ID = 'seed-smith-morra-gambit';
+
+type MobileTab = 'drill' | 'tree' | 'sync';
+type SyncState = 'idle' | 'syncing' | 'synced' | 'error';
+
+function readStoredApiUrl(): string {
+  try {
+    return globalThis.localStorage?.getItem(API_URL_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
 export default function App() {
+  const [repertoires, setRepertoires] = useState<Repertoire[]>(() => createSeedRepertoires());
+  const [activeRepertoireId, setActiveRepertoireId] = useState<string>(DEFAULT_REPERTOIRE_ID);
+  const [selectedTreeFen, setSelectedTreeFen] = useState<NormalizedFen | undefined>(undefined);
+  const [customDrillNodes, setCustomDrillNodes] = useState<RepertoireNode[] | undefined>(undefined);
+  const [drillSessionKey, setDrillSessionKey] = useState<number>(0);
+
+  // Layout & navigation states
+  const [treeSidebarOpen, setTreeSidebarOpen] = useState<boolean>(true);
+  const [mobileTab, setMobileTab] = useState<MobileTab>('drill');
+  const [builderOpen, setBuilderOpen] = useState<boolean>(false);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+
+  // Sync & backup states
+  const [apiBaseUrl, setApiBaseUrl] = useState<string>(() => readStoredApiUrl());
+  const [syncState, setSyncState] = useState<SyncState>('idle');
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => getLastSyncedAt());
+  const [backupJsonText, setBackupJsonText] = useState<string>('');
+  const [backupStatus, setBackupStatus] = useState<string | null>(null);
+
+  // First-boot IndexedDB seed & hydration
+  useEffect(() => {
+    let cancelled = false;
+    void ensureSeedRepertoiresLoaded(db).then((loaded) => {
+      if (cancelled || loaded.length === 0) return;
+      setRepertoires(loaded);
+      setActiveRepertoireId((prevId) => {
+        if (loaded.some((r) => r.id === prevId)) return prevId;
+        const preferred = loaded.find((r) => r.id === DEFAULT_REPERTOIRE_ID);
+        return (preferred ?? loaded[0])!.id;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const activeRepertoire: Repertoire = useMemo(() => {
+    const found = repertoires.find((r) => r.id === activeRepertoireId);
+    return (found ?? repertoires[0])!;
+  }, [repertoires, activeRepertoireId]);
+
+  const dueCount = useMemo(() => {
+    if (!activeRepertoire) return 0;
+    return dueNodes(activeRepertoire).length;
+  }, [activeRepertoire]);
+
+  /* -------------------------- Repertoire Persistence ------------------------- */
+
+  const handleSelectRepertoire = useCallback((nextId: string) => {
+    setActiveRepertoireId(nextId);
+    setCustomDrillNodes(undefined);
+    setSelectedTreeFen(undefined);
+    setDrillSessionKey((k) => k + 1);
+  }, []);
+
+  const handleCardUpdate = useCallback(
+    (card: FSRSCardState) => {
+      setRepertoires((prev) =>
+        prev.map((rep) => {
+          if (rep.id !== card.repertoireId && rep.id !== activeRepertoireId) return rep;
+          const existingNode = rep.nodes[card.nodeFen];
+          if (!existingNode) return rep;
+          const updatedRep: Repertoire = {
+            ...rep,
+            updatedAt: card.lastReviewMs || rep.updatedAt,
+            nodes: {
+              ...rep.nodes,
+              [card.nodeFen]: {
+                ...existingNode,
+                card,
+              },
+            },
+          };
+          void saveRepertoire(updatedRep, db);
+          return updatedRep;
+        }),
+      );
+    },
+    [activeRepertoireId],
+  );
+
+  const handleRepertoireChange = useCallback((updatedRep: Repertoire) => {
+    void saveRepertoire(updatedRep, db);
+    setRepertoires((prev) => {
+      const exists = prev.some((r) => r.id === updatedRep.id);
+      if (exists) {
+        return prev.map((r) => (r.id === updatedRep.id ? updatedRep : r));
+      }
+      return [...prev, updatedRep];
+    });
+    setActiveRepertoireId(updatedRep.id);
+    setCustomDrillNodes(undefined);
+    setDrillSessionKey((k) => k + 1);
+  }, []);
+
+  const handleBuilderComplete = useCallback((builtRep: Repertoire) => {
+    void saveRepertoire(builtRep, db);
+    setRepertoires((prev) => {
+      const exists = prev.some((r) => r.id === builtRep.id);
+      if (exists) {
+        return prev.map((r) => (r.id === builtRep.id ? builtRep : r));
+      }
+      return [...prev, builtRep];
+    });
+    setActiveRepertoireId(builtRep.id);
+    setCustomDrillNodes(undefined);
+    setDrillSessionKey((k) => k + 1);
+    setBuilderOpen(false);
+  }, []);
+
+  const handleDrillSubtree = useCallback((nodes: RepertoireNode[], startFen: NormalizedFen) => {
+    setSelectedTreeFen(startFen);
+    setCustomDrillNodes(nodes);
+    setDrillSessionKey((k) => k + 1);
+    setMobileTab('drill');
+  }, []);
+
+  const handleResetDrillQueue = useCallback(() => {
+    setCustomDrillNodes(undefined);
+    setDrillSessionKey((k) => k + 1);
+  }, []);
+
+  /* ------------------------------- Sync & Backup ------------------------------ */
+
+  const handleApiUrlChange = (nextUrl: string) => {
+    setApiBaseUrl(nextUrl);
+    try {
+      globalThis.localStorage?.setItem(API_URL_STORAGE_KEY, nextUrl);
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  const handleSync = useCallback(async () => {
+    setSyncState('syncing');
+    setSyncMessage(null);
+    try {
+      await ensureSeedRepertoiresLoaded(db);
+      for (const rep of repertoires) {
+        await saveRepertoire(rep, db);
+      }
+      const merged = await syncWithServer(apiBaseUrl, { database: db });
+      if (merged.repertoires.length > 0) {
+        setRepertoires(merged.repertoires);
+      }
+      setLastSyncedAt(merged.syncedAt);
+      setSyncState('synced');
+      setSyncMessage(`Synced ${merged.repertoires.length} repertoires`);
+    } catch (err) {
+      setSyncState('error');
+      setSyncMessage(err instanceof Error ? err.message : 'Sync failed');
+    }
+  }, [apiBaseUrl, repertoires]);
+
+  const handleExportBackup = async () => {
+    setBackupStatus(null);
+    try {
+      await ensureSeedRepertoiresLoaded(db);
+      const json = await exportBackupJson(db);
+      setBackupJsonText(json);
+      setBackupStatus('Exported local repertoires to JSON.');
+    } catch (err) {
+      setBackupStatus(err instanceof Error ? err.message : 'Failed to export backup');
+    }
+  };
+
+  const handleDownloadBackupFile = async () => {
+    try {
+      const json = backupJsonText.trim() || (await exportBackupJson(db));
+      setBackupJsonText(json);
+      const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'venomrep-backup.json';
+      a.click();
+      URL.revokeObjectURL(url);
+      setBackupStatus('Downloaded venomrep-backup.json');
+    } catch (err) {
+      setBackupStatus(err instanceof Error ? err.message : 'Download failed');
+    }
+  };
+
+  const handleImportBackup = async () => {
+    if (!backupJsonText.trim()) {
+      setBackupStatus('Paste backup JSON before restoring.');
+      return;
+    }
+    try {
+      const restored = await importBackupJson(backupJsonText, { database: db });
+      if (restored.length > 0) {
+        setRepertoires(restored);
+        setActiveRepertoireId(restored[0]!.id);
+        setCustomDrillNodes(undefined);
+        setDrillSessionKey((k) => k + 1);
+      }
+      setBackupStatus(`Restored ${restored.length} repertoire(s) into IndexedDB.`);
+    } catch (err) {
+      setBackupStatus(err instanceof Error ? err.message : 'Invalid backup JSON');
+    }
+  };
+
+  const openTreeAndPgn = () => {
+    setMobileTab('tree');
+    setTreeSidebarOpen(true);
+  };
+
   return (
-    <main className="min-h-screen bg-neutral-950 text-neutral-100 flex items-center justify-center">
-      <h1 className="text-3xl font-bold tracking-tight">VenomRep</h1>
-    </main>
-  )
+    <div
+      className={clsx(
+        'min-h-screen bg-neutral-950 text-neutral-100',
+        // Shift mobile ActionBar & open MoveDiffDrawer above the 3.5rem mobile bottom navigation bar
+        'max-lg:[&_nav[data-testid="action-bar"]]:bottom-14',
+        'max-lg:[&_aside[data-testid="move-diff-drawer"][aria-hidden="false"]]:bottom-32',
+        'max-lg:[&_aside[data-testid="move-diff-drawer"][aria-hidden="true"]]:translate-y-[300%]',
+      )}
+    >
+      {/* Top Navigation Header */}
+      <header className="sticky top-0 z-30 border-b border-white/10 bg-neutral-900/95 backdrop-blur">
+        <div className="mx-auto flex max-w-[1600px] flex-col gap-2 px-3 py-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between lg:px-6">
+          {/* Brand + Repertoire Selector + Due Badge */}
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 sm:justify-start sm:gap-3">
+            <div className="flex items-center gap-2">
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-violet-600/25 ring-1 ring-violet-400/50">
+                <Flame className="h-4 w-4 text-violet-300" aria-hidden="true" />
+              </div>
+              <span className="text-base font-bold tracking-tight text-white">VenomRep</span>
+            </div>
+
+            <div className="flex min-w-0 items-center gap-2">
+              <select
+                aria-label="Select Repertoire"
+                data-testid="repertoire-selector"
+                value={activeRepertoire.id}
+                onChange={(e) => handleSelectRepertoire(e.target.value)}
+                className="max-w-[190px] truncate rounded-lg bg-neutral-950 px-2.5 py-1.5 text-xs font-medium text-neutral-100 ring-1 ring-white/15 focus:outline-none focus:ring-2 focus:ring-violet-400 sm:max-w-xs sm:px-3 sm:text-sm"
+              >
+                {repertoires.map((rep) => (
+                  <option key={rep.id} value={rep.id}>
+                    {rep.name} ({rep.color === 'w' ? 'White' : 'Black'})
+                  </option>
+                ))}
+              </select>
+
+              <span
+                data-testid="due-cards-badge"
+                aria-label={`Due cards: ${dueCount}`}
+                className={clsx(
+                  'inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold ring-1',
+                  dueCount > 0
+                    ? 'bg-amber-500/20 text-amber-200 ring-amber-400/40'
+                    : 'bg-emerald-500/15 text-emerald-200 ring-emerald-400/30',
+                )}
+              >
+                <span>Due: {dueCount}</span>
+              </span>
+            </div>
+          </div>
+
+          {/* Action Buttons: Venom Builder, PGN Import/Export, 1-Click Sync, Backup Settings, Tree Toggle */}
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              data-testid="auto-builder-btn"
+              onClick={() => setBuilderOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-violet-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-300"
+            >
+              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Venom Builder</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="tree-view-btn"
+              onClick={openTreeAndPgn}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-white/5 px-2.5 py-1.5 text-xs font-medium text-neutral-200 ring-1 ring-white/10 transition hover:bg-white/10"
+            >
+              <FileText className="h-3.5 w-3.5 text-violet-300" aria-hidden="true" />
+              <span className="hidden sm:inline">Variation Tree &amp; PGN</span>
+              <span className="sm:hidden">PGN</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="sync-btn"
+              disabled={syncState === 'syncing'}
+              onClick={() => void handleSync()}
+              className={clsx(
+                'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ring-1 transition',
+                syncState === 'synced'
+                  ? 'bg-emerald-600/25 text-emerald-100 ring-emerald-400/50 hover:bg-emerald-600/35'
+                  : syncState === 'error'
+                    ? 'bg-red-600/25 text-red-100 ring-red-400/50 hover:bg-red-600/35'
+                    : 'bg-sky-600/25 text-sky-100 ring-sky-400/50 hover:bg-sky-600/35',
+                syncState === 'syncing' && 'cursor-wait opacity-70',
+              )}
+            >
+              {syncState === 'syncing' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : syncState === 'synced' ? (
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
+              ) : (
+                <CloudUpload className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
+              )}
+              <span>Sync</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="backup-settings-btn"
+              aria-label="Backup and Server Settings"
+              aria-expanded={settingsOpen}
+              onClick={() => setSettingsOpen((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-lg bg-white/5 p-1.5 text-xs text-neutral-300 ring-1 ring-white/10 hover:bg-white/10 hover:text-white"
+              title="Backup & Server Settings"
+            >
+              <Settings2 className="h-4 w-4" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setTreeSidebarOpen((v) => !v)}
+              aria-label={treeSidebarOpen ? 'Collapse tree sidebar' : 'Expand tree sidebar'}
+              className="hidden items-center gap-1 rounded-lg bg-white/5 px-2.5 py-1.5 text-xs text-neutral-300 ring-1 ring-white/10 hover:bg-white/10 lg:inline-flex"
+            >
+              {treeSidebarOpen ? (
+                <PanelRightClose className="h-4 w-4" />
+              ) : (
+                <PanelRightOpen className="h-4 w-4" />
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Sync Status Banner / Custom Subtree Drill Banner */}
+        {(syncMessage || customDrillNodes) && (
+          <div className="border-t border-white/5 bg-neutral-950/80 px-3 py-1.5 text-xs lg:px-6">
+            <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2">
+              {syncMessage && (
+                <div
+                  role="status"
+                  data-testid="sync-status-banner"
+                  className={clsx(
+                    'flex items-center gap-1.5 font-medium',
+                    syncState === 'error' ? 'text-red-300' : 'text-emerald-300',
+                  )}
+                >
+                  <span>{syncMessage}</span>
+                </div>
+              )}
+
+              {customDrillNodes && (
+                <div className="flex items-center gap-2 text-violet-200">
+                  <span>Drilling selected subtree ({customDrillNodes.length} positions)</span>
+                  <button
+                    type="button"
+                    onClick={handleResetDrillQueue}
+                    className="inline-flex items-center gap-1 rounded bg-white/10 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-white/20"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Full Due Queue
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </header>
+
+      {/* Server Config & JSON Backup Drawer / Panel */}
+      {(settingsOpen || mobileTab === 'sync') && (
+        <section
+          aria-label="Server Configuration and JSON Backup"
+          data-testid="backup-settings-panel"
+          className="mx-auto max-w-[1600px] border-b border-white/10 bg-neutral-900/90 p-4 lg:px-6"
+        >
+          <div className="flex items-center justify-between pb-3">
+            <div className="flex items-center gap-2">
+              <Database className="h-4 w-4 text-sky-400" />
+              <h2 className="text-sm font-semibold">FastAPI Cloud Sync &amp; Offline JSON Backup</h2>
+              {lastSyncedAt && (
+                <span className="text-xs text-neutral-400" data-testid="last-synced-at">
+                  Last synced: {new Date(lastSyncedAt).toLocaleTimeString()}
+                </span>
+              )}
+            </div>
+            {settingsOpen && (
+              <button
+                type="button"
+                aria-label="Close Backup Panel"
+                onClick={() => setSettingsOpen(false)}
+                className="rounded-lg p-1 text-neutral-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {/* FastAPI Endpoint Config */}
+            <div className="space-y-2 rounded-xl bg-neutral-950 p-3.5 ring-1 ring-white/10">
+              <label className="block text-xs font-medium text-neutral-300">
+                FastAPI Backend Base URL (leave empty for same-origin <code>/api/sync</code>)
+                <input
+                  type="text"
+                  value={apiBaseUrl}
+                  onChange={(e) => handleApiUrlChange(e.target.value)}
+                  placeholder="http://localhost:8000"
+                  aria-label="FastAPI Backend URL"
+                  className="mt-1 w-full rounded-lg bg-neutral-900 px-3 py-1.5 font-mono text-xs text-neutral-100 ring-1 ring-white/15"
+                />
+              </label>
+              <div className="flex items-center justify-between pt-1">
+                <span className="text-[11px] text-neutral-400">
+                  1-click CRDT merge via <code>POST /api/sync</code>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleSync()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Merge with Server
+                </button>
+              </div>
+            </div>
+
+            {/* Offline JSON Backup Export / Import */}
+            <div className="space-y-2 rounded-xl bg-neutral-950 p-3.5 ring-1 ring-white/10">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-neutral-300">JSON Backup Export / Restore</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleExportBackup()}
+                    className="inline-flex items-center gap-1 rounded-md bg-white/10 px-2.5 py-1 text-xs hover:bg-white/20"
+                  >
+                    <Download className="h-3 w-3" />
+                    Generate JSON
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadBackupFile()}
+                    className="inline-flex items-center gap-1 rounded-md bg-white/10 px-2.5 py-1 text-xs hover:bg-white/20"
+                  >
+                    <Download className="h-3 w-3" />
+                    Download .json
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleImportBackup()}
+                    className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-500"
+                  >
+                    <Upload className="h-3 w-3" />
+                    Restore JSON
+                  </button>
+                </div>
+              </div>
+              <textarea
+                rows={3}
+                value={backupJsonText}
+                onChange={(e) => setBackupJsonText(e.target.value)}
+                placeholder="Paste exported VenomRep backup JSON here to restore…"
+                aria-label="Backup JSON"
+                className="w-full rounded-lg bg-neutral-900 p-2 font-mono text-xs text-neutral-200 ring-1 ring-white/15"
+              />
+              {backupStatus && (
+                <p className="text-xs text-emerald-300" data-testid="backup-status">
+                  {backupStatus}
+                </p>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Main Split-Pane Workspace (Desktop: DrillArena | VariationTree, Mobile: Tabbed) */}
+      <main className="mx-auto flex max-w-[1600px] flex-col gap-4 pb-28 lg:flex-row lg:items-start lg:gap-6 lg:px-6 lg:py-4 lg:pb-8">
+        {/* Left/Primary Pane: DrillArena */}
+        <div
+          className={clsx(
+            'min-w-0 flex-1',
+            mobileTab === 'drill' ? 'block' : 'hidden lg:block',
+          )}
+        >
+          <DrillArena
+            key={`${activeRepertoire.id}-${drillSessionKey}`}
+            repertoire={activeRepertoire}
+            nodes={customDrillNodes}
+            onCardUpdate={handleCardUpdate}
+          />
+        </div>
+
+        {/* Right/Collapsible Sidebar: VariationTree & PGN Import/Export */}
+        <aside
+          aria-label="Repertoire Tree Sidebar"
+          className={clsx(
+            'w-full px-3 lg:w-[440px] lg:shrink-0 lg:px-0 xl:w-[500px]',
+            mobileTab === 'tree' ? 'block pt-3' : 'hidden',
+            treeSidebarOpen ? 'lg:block' : 'lg:hidden',
+          )}
+        >
+          <VariationTree
+            repertoire={activeRepertoire}
+            selectedFen={selectedTreeFen}
+            onSelectNode={(fen) => setSelectedTreeFen(fen)}
+            onDrillSubtree={handleDrillSubtree}
+            onRepertoireChange={handleRepertoireChange}
+          />
+        </aside>
+      </main>
+
+      {/* Mobile Bottom Tab Navigation (Drill | Tree | Builder | Sync) */}
+      <nav
+        role="tablist"
+        aria-label="Mobile workspace navigation"
+        data-testid="mobile-tab-bar"
+        className="fixed inset-x-0 bottom-0 z-30 grid h-14 grid-cols-4 border-t border-white/10 bg-neutral-950/95 px-2 backdrop-blur lg:hidden"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobileTab === 'drill'}
+          onClick={() => setMobileTab('drill')}
+          className={clsx(
+            'flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition',
+            mobileTab === 'drill' ? 'text-violet-300' : 'text-neutral-400 hover:text-neutral-200',
+          )}
+        >
+          <Swords className="h-4 w-4" aria-hidden="true" />
+          <span>Drill</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          data-testid="variation-tree-tab"
+          aria-label="Variation Tree"
+          aria-selected={mobileTab === 'tree'}
+          onClick={() => {
+            setMobileTab('tree');
+            setTreeSidebarOpen(true);
+          }}
+          className={clsx(
+            'flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition',
+            mobileTab === 'tree' ? 'text-violet-300' : 'text-neutral-400 hover:text-neutral-200',
+          )}
+        >
+          <GitBranch className="h-4 w-4" aria-hidden="true" />
+          <span>Tree</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={builderOpen}
+          onClick={() => setBuilderOpen(true)}
+          className={clsx(
+            'flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition',
+            builderOpen ? 'text-violet-300' : 'text-neutral-400 hover:text-neutral-200',
+          )}
+        >
+          <Sparkles className="h-4 w-4" aria-hidden="true" />
+          <span>Builder</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobileTab === 'sync'}
+          onClick={() => {
+            setMobileTab('sync');
+            void handleSync();
+          }}
+          className={clsx(
+            'flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition',
+            mobileTab === 'sync' ? 'text-sky-300' : 'text-neutral-400 hover:text-neutral-200',
+          )}
+        >
+          <CloudUpload className="h-4 w-4" aria-hidden="true" />
+          <span>Sync</span>
+        </button>
+      </nav>
+
+      {/* Lichess Opening Auto-Builder Modal */}
+      <AutoBuilderModal
+        open={builderOpen}
+        onClose={() => setBuilderOpen(false)}
+        onComplete={handleBuilderComplete}
+        existingRepertoire={activeRepertoire}
+        initialFen={selectedTreeFen ?? activeRepertoire.rootFen}
+      />
+    </div>
+  );
 }

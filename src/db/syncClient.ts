@@ -1,0 +1,281 @@
+/**
+ * Client-side sync (`POST /api/sync`) and offline JSON backup/restore.
+ */
+import type { Color, Repertoire, RepertoireEdge, RepertoireNode, SyncPayload } from '../core/types';
+import { VenomRepDB, db, getAllRepertoires } from './dexie';
+
+export const LAST_SYNCED_AT_KEY = 'venomrep:lastSyncedAt';
+export const BACKUP_FORMAT_VERSION = 1;
+
+export interface BackupPayload {
+  version: number;
+  exportedAt: string;
+  syncedAt: number;
+  repertoires: Repertoire[];
+}
+
+export interface SyncOptions {
+  /** Custom `fetch` implementation (defaults to `globalThis.fetch`). */
+  fetchFn?: typeof fetch;
+  /** Target Dexie instance (defaults to shared `db`). */
+  database?: VenomRepDB;
+  /** Storage implementation for `lastSyncedAt` (defaults to `globalThis.localStorage`). */
+  storage?: Pick<Storage, 'getItem' | 'setItem'>;
+}
+
+export interface ImportBackupOptions {
+  /** Target Dexie instance (defaults to shared `db`). */
+  database?: VenomRepDB;
+  /** When true, clears existing repertoires before inserting the backup. Defaults to false (upsert). */
+  replaceExisting?: boolean;
+}
+
+function defaultStorage(): Pick<Storage, 'getItem' | 'setItem'> | undefined {
+  return typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : undefined;
+}
+
+/** Read the persisted `lastSyncedAt` epoch-ms timestamp from storage, or `null` if never synced. */
+export function getLastSyncedAt(
+  storage: Pick<Storage, 'getItem'> | undefined = defaultStorage(),
+): number | null {
+  if (!storage) return null;
+  const raw = storage.getItem(LAST_SYNCED_AT_KEY);
+  if (raw === null) return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Push all local repertoires to `POST /api/sync`, persist the server-merged
+ * repertoires back into Dexie, save `lastSyncedAt` in `localStorage`, and return
+ * the merged `SyncPayload`.
+ */
+export async function syncWithServer(
+  apiBaseUrl = '',
+  options: SyncOptions = {},
+): Promise<SyncPayload> {
+  const database = options.database ?? db;
+  const fetchFn = options.fetchFn ?? globalThis.fetch;
+  const storage = options.storage ?? defaultStorage();
+
+  if (typeof fetchFn !== 'function') {
+    throw new Error('Fetch API is unavailable in this environment');
+  }
+
+  const localRepertoires = await getAllRepertoires(database);
+  const outgoing: SyncPayload = {
+    repertoires: localRepertoires,
+    syncedAt: getLastSyncedAt(storage) ?? 0,
+  };
+
+  const base = apiBaseUrl.trim().replace(/\/+$/, '');
+  const url = `${base}/api/sync`;
+
+  const response = await fetchFn(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(outgoing),
+  });
+
+  if (!response.ok) {
+    const detail = await response.text().catch(() => '');
+    throw new Error(
+      `Sync failed with HTTP ${response.status}${detail ? `: ${detail}` : ''}`,
+    );
+  }
+
+  const merged = (await response.json()) as SyncPayload;
+  if (
+    !isRecord(merged) ||
+    !Array.isArray(merged.repertoires) ||
+    typeof merged.syncedAt !== 'number' ||
+    !Number.isFinite(merged.syncedAt)
+  ) {
+    throw new Error('Invalid SyncPayload returned from server');
+  }
+
+  const validatedRepertoires = merged.repertoires.map((item, idx) =>
+    validateRepertoire(item, `server repertoires[${idx}]`),
+  );
+
+  await database.transaction('rw', database.repertoires, async () => {
+    if (validatedRepertoires.length > 0) {
+      await database.repertoires.bulkPut(validatedRepertoires);
+    }
+  });
+
+  if (storage) {
+    storage.setItem(LAST_SYNCED_AT_KEY, String(merged.syncedAt));
+  }
+
+  return {
+    ...merged,
+    repertoires: validatedRepertoires,
+  };
+}
+
+/**
+ * Serialize all local repertoires into a formatted JSON backup string.
+ */
+export async function exportBackupJson(database: VenomRepDB = db): Promise<string> {
+  const repertoires = await getAllRepertoires(database);
+  const backup: BackupPayload = {
+    version: BACKUP_FORMAT_VERSION,
+    exportedAt: new Date().toISOString(),
+    syncedAt: Date.now(),
+    repertoires,
+  };
+  return JSON.stringify(backup, null, 2);
+}
+
+/**
+ * Validate and restore repertoires from an exported backup JSON string (or raw
+ * `SyncPayload` / `Repertoire[]`). Returns the restored repertoires.
+ */
+export async function importBackupJson(
+  jsonString: string,
+  options: ImportBackupOptions = {},
+): Promise<Repertoire[]> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonString);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid backup JSON: ${msg}`);
+  }
+
+  const rawList = extractRepertoireList(parsed);
+  const repertoires = rawList.map((item, idx) =>
+    validateRepertoire(item, `backup repertoires[${idx}]`),
+  );
+
+  const database = options.database ?? db;
+  await database.transaction('rw', database.repertoires, async () => {
+    if (options.replaceExisting) {
+      await database.repertoires.clear();
+    }
+    if (repertoires.length > 0) {
+      await database.repertoires.bulkPut(repertoires);
+    }
+  });
+
+  return repertoires;
+}
+
+function extractRepertoireList(parsed: unknown): unknown[] {
+  if (Array.isArray(parsed)) {
+    return parsed;
+  }
+  if (isRecord(parsed) && Array.isArray(parsed.repertoires)) {
+    return parsed.repertoires;
+  }
+  if (isRecord(parsed) && typeof parsed.id === 'string' && isRecord(parsed.nodes)) {
+    return [parsed];
+  }
+  throw new Error('Invalid backup payload: expected { repertoires: [...] } or Repertoire[]');
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isColor(value: unknown): value is Color {
+  return value === 'w' || value === 'b';
+}
+
+function validateEdge(raw: unknown, ctx: string): RepertoireEdge {
+  if (!isRecord(raw)) {
+    throw new Error(`${ctx} must be an object`);
+  }
+  if (typeof raw.uci !== 'string' || raw.uci.length < 4) {
+    throw new Error(`${ctx}.uci must be a valid UCI move string`);
+  }
+  if (typeof raw.san !== 'string' || raw.san.length === 0) {
+    throw new Error(`${ctx}.san must be a non-empty string`);
+  }
+  if (typeof raw.nextFen !== 'string' || raw.nextFen.length === 0) {
+    throw new Error(`${ctx}.nextFen must be a non-empty string`);
+  }
+  if (raw.nags !== undefined && (!Array.isArray(raw.nags) || raw.nags.some((n) => typeof n !== 'number'))) {
+    throw new Error(`${ctx}.nags must be an array of numbers`);
+  }
+  const rawAnn = raw.annotations;
+  const arrows =
+    isRecord(rawAnn) && Array.isArray(rawAnn.arrows) ? rawAnn.arrows : [];
+  const circles =
+    isRecord(rawAnn) && Array.isArray(rawAnn.circles) ? rawAnn.circles : [];
+
+  return {
+    ...(raw as unknown as RepertoireEdge),
+    nags: Array.isArray(raw.nags) ? [...raw.nags] : [],
+    annotations: {
+      arrows: [...arrows],
+      circles: [...circles],
+    },
+  };
+}
+
+function validateNode(raw: unknown, key: string, ctx: string): RepertoireNode {
+  if (!isRecord(raw)) {
+    throw new Error(`${ctx} must be an object`);
+  }
+  if (typeof raw.fen !== 'string' || raw.fen.length === 0) {
+    throw new Error(`${ctx}.fen must be a non-empty string`);
+  }
+  if (!isColor(raw.turn)) {
+    throw new Error(`${ctx}.turn must be 'w' or 'b'`);
+  }
+  if (!Array.isArray(raw.edges)) {
+    throw new Error(`${ctx}.edges must be an array`);
+  }
+  if (raw.card !== undefined && raw.card !== null && !isRecord(raw.card)) {
+    throw new Error(`${ctx}.card must be an object`);
+  }
+
+  const edges = raw.edges.map((edge, idx) => validateEdge(edge, `${ctx}[${key}].edges[${idx}]`));
+  const node: RepertoireNode = {
+    ...(raw as unknown as RepertoireNode),
+    edges,
+  };
+  if (raw.card === null) {
+    delete node.card;
+  }
+  return node;
+}
+
+function validateRepertoire(raw: unknown, ctx: string): Repertoire {
+  if (!isRecord(raw)) {
+    throw new Error(`${ctx} must be an object`);
+  }
+  if (typeof raw.id !== 'string' || raw.id.length === 0) {
+    throw new Error(`${ctx}.id must be a non-empty string`);
+  }
+  if (typeof raw.name !== 'string') {
+    throw new Error(`${ctx}.name must be a string`);
+  }
+  if (!isColor(raw.color)) {
+    throw new Error(`${ctx}.color must be 'w' or 'b'`);
+  }
+  if (typeof raw.rootFen !== 'string' || raw.rootFen.length === 0) {
+    throw new Error(`${ctx}.rootFen must be a non-empty string`);
+  }
+  if (typeof raw.updatedAt !== 'number' || !Number.isFinite(raw.updatedAt)) {
+    throw new Error(`${ctx}.updatedAt must be a finite number`);
+  }
+  if (!isRecord(raw.nodes)) {
+    throw new Error(`${ctx}.nodes must be a record object`);
+  }
+
+  const nodes: Record<string, RepertoireNode> = {};
+  for (const [fenKey, nodeVal] of Object.entries(raw.nodes)) {
+    nodes[fenKey] = validateNode(nodeVal, fenKey, `${ctx}.nodes`);
+  }
+
+  return {
+    ...(raw as unknown as Repertoire),
+    nodes: nodes as Repertoire['nodes'],
+  };
+}
