@@ -1,6 +1,7 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { compilePgnToRepertoire } from '../../core/pgnCompiler';
+import { compilePgnToRepertoire, normalizeFen } from '../../core/pgnCompiler';
+import type { MultiPvLine } from '../../core/stockfishDiffEngine';
 import type { MoveDiffResult } from '../../core/types';
 import { DrillArena } from './DrillArena';
 import { MoveDiffDrawer } from './MoveDiffDrawer';
@@ -86,5 +87,66 @@ describe('DrillArena & MoveDiffDrawer', () => {
     cleanup();
     render(<DrillArena repertoire={rep} nodes={[]} now={() => NOW} />);
     expect(screen.getByTestId('session-complete').textContent).toContain('Nothing to drill right now');
+  });
+
+  it('displays live Stockfish MultiPV 3 analysis in Sandbox Mode with clickable PV moves and Reset to Drill Position', async () => {
+    const rep = makeRep();
+    const onBoardFenChange = vi.fn();
+    const mockLines: MultiPvLine[] = [
+      {
+        rank: 1,
+        evalCp: 145,
+        pvUci: ['e2e4', 'c7c5', 'd2d4', 'c5d4', 'c2c3', 'd4c3'],
+        pvSan: ['e4', 'c5', 'd4', 'cxd4', 'c3', 'dxc3'],
+      },
+      {
+        rank: 2,
+        evalCp: 35,
+        pvUci: ['d2d4', 'd7d5', 'c2c4', 'e7e6', 'b1c3', 'g8f6'],
+        pvSan: ['d4', 'd5', 'c4', 'e6', 'Nc3', 'Nf6'],
+      },
+      {
+        rank: 3,
+        evalCp: -80,
+        pvUci: ['c2c4', 'e7e5', 'b1c3', 'g8f6', 'g1f3', 'b8c6'],
+        pvSan: ['c4', 'e5', 'Nc3', 'Nf6', 'Nf3', 'Nc6'],
+      },
+    ];
+    const analyzeMultiPvFn = vi.fn().mockResolvedValue(mockLines);
+
+    render(
+      <DrillArena
+        repertoire={rep}
+        analyzeMultiPvFn={analyzeMultiPvFn}
+        onBoardFenChange={onBoardFenChange}
+        now={() => NOW}
+      />,
+    );
+
+    expect(onBoardFenChange).toHaveBeenCalledWith(rep.rootFen);
+
+    // Enter Sandbox Mode -> opens live Stockfish Multi-PV panel
+    fireEvent.click(screen.getByRole('button', { name: 'Sandbox Mode' }));
+    expect(screen.getByTestId('stockfish-analysis-panel')).toBeDefined();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('multipv-line-1')).toBeDefined();
+    });
+
+    expect(screen.getByTestId('eval-bar')).toBeDefined();
+    expect(screen.getByTestId('eval-score-badge').textContent).toBe('+1.45');
+    expect(screen.getByTestId('multipv-line-2').textContent).toContain('+0.35');
+    expect(screen.getByTestId('multipv-line-3').textContent).toContain('−0.80');
+
+    // Clicking the 2nd move (1... c5) of PV #1 plays 1.e4 c5 on the Sandbox board
+    fireEvent.click(screen.getByTestId('pv-move-1-1'));
+    const afterE4C5 = normalizeFen('rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq c6');
+    expect(onBoardFenChange).toHaveBeenCalledWith(afterE4C5);
+
+    // Clicking "Reset to Drill Position" restores the board back to the drill position
+    const resetBtn = screen.getByTestId('reset-to-drill-btn');
+    expect(resetBtn.hasAttribute('disabled')).toBe(false);
+    fireEvent.click(resetBtn);
+    expect(onBoardFenChange).toHaveBeenLastCalledWith(rep.rootFen);
   });
 });

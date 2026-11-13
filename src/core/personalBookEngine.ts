@@ -38,6 +38,8 @@ import type {
 } from '../workers/pgnIndexer.worker';
 import { computeSurpriseBonus } from './lichessAutoBuilder';
 import type { LichessExplorerMove, LichessExplorerResponse } from './lichessAutoBuilder';
+import { buildLichessAuthHeaders, isLichessAuthError } from './lichessToken';
+import { synthesizeFallbackExplorerResponse } from './explorerFallback';
 import { normalizeFen, STANDARD_START_FEN } from './pgnCompiler';
 import type {
   NormalizedFen,
@@ -325,6 +327,8 @@ export interface LichessStreamerOptions {
   maxPlies?: number;
   /** Live progress callback invoked as NDJSON games are indexed. */
   onProgress?: (progress: IndexingProgress) => void;
+  /** Optional Lichess personal API token. */
+  token?: string;
   /** Optional AbortSignal. */
   signal?: AbortSignal;
 }
@@ -351,9 +355,9 @@ export async function streamLichessPersonalGames(
   const url = `https://lichess.org/api/games/user/${encodeURIComponent(username)}?moves=true&opening=true&since=${sinceMs}`;
   const response = await fetchFn(url, {
     method: 'GET',
-    headers: {
+    headers: buildLichessAuthHeaders(options.token, undefined, {
       Accept: 'application/x-ndjson',
-    },
+    }),
     signal: options.signal,
   });
 
@@ -740,6 +744,13 @@ export function computeAntiDryVenomScore(params: {
   return Math.max(0.01, Number(score.toFixed(4)));
 }
 
+export interface ScanPersonalBookOptions {
+  /** Fall back to Stockfish MultiPV 3 + PersonalBook when Explorer returns HTTP 401 (default true). */
+  fallbackOnAuthError?: boolean;
+  /** Invoked once when HTTP 401 triggers Stockfish + PersonalBook fallback. */
+  onAuthFallback?: () => void;
+}
+
 /**
  * Scan a player's `PersonalBook` at their most-reached positions (`totalGames >= 5`)
  * and generate ranked `RepertoireInsightTask` recommendations:
@@ -756,11 +767,13 @@ export async function scanPersonalBookForVenomTasks(
   lichessFetcher: FlexibleLichessFetcher,
   stockfishEvaluator: FlexibleStockfishEvaluator,
   config: VenomConfig,
+  options?: ScanPersonalBookOptions,
 ): Promise<RepertoireInsightTask[]> {
   const histories = reconstructMoveHistories(personalBook);
   const tasks: RepertoireInsightTask[] = [];
   const emittedTaskKeys = new Set<string>();
   const userColor = personalBook.color;
+  let authFallbackActive = false;
 
   // Map each user node FEN to the opponent move that reached it (if any)
   const incomingOpponentMoveByFen = new Map<
@@ -833,7 +846,22 @@ export async function scanPersonalBookForVenomTasks(
     moveHistorySan: string[],
     incomingOpponentMove: PersonalMoveStat | undefined,
   ): Promise<void> {
-    const explorerRes = await queryLichessExplorer(lichessFetcher, fen);
+    let explorerRes: LichessExplorerResponse;
+    if (authFallbackActive) {
+      explorerRes = await synthesizeFallbackExplorerResponse({ fen, personalBook });
+    } else {
+      try {
+        explorerRes = await queryLichessExplorer(lichessFetcher, fen);
+      } catch (err) {
+        if (isLichessAuthError(err) && options?.fallbackOnAuthError !== false) {
+          authFallbackActive = true;
+          options?.onAuthFallback?.();
+          explorerRes = await synthesizeFallbackExplorerResponse({ fen, personalBook });
+        } else {
+          throw err;
+        }
+      }
+    }
     const totalFromMoves = explorerRes.moves.reduce(
       (sum, m) => sum + (m.white ?? 0) + (m.draws ?? 0) + (m.black ?? 0),
       0,

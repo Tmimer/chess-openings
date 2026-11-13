@@ -2,7 +2,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { Chess } from 'chess.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../../App';
-import { DexieExplorerCache, LichessExplorerQueue } from '../../core/lichessAutoBuilder';
+import {
+  DexieExplorerCache,
+  LICHESS_OAUTH_CREATE_URL,
+  LICHESS_TOKEN_STORAGE_KEY,
+  LichessExplorerQueue,
+  setLichessToken,
+} from '../../core/lichessAutoBuilder';
 import type { LichessExplorerResponse } from '../../core/lichessAutoBuilder';
 import { STANDARD_START_FEN, normalizeFen } from '../../core/pgnCompiler';
 import { createEmptyPersonalBook } from '../../core/personalBookEngine';
@@ -435,5 +441,91 @@ describe('PersonalBookStudio', () => {
     await waitFor(() => {
       expect(screen.queryByTestId('personal-book-studio')).toBeNull();
     });
+  });
+
+  it('saves Lichess API token and renders Stockfish + Personal Book fallback when Explorer returns 401', async () => {
+    setLichessToken('');
+    try {
+      const queue401 = new LichessExplorerQueue({
+        cache: new DexieExplorerCache(`personal-401-${++cacheSeq}`),
+        fetchFn: async () => new Response('Unauthorized', { status: 401 }),
+      });
+
+      const activeRep: Repertoire = {
+        id: 'rep-personal-401',
+        name: 'Test Rep',
+        color: 'w',
+        rootFen: normalizeFen(STANDARD_START_FEN),
+        nodes: {},
+        updatedAt: Date.now(),
+      };
+
+      const book = createEmptyPersonalBook({
+        username: 'Hero',
+        platform: 'chesscom',
+        color: 'w',
+      });
+      const rootFen = normalizeFen(STANDARD_START_FEN);
+      const afterE4 = fenAfterMoves(['e4']);
+      book.totalGamesIndexed = 10;
+      book.nodes[rootFen] = {
+        fen: rootFen,
+        turn: 'w',
+        totalGames: 10,
+        wins: 4,
+        draws: 2,
+        losses: 4,
+        playerMoves: {
+          e2e4: {
+            uci: 'e2e4',
+            san: 'e4',
+            nextFen: afterE4,
+            games: 10,
+            wins: 4,
+            draws: 2,
+            losses: 4,
+            avgOpponentRating: 1850,
+            lastPlayedMs: 1_750_000_000_000,
+          },
+        },
+        opponentMoves: {},
+      };
+      await savePersonalBook(book);
+
+      render(
+        <PersonalBookStudio
+          activeRepertoire={activeRep}
+          onInjectAndDrill={vi.fn()}
+          explorerQueue={queue401}
+        />,
+      );
+
+      // Displays fallback banner + token input link cleanly after 401
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('lichess-fallback-badge')).toBeDefined();
+        },
+        { timeout: 5000 },
+      );
+      const createLink = screen.getByTestId('lichess-token-create-link') as HTMLAnchorElement;
+      expect(createLink.href).toBe(LICHESS_OAUTH_CREATE_URL);
+
+      // Personal + Stockfish fallback rows populate Explorer without crashing
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('explorer-row-e2e4')).toBeDefined();
+        },
+        { timeout: 5000 },
+      );
+
+      // Saving a token stores it in localStorage
+      fireEvent.change(screen.getByTestId('lichess-token-input'), {
+        target: { value: 'lip_personal_studio_tok' },
+      });
+      fireEvent.click(screen.getByTestId('save-lichess-token-btn'));
+      expect(localStorage.getItem(LICHESS_TOKEN_STORAGE_KEY)).toBe('lip_personal_studio_tok');
+    } finally {
+      setLichessToken('');
+    }
   });
 });

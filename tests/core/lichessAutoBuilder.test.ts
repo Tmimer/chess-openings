@@ -2,13 +2,17 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_RATE_LIMIT_BACKOFF_MS,
   DexieExplorerCache,
+  LICHESS_TOKEN_STORAGE_KEY,
+  LichessAuthError,
   LichessExplorerQueue,
   autoBuildRepertoireBranch,
   buildRepertoire,
   computeSurpriseBonus,
   computeVenomScore,
   rankCandidates,
+  setLichessToken,
 } from '../../src/core/lichessAutoBuilder';
+import { createEmptyPersonalBook, indexGamesBatch } from '../../src/core/personalBookEngine';
 import type { LichessExplorerResponse } from '../../src/core/lichessAutoBuilder';
 import { normalizeFen, STANDARD_START_FEN } from '../../src/core/pgnCompiler';
 import type { VenomConfig } from '../../src/core/types';
@@ -396,5 +400,85 @@ describe('autoBuildRepertoireBranch — opponent coverage, soundness filtering, 
       queue,
     });
     expect(fullRep.nodes[AFTER_E4_E5]!.edges[0]!.san).toBe('Bc4');
+  });
+});
+
+describe('Lichess Explorer HTTP 401 token auth & Stockfish + PersonalBook fallback', () => {
+  it('attaches Authorization: Bearer <token> from localStorage and omits it when empty', async () => {
+    const observedAuthHeaders: Array<string | undefined> = [];
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      observedAuthHeaders.push(headers['Authorization']);
+      return makeJsonResponse({
+        white: 100,
+        draws: 20,
+        black: 80,
+        moves: [{ uci: 'e2e4', san: 'e4', white: 60, draws: 10, black: 30 }],
+      });
+    });
+
+    const queue = new LichessExplorerQueue({
+      fetchFn: mockFetch as unknown as typeof fetch,
+      cache: new DexieExplorerCache(`cache-auth-${Date.now()}`),
+    });
+
+    setLichessToken('lip_secret_test_token');
+    try {
+      expect(localStorage.getItem(LICHESS_TOKEN_STORAGE_KEY)).toBe('lip_secret_test_token');
+      await queue.enqueue({
+        fen: STANDARD_START_FEN,
+        ratings: [1800],
+        speeds: ['blitz'],
+      });
+      setLichessToken('');
+      await queue.enqueue({
+        fen: 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1',
+        ratings: [1800],
+        speeds: ['blitz'],
+      });
+    } finally {
+      setLichessToken('');
+    }
+
+    expect(observedAuthHeaders).toEqual(['Bearer lip_secret_test_token', undefined]);
+  });
+
+  it('throws LichessAuthError on HTTP 401 and auto-falls back cleanly to Stockfish + PersonalBook', async () => {
+    const queue = new LichessExplorerQueue({
+      fetchFn: vi.fn(async () => new Response('Unauthorized', { status: 401 })) as unknown as typeof fetch,
+      cache: new DexieExplorerCache(`cache-401-${Date.now()}`),
+    });
+
+    await expect(
+      queue.enqueue({ fen: STANDARD_START_FEN, ratings: [1800], speeds: ['blitz'] }),
+    ).rejects.toBeInstanceOf(LichessAuthError);
+
+    // Seed a PersonalBook so fallback reflects real game frequencies + Stockfish evaluation
+    const personal = createEmptyPersonalBook({ username: 'Hero', platform: 'chesscom', color: 'w' });
+    indexGamesBatch(
+      [
+        '[White "Hero"][Black "Villain"][Result "1-0"]\n1. d4 d5 2. c4 e6 1-0',
+        '[White "Hero"][Black "Villain"][Result "1-0"]\n1. d4 d5 2. c4 e6 1-0',
+      ],
+      personal,
+    );
+
+    const onAuthFallback = vi.fn();
+    const res = await autoBuildRepertoireBranch({
+      id: 'rep-fallback',
+      name: 'Offline Fallback Rep',
+      color: 'w',
+      config: { ...BASE_CONFIG, maxDepthPlies: 2 },
+      personalBook: personal,
+      queue,
+      onAuthFallback,
+    });
+
+    expect(res.usedFallback).toBe(true);
+    expect(onAuthFallback).toHaveBeenCalledTimes(1);
+    const rootNode = res.nodes[normalizeFen(STANDARD_START_FEN)];
+    expect(rootNode).toBeDefined();
+    expect(rootNode!.edges.length).toBeGreaterThan(0);
+    expect(res.topCandidates.length).toBeGreaterThan(0);
   });
 });

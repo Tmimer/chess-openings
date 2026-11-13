@@ -10,6 +10,7 @@ import {
   streamLichessPersonalGames,
 } from '../../src/core/personalBookEngine';
 import type { IndexingProgress } from '../../src/core/personalBookEngine';
+import { LichessAuthError, setLichessToken } from '../../src/core/lichessToken';
 import type { LichessExplorerResponse } from '../../src/core/lichessAutoBuilder';
 import { normalizeFen, STANDARD_START_FEN } from '../../src/core/pgnCompiler';
 import type { NormalizedFen, VenomConfig } from '../../src/core/types';
@@ -467,5 +468,60 @@ describe('Personal-Biased Anti-Dry Venom Recommender (`computeSharpnessAndCliff`
       const curImpact = tasks[i]!.gamesReached * tasks[i]!.venomScore;
       expect(prevImpact).toBeGreaterThanOrEqual(curImpact);
     }
+  });
+
+  it('attaches Bearer token when configured and falls back cleanly to Stockfish + PersonalBook on HTTP 401', async () => {
+    let seenAuthHeader: string | undefined;
+    const ndjsonFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seenAuthHeader = (init?.headers as Record<string, string>)?.['Authorization'];
+      return new Response('', {
+        status: 200,
+        headers: { 'Content-Type': 'application/x-ndjson' },
+      });
+    });
+
+    setLichessToken('lip_ndjson_token');
+    try {
+      const bookForStream = createEmptyPersonalBook({
+        username: 'TokenTester',
+        platform: 'lichess',
+        color: 'w',
+      });
+      await streamLichessPersonalGames({
+        username: 'TokenTester',
+        book: bookForStream,
+        fetchFn: ndjsonFetch as unknown as typeof fetch,
+      });
+      expect(seenAuthHeader).toBe('Bearer lip_ndjson_token');
+    } finally {
+      setLichessToken('');
+    }
+
+    // Now test PersonalBook leak scanning when Lichess Explorer rejects with 401
+    const book = createEmptyPersonalBook({ username: 'Hero', platform: 'chesscom', color: 'w' });
+    const leakGames = Array.from(
+      { length: 6 },
+      () => '[White "Hero"][Black "Opponent"][Result "0-1"]\n1. e4 c5 2. Nc3 Nc6 0-1',
+    );
+    indexGamesBatch(leakGames, book);
+
+    const onAuthFallback = vi.fn();
+    const tasks = await scanPersonalBookForVenomTasks(
+      book,
+      async () => {
+        throw new LichessAuthError('Unauthorized');
+      },
+      async () => ({
+        multiPvEvalsCp: [65, -25, -40],
+        evalDropCp: 12,
+        bestMoveUci: 'd2d4',
+      }),
+      TEST_CONFIG,
+      { onAuthFallback },
+    );
+
+    expect(onAuthFallback).toHaveBeenCalledTimes(1);
+    expect(Array.isArray(tasks)).toBe(true);
+    expect(tasks.length).toBeGreaterThan(0);
   });
 });

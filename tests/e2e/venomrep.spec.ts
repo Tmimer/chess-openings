@@ -302,6 +302,8 @@ async function openVariationTreeView(page: Page): Promise<Locator> {
       .or(page.getByRole('button', { name: /variation tree|tree|pgn/i }))
       .or(page.getByTestId('variation-tree-tab'))
       .or(page.getByTestId('tree-view-btn'))
+      .or(page.getByTestId('mobile-nav-tree'))
+      .filter({ visible: true })
       .first()
     await expect(treeTrigger).toBeVisible()
     await treeTrigger.click()

@@ -1,6 +1,9 @@
 ﻿import { useEffect, useMemo, useRef, useState } from 'react';
 import { clsx } from 'clsx';
-import { diffMoves } from '../../core/stockfishDiffEngine';
+import { Cpu, RotateCcw } from 'lucide-react';
+import { normalizeFen } from '../../core/pgnCompiler';
+import { analyzePositionMultiPv, diffMoves } from '../../core/stockfishDiffEngine';
+import type { MultiPvLine } from '../../core/stockfishDiffEngine';
 import {
   dueNodes,
   findBookEdge,
@@ -45,6 +48,10 @@ export interface DrillArenaProps {
   onSessionComplete?: (summary: DrillSummary) => void;
   /** Injectable for tests; defaults to `diffMoves` from `core/stockfishDiffEngine`. */
   diffFn?: typeof diffMoves;
+  /** Injectable for tests; defaults to `analyzePositionMultiPv` from `core/stockfishDiffEngine`. */
+  analyzeMultiPvFn?: typeof analyzePositionMultiPv;
+  /** Called whenever the displayed board's normalized FEN changes (drill navigation or sandbox exploration). */
+  onBoardFenChange?: (fen: NormalizedFen) => void;
   /** Clock for FSRS reviews. */
   now?: () => Date;
 }
@@ -122,6 +129,8 @@ export function DrillArena({
   onCardUpdate,
   onSessionComplete,
   diffFn = diffMoves,
+  analyzeMultiPvFn = analyzePositionMultiPv,
+  onBoardFenChange,
   now = () => new Date(),
 }: DrillArenaProps) {
   const [session, setSession] = useState<Session>(() => {
@@ -151,6 +160,12 @@ export function DrillArena({
   const [orientation, setOrientation] = useState<Color>(repertoire.color);
   const [sandboxFen, setSandboxFen] = useState<string | null>(null);
   const [sandboxBounce, setSandboxBounce] = useState(0);
+  const [engineLinesEnabled, setEngineLinesEnabled] = useState(false);
+  const [multiPvResult, setMultiPvResult] = useState<{
+    fen: NormalizedFen | null;
+    error: string | null;
+    lines: MultiPvLine[];
+  }>({ fen: null, error: null, lines: [] });
   const [promo, setPromo] = useState<{ orig: string; dest: string } | null>(null);
   const [diffOpen, setDiffOpen] = useState(false);
   const [diffState, setDiffState] = useState<{ loading: boolean; error: string | null; result: MoveDiffResult | null }>(
@@ -159,6 +174,7 @@ export function DrillArena({
   const startedAt = useRef(Date.now());
   const diffRequest = useRef(0);
   const diffCache = useRef(new Map<string, MoveDiffResult>());
+  const multiPvCache = useRef(new Map<NormalizedFen, MultiPvLine[]>());
   const completedRef = useRef(false);
 
   const node: RepertoireNode | null = useMemo(() => {
@@ -334,6 +350,85 @@ export function DrillArena({
   const outcome = session.outcome;
   const inSandbox = sandboxFen !== null;
   const displayFen = inSandbox ? sandboxFen : diffOpen && node ? toFullFen(node.fen) : session.boardFen;
+  const normalizedDisplayFen = useMemo(() => normalizeFen(displayFen), [displayFen]);
+  const showEnginePanel = inSandbox || engineLinesEnabled;
+
+  // Notify parent (VariationTree) when board FEN changes so tree follows active moves.
+  useEffect(() => {
+    if (session.phase === 'complete') return;
+    onBoardFenChange?.(normalizedDisplayFen);
+  }, [normalizedDisplayFen, session.phase, onBoardFenChange]);
+
+  // Run live Stockfish Multi-PV (3 lines) whenever Sandbox Mode or Engine Lines is active.
+  useEffect(() => {
+    if (!showEnginePanel || session.phase === 'complete') return;
+    const cached = multiPvCache.current.get(normalizedDisplayFen);
+    let cancelled = false;
+    if (cached) {
+      Promise.resolve(cached).then((lines) => {
+        if (!cancelled) {
+          setMultiPvResult({ fen: normalizedDisplayFen, error: null, lines });
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const controller = new AbortController();
+    void analyzeMultiPvFn(displayFen, 12, 3, { signal: controller.signal })
+      .then((lines) => {
+        if (cancelled) return;
+        multiPvCache.current.set(normalizedDisplayFen, lines);
+        setMultiPvResult({ fen: normalizedDisplayFen, error: null, lines });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setMultiPvResult({
+          fen: normalizedDisplayFen,
+          error: `Analysis unavailable: ${msg}`,
+          lines: [],
+        });
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [showEnginePanel, session.phase, displayFen, normalizedDisplayFen, analyzeMultiPvFn]);
+
+  const activeMultiPvLines = useMemo(() => {
+    if (!showEnginePanel || multiPvResult.fen !== normalizedDisplayFen) return [];
+    return multiPvResult.lines;
+  }, [showEnginePanel, multiPvResult, normalizedDisplayFen]);
+
+  const multiPvLoading =
+    showEnginePanel &&
+    session.phase !== 'complete' &&
+    multiPvResult.fen !== normalizedDisplayFen;
+
+  const handlePlayPvSequence = (pvUci: string[], upToIndex: number) => {
+    let cur = toFullFen(displayFen);
+    for (const uci of pvUci.slice(0, upToIndex + 1)) {
+      const next = applyUci(cur, uci);
+      if (!next) break;
+      cur = next;
+    }
+    setPromo(null);
+    setDiffOpen(false);
+    setSandboxFen(cur);
+    setSandboxBounce((b) => b + 1);
+  };
+
+  const handleResetToDrillPosition = () => {
+    setPromo(null);
+    setDiffOpen(false);
+    if (inSandbox) {
+      setSandboxFen(session.boardFen);
+      setSandboxBounce((b) => b + 1);
+    }
+  };
 
   const dests = useMemo(() => {
     if (sandboxFen) return legalDests(sandboxFen);
@@ -347,7 +442,11 @@ export function DrillArena({
   const showingDiff = diffOpen && !inSandbox;
 
   const shapes = useMemo(() => {
-    if (inSandbox || !node) return [];
+    const pvArrows = showEnginePanel ? activeMultiPvLines.map((l) => l.pvUci[0]) : undefined;
+    if (inSandbox) {
+      return buildAutoShapes({ enginePvMovesUci: pvArrows });
+    }
+    if (!node) return [];
     const annotationEdge =
       session.phase === 'resolved'
         ? findBookEdge(node, session.resolvedUci)
@@ -359,8 +458,19 @@ export function DrillArena({
       bookMoveUci:
         showingDiff || session.phase === 'forced' ? (outcome?.reveal?.bookMoveUci ?? primaryEdge(node).uci) : null,
       refutationMoveUci: showingDiff ? diff?.refutationMoveUci : null,
+      enginePvMovesUci: pvArrows,
     });
-  }, [inSandbox, node, session.phase, session.resolvedUci, showingDiff, outcome, diff]);
+  }, [
+    showEnginePanel,
+    activeMultiPvLines,
+    inSandbox,
+    node,
+    session.phase,
+    session.resolvedUci,
+    showingDiff,
+    outcome,
+    diff,
+  ]);
 
   const highlights = useMemo<SquareHighlight[]>(() => {
     if (inSandbox) return [];
@@ -407,10 +517,13 @@ export function DrillArena({
   const position = Math.min(done + (session.phase === 'resolved' ? 0 : 1), Math.max(session.total, 1));
 
   return (
-    <div className="min-h-screen bg-neutral-950 pb-24 text-neutral-100 lg:pb-0">
-      <div className="mx-auto flex max-w-6xl flex-col gap-4 p-3 lg:flex-row lg:items-start lg:gap-6 lg:p-6">
+    <div className="min-h-screen bg-neutral-950 pb-36 text-neutral-100 lg:min-h-0 lg:pb-2">
+      <div className="mx-auto flex max-w-6xl flex-col gap-4 p-3 lg:flex-row lg:items-start lg:gap-5 lg:px-2 lg:py-2">
         {/* Board pane */}
-        <section className="w-full lg:w-[min(80vh,720px)] lg:flex-none" aria-label="Board">
+        <section
+          className="w-full lg:w-[min(64vh,430px)] lg:flex-none xl:w-[min(70vh,520px)]"
+          aria-label="Board"
+        >
           <ChessgroundBoard
             fen={displayFen}
             orientation={orientation}
@@ -422,11 +535,6 @@ export function DrillArena({
             onMove={handleBoardMove}
             className="overflow-hidden rounded-lg shadow-xl"
           >
-            {inSandbox && (
-              <div className="absolute left-2 top-2 z-[4] rounded-full bg-amber-500 px-3 py-1 text-xs font-semibold text-black">
-                Sandbox — moves are not graded
-              </div>
-            )}
             {promo && (
               <div className="absolute inset-0 z-[5] flex items-center justify-center bg-black/60" role="dialog" aria-label="Choose promotion piece">
                 <div className="flex gap-2 rounded-xl bg-neutral-900 p-3">
@@ -452,11 +560,28 @@ export function DrillArena({
 
         {/* Side pane */}
         <section className="flex min-w-0 flex-1 flex-col gap-3" aria-label="Drill status">
-          <header className="flex items-baseline justify-between">
+          <header className="flex flex-wrap items-center justify-between gap-2">
             <h1 className="truncate text-lg font-semibold">{repertoire.name}</h1>
-            <span className="text-sm text-neutral-400" data-testid="progress">
-              {position} / {session.total}
-            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="toggle-engine-lines-btn"
+                aria-pressed={showEnginePanel}
+                onClick={() => setEngineLinesEnabled((v) => !v)}
+                className={clsx(
+                  'inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 transition',
+                  showEnginePanel
+                    ? 'bg-sky-600/25 text-sky-200 ring-sky-400/50'
+                    : 'bg-white/5 text-neutral-300 ring-white/10 hover:bg-white/10',
+                )}
+              >
+                <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Engine Lines (MultiPV 3)</span>
+              </button>
+              <span className="text-sm text-neutral-400" data-testid="progress">
+                {position} / {session.total}
+              </span>
+            </div>
           </header>
 
           <div
@@ -471,7 +596,14 @@ export function DrillArena({
               status.tone === 'info' && 'bg-white/5 ring-white/10',
             )}
           >
-            <p className="font-medium" data-testid="status-title">{status.title}</p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-medium" data-testid="status-title">{status.title}</p>
+              {inSandbox && (
+                <span className="rounded-full bg-amber-500/90 px-2.5 py-0.5 text-[11px] font-semibold text-black">
+                  Sandbox — moves are not graded
+                </span>
+              )}
+            </div>
             {status.detail && <p className="mt-1 text-sm text-neutral-300">{status.detail}</p>}
             {bookComment && (
               <p className="mt-2 rounded-lg bg-black/30 p-3 text-sm italic text-neutral-100" data-testid="book-comment">
@@ -503,6 +635,19 @@ export function DrillArena({
             nextPrimary={!inSandbox && session.phase === 'resolved'}
             sandboxActive={inSandbox}
           />
+
+          {showEnginePanel && (
+            <StockfishAnalysisPanel
+              fen={displayFen}
+              loading={multiPvLoading}
+              error={multiPvResult.fen === normalizedDisplayFen ? multiPvResult.error : null}
+              lines={activeMultiPvLines}
+              inSandbox={inSandbox}
+              canResetToDrill={inSandbox && normalizeFen(sandboxFen) !== normalizeFen(session.boardFen)}
+              onPlayMove={handlePlayPvSequence}
+              onResetToDrill={handleResetToDrillPosition}
+            />
+          )}
         </section>
       </div>
 
@@ -515,6 +660,173 @@ export function DrillArena({
         diff={diff}
       />
     </div>
+  );
+}
+
+function formatEngineEval(evalCp: number, mate?: number): string {
+  if (mate !== undefined) {
+    return mate > 0 ? `M${mate}` : `−M${Math.abs(mate)}`;
+  }
+  const pawns = (Math.abs(evalCp) / 100).toFixed(2);
+  if (evalCp > 0) return `+${pawns}`;
+  if (evalCp < 0) return `−${pawns}`;
+  return '0.00';
+}
+
+function evalBarWhitePercent(topLine: MultiPvLine | undefined): number {
+  if (!topLine) return 50;
+  if (topLine.mate !== undefined) {
+    return topLine.mate > 0 ? 96 : 4;
+  }
+  return Math.min(95, Math.max(5, 50 + topLine.evalCp / 12));
+}
+
+function StockfishAnalysisPanel({
+  fen,
+  loading,
+  error,
+  lines,
+  inSandbox,
+  canResetToDrill,
+  onPlayMove,
+  onResetToDrill,
+}: {
+  fen: string;
+  loading: boolean;
+  error: string | null;
+  lines: MultiPvLine[];
+  inSandbox: boolean;
+  canResetToDrill: boolean;
+  onPlayMove: (pvUci: string[], upToIndex: number) => void;
+  onResetToDrill: () => void;
+}) {
+  const topLine = lines[0];
+  const whitePct = evalBarWhitePercent(topLine);
+  const topLabel = topLine ? formatEngineEval(topLine.evalCp, topLine.mate) : '0.00';
+  const fenParts = fen.trim().split(/\s+/);
+  const startTurn: Color = fenParts[1] === 'b' ? 'b' : 'w';
+  const startFullmove = Math.max(1, Number(fenParts[5] ?? 1) || 1);
+
+  return (
+    <section
+      aria-label="Stockfish Analysis"
+      data-testid="stockfish-analysis-panel"
+      className="space-y-2.5 rounded-xl bg-neutral-900 p-3.5 text-xs ring-1 ring-sky-400/30"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="font-semibold text-sky-200">Stockfish Multi-PV</span>
+          <span
+            data-testid="eval-score-badge"
+            className={clsx(
+              'rounded px-1.5 py-0.5 font-mono text-[11px] font-bold',
+              (topLine?.evalCp ?? 0) >= 0
+                ? 'bg-neutral-100 text-neutral-950'
+                : 'bg-neutral-800 text-neutral-100 ring-1 ring-white/20',
+            )}
+          >
+            {loading && lines.length === 0 ? '…' : topLabel}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          data-testid="reset-to-drill-btn"
+          disabled={!inSandbox && !canResetToDrill}
+          onClick={onResetToDrill}
+          className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-medium text-neutral-100 hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          <RotateCcw className="h-3 w-3" aria-hidden="true" />
+          Reset to Drill Position
+        </button>
+      </div>
+
+      {/* Visual Evaluation Bar */}
+      <div
+        data-testid="eval-bar"
+        role="meter"
+        aria-label="Engine evaluation bar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(whitePct)}
+        className="relative h-3 w-full overflow-hidden rounded-full bg-neutral-800 ring-1 ring-white/15"
+      >
+        <div
+          className="h-full bg-neutral-100 transition-[width] duration-300"
+          style={{ width: `${whitePct}%` }}
+        />
+      </div>
+
+      {loading && lines.length === 0 && (
+        <p className="text-[11px] text-neutral-400" data-testid="multipv-loading">
+          Evaluating position (MultiPV 3)…
+        </p>
+      )}
+
+      {error && (
+        <p role="alert" className="text-[11px] text-amber-300">
+          {error}
+        </p>
+      )}
+
+      {lines.length > 0 && (
+        <div className="space-y-1.5">
+          {lines.map((line) => {
+            const evalText = formatEngineEval(line.evalCp, line.mate);
+            return (
+              <div
+                key={line.rank}
+                data-testid={`multipv-line-${line.rank}`}
+                className={clsx(
+                  'flex flex-wrap items-center gap-1.5 rounded-lg px-2 py-1.5 ring-1',
+                  line.rank === 1
+                    ? 'bg-sky-500/10 ring-sky-400/40'
+                    : 'bg-neutral-950/70 ring-white/10',
+                )}
+              >
+                <span
+                  className={clsx(
+                    'rounded px-1.5 py-0.5 font-mono text-[10px] font-bold',
+                    line.rank === 1
+                      ? 'bg-sky-500 text-neutral-950'
+                      : 'bg-white/10 text-neutral-300',
+                  )}
+                >
+                  #{line.rank}
+                </span>
+                <span className="min-w-[3rem] font-mono text-[11px] font-semibold text-neutral-200">
+                  {evalText}
+                </span>
+                <div className="flex flex-wrap items-center gap-1">
+                  {line.pvSan.slice(0, 6).map((san, idx) => {
+                    const plyOffset = startTurn === 'b' ? idx + 1 : idx;
+                    const moveNo = startFullmove + Math.floor(plyOffset / 2);
+                    const isWhiteMove = plyOffset % 2 === 0;
+                    const prefix = isWhiteMove
+                      ? `${moveNo}.`
+                      : idx === 0
+                        ? `${moveNo}...`
+                        : '';
+                    return (
+                      <button
+                        key={`${line.rank}-${idx}-${san}`}
+                        type="button"
+                        data-testid={`pv-move-${line.rank}-${idx}`}
+                        onClick={() => onPlayMove(line.pvUci, idx)}
+                        title={`Explore ${san} on board`}
+                        className="rounded bg-white/5 px-1.5 py-0.5 font-mono text-[11px] text-neutral-100 hover:bg-sky-500/30 hover:text-white"
+                      >
+                        {prefix ? `${prefix} ${san}` : san}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
   );
 }
 

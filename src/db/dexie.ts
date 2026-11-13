@@ -64,21 +64,63 @@ export async function deleteRepertoire(id: string, database: VenomRepDB = db): P
   await database.repertoires.delete(id);
 }
 
+function hasEdgeSan(rep: Repertoire, san: string): boolean {
+  for (const node of Object.values(rep.nodes)) {
+    if (node.edges.some((e) => e.san === san)) return true;
+  }
+  return false;
+}
+
 /**
  * Populate the 4 starter seed repertoires on first boot when the `repertoires`
- * table is empty. Runs inside a read-write transaction to prevent concurrent
- * duplicate seeding (e.g. under React StrictMode double-effects).
+ * table is empty, and upgrade an outdated unmodified/legacy `seed-smith-morra-gambit`
+ * to the corrected Esserman theory (preserving existing FSRS cards on shared FENs).
+ * Runs inside a read-write transaction to prevent concurrent duplicate seeding.
  */
 export async function ensureSeedRepertoiresLoaded(
   database: VenomRepDB = db,
 ): Promise<Repertoire[]> {
   return database.transaction('rw', database.repertoires, async () => {
     const existing = await database.repertoires.orderBy('id').toArray();
-    if (existing.length > 0) {
-      return existing;
+    if (existing.length === 0) {
+      const seeds = createSeedRepertoires();
+      await database.repertoires.bulkPut(seeds);
+      return database.repertoires.orderBy('id').toArray();
     }
-    const seeds = createSeedRepertoires();
-    await database.repertoires.bulkPut(seeds);
+
+    const oldSmithMorra = existing.find((r) => r.id === 'seed-smith-morra-gambit');
+    if (oldSmithMorra && !hasEdgeSan(oldSmithMorra, 'Qh2#')) {
+      const freshSm = createSeedRepertoires().find((r) => r.id === 'seed-smith-morra-gambit');
+      if (freshSm) {
+        const mergedNodes = { ...freshSm.nodes };
+        for (const [fen, newNode] of Object.entries(mergedNodes)) {
+          const prevNode = oldSmithMorra.nodes[fen as keyof typeof oldSmithMorra.nodes];
+          if (prevNode?.card) {
+            mergedNodes[fen as keyof typeof mergedNodes] = {
+              ...newNode,
+              card: prevNode.card,
+            };
+          }
+        }
+        await database.repertoires.put({ ...freshSm, nodes: mergedNodes });
+        return database.repertoires.orderBy('id').toArray();
+      }
+    }
+
+    return existing;
+  });
+}
+
+/**
+ * Force-replace all 4 starter seed repertoires in IndexedDB with fresh compilations
+ * from `createSeedRepertoires()`, preserving any user-created non-seed repertoires.
+ */
+export async function resetSeedRepertoires(
+  database: VenomRepDB = db,
+): Promise<Repertoire[]> {
+  return database.transaction('rw', database.repertoires, async () => {
+    const freshSeeds = createSeedRepertoires();
+    await database.repertoires.bulkPut(freshSeeds);
     return database.repertoires.orderBy('id').toArray();
   });
 }

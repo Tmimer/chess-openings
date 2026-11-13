@@ -308,3 +308,18 @@ def test_cors_preflight_allows_lan_origin(client):
 def test_malformed_payload_422(client):
     assert client.post("/api/sync", json={"repertoires": [{"id": "x"}]}).status_code == 422
     assert client.post("/api/sync", json={"repertoires": "nope"}).status_code == 422
+
+
+def test_lichess_token_sync_and_env_fallback(client, monkeypatch):
+    monkeypatch.setenv("LICHESS_API_TOKEN", "lip_env_default")
+    initial = client.get("/api/sync").json()
+    assert initial["lichessToken"] == "lip_env_default"
+
+    res = client.post(
+        "/api/sync",
+        json={"repertoires": [], "lichessToken": "lip_user_override", "syncedAt": 5},
+    ).json()
+    assert res["lichessToken"] == "lip_user_override"
+
+    after = client.get("/api/sync").json()
+    assert after["lichessToken"] == "lip_user_override"

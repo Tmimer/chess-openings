@@ -271,6 +271,8 @@ export interface SyncPayload {
   repertoires: Repertoire[];
   personalBooks?: PersonalBook[];
   syncedAt: number;
+  /** Optional Lichess personal API token synced across devices (`lip_...`). */
+  lichessToken?: string;
 }
 
 /* -------------------------------------------------------------------------- */

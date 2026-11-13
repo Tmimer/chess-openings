@@ -1,8 +1,15 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createEmptyCard } from 'ts-fsrs';
-import { DexieExplorerCache, LichessExplorerQueue } from '../../core/lichessAutoBuilder';
+import {
+  DexieExplorerCache,
+  LICHESS_OAUTH_CREATE_URL,
+  LICHESS_TOKEN_STORAGE_KEY,
+  LichessExplorerQueue,
+  setLichessToken,
+} from '../../core/lichessAutoBuilder';
 import type { LichessExplorerResponse } from '../../core/lichessAutoBuilder';
+import { createEmptyPersonalBook, indexGamesBatch } from '../../core/personalBookEngine';
 import { normalizeFen, STANDARD_START_FEN } from '../../core/pgnCompiler';
 import { fromFsrsCard } from '../../core/types';
 import type { PersonalBook, Repertoire } from '../../core/types';
@@ -652,5 +659,62 @@ describe('AutoBuilderModal', () => {
     expect(screen.getByTestId('cyborg-candidate-d2d4')).toBeDefined();
     expect(screen.getByTestId('candidate-cliff-d2d4').textContent).toContain('Cliff 100 cp');
     expect(screen.getByTestId('anti-dry-filtered-badge').textContent).toContain('Filtered 2 dry/flat lines');
+  });
+
+  it('persists Lichess API token and falls back gracefully to Stockfish + PersonalBook on HTTP 401', async () => {
+    setLichessToken('');
+    try {
+      const queue401 = new LichessExplorerQueue({
+        cache: new DexieExplorerCache(`test-401-cache-${++cacheSeq}`),
+        fetchFn: async () => new Response('Unauthorized', { status: 401 }),
+      });
+
+      const personalBook = createEmptyPersonalBook({
+        username: 'Hero',
+        platform: 'chesscom',
+        color: 'w',
+      });
+      indexGamesBatch(
+        ['[White "Hero"][Black "Rival"][Result "1-0"]\n1. d4 d5 1-0'],
+        personalBook,
+      );
+
+      render(
+        <AutoBuilderModal
+          open={true}
+          onClose={vi.fn()}
+          onComplete={vi.fn()}
+          queue={queue401}
+          personalBook={personalBook}
+          now={() => NOW}
+        />,
+      );
+
+      // Token link and input are displayed when no token is configured
+      const createLink = screen.getByTestId('lichess-token-create-link') as HTMLAnchorElement;
+      expect(createLink.href).toBe(LICHESS_OAUTH_CREATE_URL);
+
+      const tokenInput = screen.getByTestId('lichess-token-input') as HTMLInputElement;
+      fireEvent.change(tokenInput, { target: { value: 'lip_builder_ui_token' } });
+      fireEvent.click(screen.getByTestId('save-lichess-token-btn'));
+      expect(localStorage.getItem(LICHESS_TOKEN_STORAGE_KEY)).toBe('lip_builder_ui_token');
+
+      // Run Auto-Build against HTTP 401 -> must fall back cleanly to Stockfish + PersonalBook
+      fireEvent.click(screen.getByRole('button', { name: 'Start Cyborg Mode' }));
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('cyborg-panel')).toBeDefined();
+        },
+        { timeout: 5000 },
+      );
+
+      expect(screen.getByTestId('lichess-fallback-badge').textContent).toContain(
+        'Stockfish MultiPV 3 + Personal Book fallback',
+      );
+      expect(screen.queryByRole('alert')).toBeNull();
+    } finally {
+      setLichessToken('');
+    }
   });
 });

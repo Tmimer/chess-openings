@@ -36,7 +36,21 @@ export interface UciPvLine {
   multipv: number;
   depth: number;
   scoreCp: number;
+  /** Mate distance in moves from side-to-move perspective (positive = side to move mates). */
+  mate?: number;
   pv: string[];
+}
+
+export interface MultiPvLine {
+  rank: 1 | 2 | 3;
+  /** Score in centipawns normalized to White's perspective (+ = White advantage, - = Black advantage). */
+  evalCp: number;
+  /** Optional mate distance in moves normalized to White's perspective (+M = White mates, -M = Black mates). */
+  mate?: number;
+  /** Up to 6 plies of UCI moves. */
+  pvUci: string[];
+  /** Up to 6 plies of SAN moves. */
+  pvSan: string[];
 }
 
 export interface UciEvaluationResult {
@@ -334,15 +348,17 @@ export function parseUciInfoLine(line: string): UciPvLine | null {
   const multipv = multipvMatch?.[1] ? Number(multipvMatch[1]) : 1;
 
   let scoreCp = 0;
+  let mate: number | undefined;
   if (cpMatch?.[1] !== undefined) {
     scoreCp = Number(cpMatch[1]);
   } else if (mateMatch?.[1] !== undefined) {
     const mateIn = Number(mateMatch[1]);
+    mate = mateIn;
     scoreCp = mateIn >= 0 ? 10_000 - mateIn * 10 : -10_000 - mateIn * 10;
   }
 
   const pv = pvMatch[1].trim().split(/\s+/).filter(Boolean);
-  return { multipv, depth, scoreCp, pv };
+  return mate !== undefined ? { multipv, depth, scoreCp, mate, pv } : { multipv, depth, scoreCp, pv };
 }
 
 function createDefaultWorkerWithFallback(): UciWorkerLike {
@@ -723,4 +739,64 @@ export function diffMoves(
   opts?: DiffMovesOptions,
 ): Promise<MoveDiffResult> {
   return compareMoves(fen, userMoveUci, bookMoveUci, opts);
+}
+
+export interface AnalyzeMultiPvOptions {
+  /** Optional custom UCI bridge for testing or isolated worker execution. */
+  bridge?: StockfishUciBridge;
+  /** Optional AbortSignal to cancel evaluation. */
+  signal?: AbortSignal;
+  /** Maximum continuation plies to format into `pvUci` / `pvSan` (default `6`). */
+  maxPlies?: number;
+}
+
+/**
+ * Evaluate `fen` using Stockfish MultiPV and return up to `multiPv` (default 3)
+ * principal variations with White-normalized centipawn/mate scores and 6-ply SAN lines.
+ */
+export async function analyzePositionMultiPv(
+  fen: string,
+  depth = 12,
+  multiPv = 3,
+  options: AnalyzeMultiPvOptions = {},
+): Promise<MultiPvLine[]> {
+  const bridge = options.bridge ?? getDefaultStockfishBridge();
+  const clampedMultiPv = Math.min(3, Math.max(1, multiPv));
+  const maxPlies = options.maxPlies ?? 6;
+  const fullFen = toFullSixFieldFen(fen);
+  const rootBoard = new Chess(fullFen);
+  const turn = rootBoard.turn();
+
+  const result = await bridge.evaluatePosition(fullFen, {
+    depth,
+    multiPv: clampedMultiPv,
+    signal: options.signal,
+  });
+
+  if (result.cancelled) return [];
+
+  const sortedLines = [...result.lines]
+    .sort((a, b) => a.multipv - b.multipv)
+    .slice(0, clampedMultiPv);
+
+  return sortedLines.map((line, idx): MultiPvLine => {
+    const rank = (idx + 1) as 1 | 2 | 3;
+    const evalCp = turn === 'w' ? line.scoreCp : -line.scoreCp;
+    const mate =
+      line.mate !== undefined ? (turn === 'w' ? line.mate : -line.mate) : undefined;
+
+    const sim = new Chess(fullFen);
+    const pvUci: string[] = [];
+    const pvSan: string[] = [];
+    for (const rawUci of line.pv.slice(0, maxPlies)) {
+      const move = applyUciMove(sim, rawUci);
+      if (!move) break;
+      pvUci.push(`${move.from}${move.to}${move.promotion ?? ''}`);
+      pvSan.push(move.san);
+    }
+
+    return mate !== undefined
+      ? { rank, evalCp, mate, pvUci, pvSan }
+      : { rank, evalCp, pvUci, pvSan };
+  });
 }

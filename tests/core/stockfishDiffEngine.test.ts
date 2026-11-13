@@ -1,8 +1,10 @@
+/// <reference types="node" />
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   StockfishUciBridge,
+  analyzePositionMultiPv,
   compareMoves,
   createFallbackUciWorker,
   diffMoves,
@@ -316,5 +318,52 @@ describe('compareMoves — refutation extraction and 4-ply visual board diffing'
     expect(diff.refutationSan).toBe('Kxf7');
     expect(diff.summaryDiffs).toContain('Material delta: -2p');
     expect(diff.squareDiffs).toContainEqual({ square: 'f7', status: 'material-lost' });
+  });
+});
+
+describe('analyzePositionMultiPv — MultiPV 3 live analysis lines', () => {
+  it('returns 3 ranked MultiPV lines with White-normalized evalCp, mate, pvUci, and 6-ply pvSan', async () => {
+    const blackToMoveFen = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1';
+    const { worker } = createMockUciWorker((_pos, _go, emit) => {
+      // Side to move is Black; score +145 means +1.45 for Black = -145 from White's perspective
+      emit('info depth 12 multipv 1 score cp 145 pv c7c5 d2d4 c5d4 c2c3 d4c3 b1c3');
+      emit('info depth 12 multipv 2 score mate -4 pv e7e5 g1f3 b8c6 f1b5 a7a6 b5a4');
+      emit('info depth 12 multipv 3 score cp -30 pv e7e6 d2d4 d7d5 b1c3 g8f6 c1g5');
+      emit('bestmove c7c5');
+    });
+
+    const bridge = new StockfishUciBridge(worker, 3);
+    const lines = await analyzePositionMultiPv(blackToMoveFen, 12, 3, { bridge });
+
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toEqual({
+      rank: 1,
+      evalCp: -145,
+      pvUci: ['c7c5', 'd2d4', 'c5d4', 'c2c3', 'd4c3', 'b1c3'],
+      pvSan: ['c5', 'd4', 'cxd4', 'c3', 'dxc3', 'Nxc3'],
+    });
+    expect(lines[1]!.rank).toBe(2);
+    expect(lines[1]!.mate).toBe(4); // Black is getting mated in 4 => +M4 for White
+    expect(lines[1]!.pvSan).toEqual(['e5', 'Nf3', 'Nc6', 'Bb5', 'a6', 'Ba4']);
+    expect(lines[2]).toEqual({
+      rank: 3,
+      evalCp: 30,
+      pvUci: ['e7e6', 'd2d4', 'd7d5', 'b1c3', 'g8f6', 'c1g5'],
+      pvSan: ['e6', 'd4', 'd5', 'Nc3', 'Nf6', 'Bg5'],
+    });
+  });
+
+  it('produces up to 6-ply continuations via the built-in fallback worker', async () => {
+    const bridge = new StockfishUciBridge(createFallbackUciWorker(), 3);
+    const lines = await analyzePositionMultiPv(
+      'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -',
+      4,
+      3,
+      { bridge },
+    );
+    expect(lines).toHaveLength(3);
+    expect(lines[0]!.pvSan).toHaveLength(6);
+    expect(lines[0]!.pvUci).toHaveLength(6);
+    bridge.terminate();
   });
 });

@@ -136,6 +136,7 @@ class SyncPayload(_Open):
     repertoires: list[Repertoire] = []
     personalBooks: list[PersonalBook] = []
     syncedAt: float = 0
+    lichessToken: str | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -306,10 +307,38 @@ def merge_payloads(a: JSON, b: JSON) -> JSON:
             else merge_personal_books(pb, pb)
         )
 
-    return {
+    out: JSON = {
         "repertoires": [by_id[k] for k in sorted(by_id)],
         "personalBooks": [pb_by_id[k] for k in sorted(pb_by_id)],
     }
+    tok_a = a.get("lichessToken").strip() if isinstance(a.get("lichessToken"), str) else ""
+    tok_b = b.get("lichessToken").strip() if isinstance(b.get("lichessToken"), str) else ""
+    if tok_a or tok_b:
+        out["lichessToken"] = tok_a if tok_a >= tok_b else tok_b
+    return out
+
+
+def get_env_lichess_token() -> str | None:
+    """Resolve `LICHESS_API_TOKEN` from environment or backend/.env / root .env."""
+    direct = os.environ.get("LICHESS_API_TOKEN", "").strip()
+    if direct:
+        return direct
+    for candidate in (Path(__file__).parent / ".env", Path(__file__).parent.parent / ".env"):
+        if not candidate.is_file():
+            continue
+        try:
+            for raw_line in candidate.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == "LICHESS_API_TOKEN":
+                    cleaned = v.strip().strip('"').strip("'").strip()
+                    if cleaned:
+                        return cleaned
+        except OSError:
+            continue
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -331,6 +360,10 @@ def _connect() -> sqlite3.Connection:
         "CREATE TABLE IF NOT EXISTS personal_books ("
         "id TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at REAL NOT NULL)"
     )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS app_settings ("
+        "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
     return conn
 
 
@@ -338,10 +371,18 @@ def load_state() -> JSON:
     with closing(_connect()) as conn:
         rows = conn.execute("SELECT body FROM repertoires ORDER BY id").fetchall()
         pb_rows = conn.execute("SELECT body FROM personal_books ORDER BY id").fetchall()
-    return {
+        tok_row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = 'lichess_token'"
+        ).fetchone()
+    state: JSON = {
         "repertoires": [json.loads(r[0]) for r in rows],
         "personalBooks": [json.loads(r[0]) for r in pb_rows],
     }
+    stored_token = tok_row[0].strip() if tok_row and isinstance(tok_row[0], str) else ""
+    effective_token = stored_token or get_env_lichess_token()
+    if effective_token:
+        state["lichessToken"] = effective_token
+    return state
 
 
 def merge_into_db(incoming: JSON) -> JSON:
@@ -352,11 +393,23 @@ def merge_into_db(incoming: JSON) -> JSON:
         try:
             rows = conn.execute("SELECT body FROM repertoires").fetchall()
             pb_rows = conn.execute("SELECT body FROM personal_books").fetchall()
-            stored = {
+            tok_row = conn.execute(
+                "SELECT value FROM app_settings WHERE key = 'lichess_token'"
+            ).fetchone()
+            stored_token = tok_row[0].strip() if tok_row and isinstance(tok_row[0], str) else ""
+            stored: JSON = {
                 "repertoires": [json.loads(r[0]) for r in rows],
                 "personalBooks": [json.loads(r[0]) for r in pb_rows],
             }
+            if stored_token:
+                stored["lichessToken"] = stored_token
             merged = merge_payloads(stored, incoming)
+            incoming_token = (
+                incoming.get("lichessToken").strip()
+                if isinstance(incoming.get("lichessToken"), str)
+                else ""
+            )
+            effective_token = incoming_token or stored_token or get_env_lichess_token()
             conn.execute("DELETE FROM repertoires")
             conn.executemany(
                 "INSERT INTO repertoires (id, body, updated_at) VALUES (?, ?, ?)",
@@ -370,10 +423,17 @@ def merge_into_db(incoming: JSON) -> JSON:
                     for pb in merged.get("personalBooks", [])
                 ],
             )
+            if incoming_token:
+                conn.execute(
+                    "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('lichess_token', ?)",
+                    (incoming_token,),
+                )
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
             raise
+    if effective_token:
+        merged["lichessToken"] = effective_token
     return merged
 
 

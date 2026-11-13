@@ -1,6 +1,7 @@
 /**
  * Client-side sync (`POST /api/sync`) and offline JSON backup/restore.
  */
+import { getLichessToken, setLichessToken } from '../core/lichessToken';
 import type {
   Color,
   PersonalBook,
@@ -105,9 +106,11 @@ export async function syncWithServer(
     getAllRepertoires(database),
     getAllPersonalBooks(database),
   ]);
+  const localToken = getLichessToken(undefined, storage);
   const outgoing: SyncPayload = {
     repertoires: localRepertoires,
     ...(localPersonalBooks.length > 0 ? { personalBooks: localPersonalBooks } : {}),
+    ...(localToken ? { lichessToken: localToken } : {}),
     syncedAt: getLastSyncedAt(storage) ?? 0,
   };
 
@@ -172,12 +175,23 @@ export async function syncWithServer(
     storage.setItem(LAST_SYNCED_AT_KEY, String(merged.syncedAt));
   }
 
+  const syncedToken =
+    typeof merged.lichessToken === 'string' && merged.lichessToken.trim().length > 0
+      ? merged.lichessToken.trim()
+      : undefined;
+  if (syncedToken && syncedToken !== localToken) {
+    setLichessToken(syncedToken, storage);
+  }
+
   const result: SyncPayload = {
     ...merged,
     repertoires: validatedRepertoires,
   };
   if (merged.personalBooks !== undefined || mergedPersonalBooks.length > 0) {
     result.personalBooks = mergedPersonalBooks;
+  }
+  if (syncedToken) {
+    result.lichessToken = syncedToken;
   }
   return result;
 }

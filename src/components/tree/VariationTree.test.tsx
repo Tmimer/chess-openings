@@ -22,9 +22,9 @@ function makeTranspositionRep(): Repertoire {
 }
 
 describe('VariationTree', () => {
-  it('renders collapsible DAG branches and selects nodes / starts subtree drills on click', () => {
+  it('renders Mode A (Active Branch / Context View) with breadcrumbs, 3-ply lookahead, and subtree drills', () => {
     const rep = compilePgnToRepertoire(
-      '1. e4 e5 (1... c5 2. Nf3 d6) 2. Nf3 Nc6 *',
+      '1. e4 e5 (1... c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6) 2. Nf3 Nc6 *',
       'Open & Sicilian',
       'w',
       { id: 'rep-branches', now: NOW },
@@ -42,10 +42,16 @@ describe('VariationTree', () => {
       />,
     );
 
+    // Bounded scroll container is present
+    expect(screen.getByTestId('variation-tree-scroll').className).toContain('max-h-[calc(100vh-12rem)]');
+
+    // Mode A is active by default showing up to 3 plies of lookahead (plies 0..3: 1.e4 -> 1...c5 -> 2.Nf3 -> 2...d6)
     expect(screen.getByText('1. e4')).toBeDefined();
     expect(screen.getByText('1... e5')).toBeDefined();
     expect(screen.getByText('1... c5')).toBeDefined();
     expect(screen.getByText('2... d6')).toBeDefined();
+    // Ply 4+ (3. d4 / 4. Nxd4) is truncated out of Context View from root
+    expect(screen.queryByText('3. d4')).toBeNull();
 
     // Collapse the 1... c5 branch
     fireEvent.click(screen.getByRole('button', { name: 'Collapse 1... c5' }));
@@ -55,13 +61,20 @@ describe('VariationTree', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Expand 1... c5' }));
     expect(screen.getByText('2... d6')).toBeDefined();
 
-    // Click node 1... c5 to select/focus position
+    // Click node 1... c5 to focus position & follow breadcrumbs
     fireEvent.click(screen.getByTestId('tree-node-c7c5'));
     expect(onSelectNode).toHaveBeenCalledTimes(1);
     const afterC5 = normalizeFen('rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq -');
     expect(onSelectNode.mock.calls[0]![0]).toBe(afterC5);
 
-    // Start subtree drill from 1... c5
+    // Now following 1...c5 shows breadcrumbs (Start > 1.e4 > 1...c5) and reveals 3.d4 / 3...cxd4 within 3 plies!
+    const breadcrumbs = screen.getByTestId('context-breadcrumbs');
+    expect(breadcrumbs.textContent).toContain('1. e4');
+    expect(breadcrumbs.textContent).toContain('1... c5');
+    expect(screen.getByText('3. d4')).toBeDefined();
+
+    // Return to Root to start subtree drill from 1... c5 or drill directly
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
     fireEvent.click(screen.getByRole('button', { name: 'Drill subtree from c5' }));
     expect(onDrillSubtree).toHaveBeenCalledTimes(1);
     const [drillNodes, startFen] = onDrillSubtree.mock.calls[0]!;
@@ -69,8 +82,35 @@ describe('VariationTree', () => {
     expect(drillNodes.map((n: { fen: string }) => n.fen)).toContain(afterC5);
   });
 
-  it('detects transpositions across move orders and renders the Transposition Badge', () => {
-    // Two games reaching the exact same 4-field FEN after 1.d4 d5 2.c4 e6 3.Nc3 and 1.c4 e6 2.Nc3 d5 3.d4
+  it('renders Mode B (Compact Study Notation) with 2-column mainline table and [+N moves] sideline toggles', () => {
+    const rep = compilePgnToRepertoire(
+      '1. e4 c5 2. d4 cxd4 3. c3 dxc3 4. Nxc3 Nc6 (4... e6 5. Nf3 d6 6. Bc4 Nf6 7. O-O Be7 8. Qe2) *',
+      'Morra Study',
+      'w',
+      { id: 'rep-study', now: NOW },
+    );
+
+    render(<VariationTree repertoire={rep} defaultViewMode="study" now={() => NOW} />);
+
+    const table = screen.getByTestId('study-notation-table');
+    expect(table).toBeDefined();
+    // Mainline move 1 pairs White and Black on one compact row
+    expect(table.textContent).toContain('1.');
+    expect(table.textContent).toContain('e4');
+    expect(table.textContent).toContain('c5');
+
+    // Sideline 4... e6 has > 3 moves, so tail collapses behind `[+N moves]` toggle
+    const expandToggle = screen.getByTestId('sideline-expand-e7e6');
+    expect(expandToggle.textContent).toMatch(/\[\+\d+ moves\]/);
+    expect(screen.queryByTestId('tree-node-d1e2')).toBeNull();
+
+    // Expanding reveals the deep moves inside the inline sideline block
+    fireEvent.click(expandToggle);
+    expect(screen.getByTestId('tree-node-d1e2')).toBeDefined();
+    expect(expandToggle.textContent).toBe('Collapse');
+  });
+
+  it('detects transpositions across move orders and renders Transposition Badges in both modes', () => {
     const rep = compilePgnToRepertoire(
       `[Event "Line 1"]
 1. d4 d5 2. c4 e6 3. Nc3 Nf6 *
@@ -82,13 +122,14 @@ describe('VariationTree', () => {
       { id: 'rep-qgd', now: NOW },
     );
 
-    render(<VariationTree repertoire={rep} now={() => NOW} />);
+    render(<VariationTree repertoire={rep} defaultViewMode="study" now={() => NOW} />);
 
+    fireEvent.click(screen.getByRole('button', { name: 'Expand All' }));
     const badges = screen.getAllByTestId('transposition-badge');
     // Both 3. Nc3 (from d4 line) and 3. d4 (from c4 line) enter the same QGD position (2 incoming edges)
     expect(badges.length).toBe(2);
     expect(badges[0]!.textContent).toContain('Transposition ×2');
-    expect(screen.getByText(/Merged transposition — continuation expanded in primary branch/i)).toBeDefined();
+    expect(screen.getByText(/Merged transposition/i)).toBeDefined();
   });
 
   it('displays FSRS status indicators (New, Learning, Due, Lapsed, Stability days)', () => {
@@ -103,7 +144,6 @@ describe('VariationTree', () => {
     const afterE4E5 = normalizeFen('rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq -');
     const afterNf3Nc6 = normalizeFen('r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq -');
 
-    // Node 1 (Root): New (0.0d)
     rep.nodes[startFen]!.card = {
       ...rep.nodes[startFen]!.card!,
       state: State.New,
@@ -112,7 +152,6 @@ describe('VariationTree', () => {
       due: NOW.toISOString(),
     };
 
-    // Node 2 (after 1...e5): Learning (future due, 1.5d stability)
     rep.nodes[afterE4E5]!.card = {
       ...rep.nodes[afterE4E5]!.card!,
       state: State.Learning,
@@ -121,7 +160,6 @@ describe('VariationTree', () => {
       due: new Date(NOW.getTime() + 86_400_000).toISOString(),
     };
 
-    // Node 3 (after 2...Nc6): Review + Due + Lapsed (2 lapses, 6.4d stability)
     rep.nodes[afterNf3Nc6]!.card = {
       ...rep.nodes[afterNf3Nc6]!.card!,
       state: State.Review,
@@ -220,7 +258,6 @@ describe('VariationTree', () => {
       { square: 'd5', brush: 'yellow' },
     ]);
 
-    // Verify PGN round-trip reflects updated notes
     const pgn = exportRepertoireToPgn(updated);
     expect(pgn).toContain('{Claim central space [%cal Ge2e4,Rd7d5] [%csl Ge4,Yd5]}');
   });
@@ -231,13 +268,11 @@ describe('VariationTree', () => {
 
     render(<VariationTree repertoire={rep} onRepertoireChange={onRepertoireChange} now={() => NOW} />);
 
-    // Collapse All / Expand All
     fireEvent.click(screen.getByRole('button', { name: 'Collapse All' }));
     expect(screen.queryByText('2. Nf3')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Expand All' }));
     expect(screen.getByText('2. Nf3')).toBeDefined();
 
-    // Quick-add arrow & circle in inline editor
     fireEvent.click(screen.getByRole('button', { name: 'Edit notes for e4' }));
     fireEvent.change(screen.getByLabelText('Arrow origin square'), { target: { value: 'e2' } });
     fireEvent.change(screen.getByLabelText('Arrow destination square'), { target: { value: 'e4' } });
@@ -255,7 +290,6 @@ describe('VariationTree', () => {
       { square: 'd5', brush: 'green' },
     ]);
 
-    // Merge PGN preserves original repertoire id & adds new sideline
     fireEvent.click(screen.getByRole('button', { name: 'PGN Import / Export' }));
     fireEvent.change(screen.getByLabelText('Import PGN Input'), { target: { value: '1. e4 c5 2. c3 *' } });
     fireEvent.click(screen.getByRole('button', { name: 'Merge PGN' }));

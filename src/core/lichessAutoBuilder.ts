@@ -12,6 +12,16 @@
 import { Chess } from 'chess.js';
 import Dexie from 'dexie';
 import { createEmptyCard } from 'ts-fsrs';
+import { synthesizeFallbackExplorerResponse } from './explorerFallback';
+import {
+  buildLichessAuthHeaders,
+  getLichessToken,
+  isLichessAuthError,
+  LichessAuthError,
+  LICHESS_OAUTH_CREATE_URL,
+  LICHESS_TOKEN_STORAGE_KEY,
+  setLichessToken,
+} from './lichessToken';
 import { computeSharpnessAndCliff } from './personalBookEngine';
 import { normalizeFen, STANDARD_START_FEN } from './pgnCompiler';
 import { fromFsrsCard, toNormalizedFen } from './types';
@@ -26,7 +36,16 @@ import type {
   VenomConfig,
 } from './types';
 
-export { computeSharpnessAndCliff };
+export {
+  buildLichessAuthHeaders,
+  computeSharpnessAndCliff,
+  getLichessToken,
+  isLichessAuthError,
+  LichessAuthError,
+  LICHESS_OAUTH_CREATE_URL,
+  LICHESS_TOKEN_STORAGE_KEY,
+  setLichessToken,
+};
 
 /* -------------------------------------------------------------------------- */
 /* Constants & Explorer API shapes                                            */
@@ -156,6 +175,10 @@ export interface LichessExplorerQueueOptions {
   baseUrl?: string;
   /** Maximum retries on HTTP 429 before throwing. Defaults to `3`. */
   maxRetries?: number;
+  /** Explicit Lichess API token or getter (falls back to `localStorage['venomrep_lichess_token']` / `VITE_LICHESS_TOKEN`). */
+  token?: string | (() => string | undefined);
+  /** Optional Storage override for reading `venomrep_lichess_token`. */
+  storage?: Pick<Storage, 'getItem'> | null;
 }
 
 export interface ExplorerQueryParams {
@@ -167,6 +190,8 @@ export interface ExplorerQueryParams {
   topGames?: number;
   recentGames?: number;
   signal?: AbortSignal;
+  /** Optional per-request Lichess API token override. */
+  token?: string;
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -237,6 +262,8 @@ export class LichessExplorerQueue {
   private readonly backoffMs: number;
   private readonly baseUrl: string;
   private readonly maxRetries: number;
+  private readonly tokenOrGetter?: string | (() => string | undefined);
+  private readonly storage?: Pick<Storage, 'getItem'> | null;
 
   private tail: Promise<unknown> = Promise.resolve();
   private activeCount = 0;
@@ -249,6 +276,8 @@ export class LichessExplorerQueue {
     this.backoffMs = options.backoffMs ?? DEFAULT_RATE_LIMIT_BACKOFF_MS;
     this.baseUrl = options.baseUrl ?? LICHESS_EXPLORER_URL;
     this.maxRetries = options.maxRetries ?? 3;
+    this.tokenOrGetter = options.token;
+    this.storage = options.storage;
   }
 
   /** Number of currently active in-flight network tasks (0 or 1). */
@@ -291,9 +320,18 @@ export class LichessExplorerQueue {
             throw params.signal.reason ?? new DOMException('Aborted', 'AbortError');
           }
 
+          const explicitToken =
+            params.token ??
+            (typeof this.tokenOrGetter === 'function'
+              ? this.tokenOrGetter()
+              : this.tokenOrGetter);
+          const headers = buildLichessAuthHeaders(explicitToken, this.storage, {
+            Accept: 'application/json',
+          });
+
           const response = await this.fetchFn(url, {
             method: 'GET',
-            headers: { Accept: 'application/json' },
+            headers,
             signal: params.signal,
           });
 
@@ -304,6 +342,12 @@ export class LichessExplorerQueue {
             }
             await this.sleepFn(this.backoffMs, params.signal);
             continue;
+          }
+
+          if (response.status === 401) {
+            throw new LichessAuthError(
+              'Lichess Explorer HTTP 401: personal API token is missing or invalid.',
+            );
           }
 
           if (!response.ok) {
@@ -597,6 +641,10 @@ export interface AutoBuildBranchOptions {
   personalBook?: PersonalBook;
   /** Custom Lichess Explorer request queue (defaults to `defaultExplorerQueue`). */
   queue?: LichessExplorerQueue;
+  /** Fall back to local Stockfish MultiPV 3 + PersonalBook if Explorer returns HTTP 401 (default true). */
+  fallbackOnAuthError?: boolean;
+  /** Invoked once if HTTP 401 triggers Stockfish + PersonalBook fallback. */
+  onAuthFallback?: () => void;
   /** AbortSignal to cancel in-flight crawling. */
   signal?: AbortSignal;
   /** Progress callback invoked with the current node count as the DAG grows. */
@@ -611,6 +659,8 @@ export interface AutoBuildBranchResult {
   nodes: Record<NormalizedFen, RepertoireNode>;
   /** Top 3 ranked candidate edges at the branch's first user node (for interactive Cyborg selection). */
   topCandidates: RepertoireEdge[];
+  /** True when Lichess returned HTTP 401 and local Stockfish + PersonalBook fallback was used. */
+  usedFallback?: boolean;
 }
 
 export interface BuildRepertoireOptions {
@@ -871,6 +921,34 @@ export async function autoBuildRepertoireBranch(
 
   let topCandidates: RepertoireEdge[] = [];
   let capturedTopCandidates = false;
+  let authFallbackActive = false;
+  let usedFallback = false;
+
+  const fetchPositionExplorer = async (fen: NormalizedFen): Promise<LichessExplorerResponse> => {
+    if (!authFallbackActive) {
+      try {
+        return await queue.enqueue({
+          fen,
+          ratings: opts.config.ratings,
+          speeds: opts.config.speeds,
+          signal: opts.signal,
+        });
+      } catch (err) {
+        if (isLichessAuthError(err) && opts.fallbackOnAuthError !== false) {
+          authFallbackActive = true;
+          usedFallback = true;
+          opts.onAuthFallback?.();
+        } else {
+          throw err;
+        }
+      }
+    }
+    return synthesizeFallbackExplorerResponse({
+      fen,
+      personalBook: opts.personalBook,
+      signal: opts.signal,
+    });
+  };
 
   // Track max remaining plies visited per normalized FEN to avoid redundant work on transpositions.
   const visitedRemainingPlies = new Map<NormalizedFen, number>();
@@ -889,12 +967,7 @@ export async function autoBuildRepertoireBranch(
     visitedRemainingPlies.set(fen, remaining);
 
     const node = ensureNode(fen);
-    const response = await queue.enqueue({
-      fen,
-      ratings: opts.config.ratings,
-      speeds: opts.config.speeds,
-      signal: opts.signal,
-    });
+    const response = await fetchPositionExplorer(fen);
 
     if (node.turn === color) {
       const ranked = await rankUserNodeCandidates(
@@ -973,6 +1046,7 @@ export async function autoBuildRepertoireBranch(
     rootFen,
     nodes,
     topCandidates,
+    ...(usedFallback ? { usedFallback: true } : {}),
   };
 }
 

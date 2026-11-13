@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Rating, fsrs } from 'ts-fsrs';
 import { gradeAttempt } from '../core/drillEngine';
 import { compilePgnToRepertoire } from '../core/pgnCompiler';
+import { LICHESS_TOKEN_STORAGE_KEY, setLichessToken } from '../core/lichessToken';
 import type { PersonalBook, Repertoire, SyncPayload } from '../core/types';
 import { STANDARD_START_FEN, normalizeFen } from '../core/pgnCompiler';
 import {
@@ -20,6 +21,7 @@ import {
   getRepertoireById,
   importBackupJson,
   putCachedExplorerEntry,
+  resetSeedRepertoires,
   savePersonalBook,
   saveRepertoire,
   syncWithServer,
@@ -160,6 +162,25 @@ describe('Dexie persistence, seed loading, backup, and syncClient', () => {
     const result = await ensureSeedRepertoiresLoaded();
     expect(result).toHaveLength(1);
     expect(result[0]!.id).toBe('existing-custom');
+  });
+
+  it('upgrades outdated Smith-Morra seed automatically and resets all 4 seeds via resetSeedRepertoires', async () => {
+    const outdatedSm = compilePgnToRepertoire('1. e4 c5 2. d4 *', 'Smith-Morra Gambit', 'w', {
+      id: 'seed-smith-morra-gambit',
+    });
+    await saveRepertoire(outdatedSm);
+    const custom = compilePgnToRepertoire('1. d4 d5 *', 'Custom Queen', 'w', { id: 'custom-rep' });
+    await saveRepertoire(custom);
+
+    const upgraded = await ensureSeedRepertoiresLoaded();
+    const smAfterUpgrade = upgraded.find((r) => r.id === 'seed-smith-morra-gambit')!;
+    expect(
+      Object.values(smAfterUpgrade.nodes).some((n) => n.edges.some((e) => e.san === 'Qh2#')),
+    ).toBe(true);
+
+    const afterReset = await resetSeedRepertoires();
+    expect(afterReset.some((r) => r.id === 'custom-rep')).toBe(true);
+    expect(afterReset.filter((r) => r.id.startsWith('seed-'))).toHaveLength(4);
   });
 
   it('round-trips repertoires through exportBackupJson and importBackupJson', async () => {
@@ -363,5 +384,30 @@ describe('Dexie persistence, seed loading, backup, and syncClient', () => {
     const persisted = await getPersonalBook('chesscom:hikaru:w');
     expect(persisted?.totalGamesIndexed).toBe(410);
     expect(persisted?.sealedArchiveMonths).toEqual(['2025/01', '2025/02', '2025/03']);
+  });
+
+  it('syncs lichessToken bidirectionally between localStorage and backend', async () => {
+    setLichessToken('lip_local_token');
+    try {
+      const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const sent = JSON.parse(String(init?.body)) as SyncPayload;
+        expect(sent.lichessToken).toBe('lip_local_token');
+        const responsePayload: SyncPayload = {
+          repertoires: [],
+          syncedAt: 1_900_000_000_000,
+          lichessToken: 'lip_server_synced_token',
+        };
+        return new Response(JSON.stringify(responsePayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+      const merged = await syncWithServer('http://localhost:8000', { fetchFn: fetchMock });
+      expect(merged.lichessToken).toBe('lip_server_synced_token');
+      expect(localStorage.getItem(LICHESS_TOKEN_STORAGE_KEY)).toBe('lip_server_synced_token');
+    } finally {
+      setLichessToken('');
+    }
   });
 });

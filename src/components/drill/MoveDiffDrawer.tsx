@@ -57,8 +57,8 @@ export function MoveDiffDrawer({ open, onClose, fen, loading, error, diff }: Mov
         // desktop: right-hand drawer
         'lg:inset-x-auto lg:bottom-0 lg:right-0 lg:top-0 lg:max-h-none lg:w-96 lg:rounded-none',
         open
-          ? 'translate-y-0 lg:translate-x-0'
-          : 'pointer-events-none translate-y-[120%] lg:translate-x-full lg:translate-y-0',
+          ? 'visible translate-y-0 lg:translate-x-0'
+          : 'invisible pointer-events-none translate-y-[120%] lg:translate-x-full lg:translate-y-0',
       )}
     >
       <header className="sticky top-0 flex items-center justify-between border-b border-white/10 bg-neutral-900 px-4 py-3">

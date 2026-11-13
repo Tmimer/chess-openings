@@ -37,6 +37,12 @@ import {
   type LichessExplorerMove,
   type LichessExplorerResponse,
 } from '../../core/lichessAutoBuilder';
+import { synthesizeFallbackExplorerResponse } from '../../core/explorerFallback';
+import {
+  getLichessToken,
+  isLichessAuthError,
+  LICHESS_TOKEN_CHANGE_EVENT,
+} from '../../core/lichessToken';
 import { STANDARD_START_FEN, normalizeFen } from '../../core/pgnCompiler';
 import {
   createEmptyPersonalBook,
@@ -59,6 +65,7 @@ import type {
   VenomConfig,
 } from '../../core/types';
 import { VenomRepDB, db, getAllPersonalBooks, getPersonalBook, savePersonalBook } from '../../db';
+import { LichessTokenConfig } from '../shared/LichessTokenConfig';
 
 export type TimeControlOption = 'bullet' | 'blitz' | 'rapid';
 export type TaskFilter = 'all' | RepertoireInsightTask['type'];
@@ -362,6 +369,9 @@ export function PersonalBookStudio({
     fen: NormalizedFen | null;
     resp: LichessExplorerResponse | null;
   }>({ fen: null, resp: null });
+  const [explorerAuthFallback, setExplorerAuthFallback] = useState<boolean>(false);
+  const [hasLichessToken, setHasLichessToken] = useState<boolean>(() => Boolean(getLichessToken()));
+  const [tokenVersion, setTokenVersion] = useState<number>(0);
 
   const explorerLoading = explorerState.fen !== explorerFen;
   const explorerResp = explorerState.fen === explorerFen ? explorerState.resp : null;
@@ -370,6 +380,24 @@ export function PersonalBookStudio({
     () => stockfishBridge ?? getDefaultStockfishBridge(),
     [stockfishBridge],
   );
+
+  useEffect(() => {
+    const syncTokenState = () => {
+      const configured = Boolean(getLichessToken());
+      setHasLichessToken(configured);
+      if (configured) {
+        setExplorerAuthFallback(false);
+      }
+      setTokenVersion((v) => v + 1);
+    };
+    if (typeof globalThis.addEventListener === 'function') {
+      globalThis.addEventListener(LICHESS_TOKEN_CHANGE_EVENT, syncTokenState);
+      return () => {
+        globalThis.removeEventListener(LICHESS_TOKEN_CHANGE_EVENT, syncTokenState);
+      };
+    }
+    return undefined;
+  }, []);
 
   // Restore last synced accounts cleanly on mount.
   useEffect(() => {
@@ -390,15 +418,33 @@ export function PersonalBookStudio({
   const runTaskScan = useCallback(
     async (bookToScan: PersonalBook) => {
       setScanningTasks(true);
+      let scanFallbackActive = false;
       try {
         const found = await scanTasksFn(
           bookToScan,
-          async (fen: NormalizedFen) =>
-            explorerQueue.enqueue({
+          async (fen: NormalizedFen) => {
+            if (!scanFallbackActive) {
+              try {
+                return await explorerQueue.enqueue({
+                  fen,
+                  ratings: [2000, 2200],
+                  speeds: selectedSpeeds,
+                });
+              } catch (err) {
+                if (isLichessAuthError(err)) {
+                  scanFallbackActive = true;
+                  setExplorerAuthFallback(true);
+                } else {
+                  throw err;
+                }
+              }
+            }
+            return synthesizeFallbackExplorerResponse({
               fen,
-              ratings: [2000, 2200],
-              speeds: selectedSpeeds,
-            }),
+              personalBook: bookToScan,
+              stockfishBridge: effectiveBridge,
+            });
+          },
           async (fen: NormalizedFen | string) => {
             const result = await effectiveBridge.evaluatePosition(toFullFen(String(fen)), {
               depth: 8,
@@ -415,6 +461,13 @@ export function PersonalBookStudio({
             };
           },
           venomConfig,
+          {
+            fallbackOnAuthError: true,
+            onAuthFallback: () => {
+              scanFallbackActive = true;
+              setExplorerAuthFallback(true);
+            },
+          },
         );
         setTasks(found);
       } catch (err) {
@@ -457,7 +510,7 @@ export function PersonalBookStudio({
     };
   }, [chessComUsername, lichessUsername, color, database]);
 
-  // Fetch Lichess 2000-2200 stats whenever Explorer FEN or speed filter changes.
+  // Fetch Lichess 2000-2200 stats whenever Explorer FEN, speed filter, or API token changes.
   useEffect(() => {
     let cancelled = false;
     void explorerQueue
@@ -471,7 +524,24 @@ export function PersonalBookStudio({
           setExplorerState({ fen: explorerFen, resp: res });
         }
       })
-      .catch(() => {
+      .catch(async (err) => {
+        if (cancelled) return;
+        if (isLichessAuthError(err)) {
+          setExplorerAuthFallback(true);
+          try {
+            const fallbackRes = await synthesizeFallbackExplorerResponse({
+              fen: explorerFen,
+              personalBook,
+              stockfishBridge: effectiveBridge,
+            });
+            if (!cancelled) {
+              setExplorerState({ fen: explorerFen, resp: fallbackRes });
+            }
+            return;
+          } catch {
+            // Fall through to null explorer state below
+          }
+        }
         if (!cancelled) {
           setExplorerState({ fen: explorerFen, resp: null });
         }
@@ -479,7 +549,7 @@ export function PersonalBookStudio({
     return () => {
       cancelled = true;
     };
-  }, [explorerFen, explorerQueue, selectedSpeeds]);
+  }, [effectiveBridge, explorerFen, explorerQueue, personalBook, selectedSpeeds, tokenVersion]);
 
   const toggleSpeed = (speed: TimeControlOption) => {
     setSelectedSpeeds((prev) => {
@@ -1102,6 +1172,21 @@ export function PersonalBookStudio({
             <span>{streamError}</span>
           </div>
         )}
+
+        {(!hasLichessToken || explorerAuthFallback) && (
+          <LichessTokenConfig
+            compact
+            className="mt-3"
+            authErrorOccurred={explorerAuthFallback}
+            fallbackActive={explorerAuthFallback}
+            onTokenSaved={(tok) => {
+              if (tok) {
+                setExplorerAuthFallback(false);
+                setTokenVersion((v) => v + 1);
+              }
+            }}
+          />
+        )}
       </section>
 
       {/* 2. Main Split Workspace: Board + Personal Explorer | Task-Based Venom Queue */}
@@ -1252,7 +1337,9 @@ export function PersonalBookStudio({
                       <th className="py-2 pr-2">Move</th>
                       <th className="py-2 pr-2">Your Games</th>
                       <th className="min-w-[120px] py-2 pr-2">Your W / D / L</th>
-                      <th className="min-w-[115px] py-2 pr-2">Lichess 2000–2200</th>
+                      <th className="min-w-[115px] py-2 pr-2">
+                        {explorerAuthFallback ? 'Stockfish + Personal Fallback' : 'Lichess 2000–2200'}
+                      </th>
                       <th className="py-2 text-right">Venom</th>
                     </tr>
                   </thead>

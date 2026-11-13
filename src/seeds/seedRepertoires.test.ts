@@ -139,51 +139,69 @@ describe('seedRepertoires', () => {
     }
   });
 
-  it('covers required lines and transpositions in Smith-Morra Gambit (White)', () => {
+  it('covers required Esserman theory lines and transpositions in Smith-Morra Gambit (White)', () => {
     const sm = seeds[0]!;
-    // Mainline Scheveningen setup + transposition
+
+    // 1. Scheveningen Setup: 4...Nc6 5.Nf3 d6 6.Bc4 e6 7.O-O Nf6 8.Qe2 Be7 9.Rd1 e5 10.Be3 O-O 11.Rac1
+    // plus 5...e6 6.Bc4 d6 transposition
     const mainSchev = walkLine(sm, [
       'e4', 'c5', 'd4', 'cxd4', 'c3', 'dxc3', 'Nxc3',
-      'Nc6', 'Nf3', 'e6', 'Bc4', 'd6', 'O-O', 'Nf6', 'Qe2', 'Be7', 'Rd1',
+      'Nc6', 'Nf3', 'd6', 'Bc4', 'e6', 'O-O', 'Nf6', 'Qe2', 'Be7', 'Rd1', 'e5', 'Be3', 'O-O', 'Rac1',
     ]);
-    const altOrderSchev = walkLine(sm, [
+    const altOrderBeforeO_O = walkLine(sm, [
       'e4', 'c5', 'd4', 'cxd4', 'c3', 'dxc3', 'Nxc3',
-      'Nc6', 'Nf3', 'd6', 'Bc4', 'e6', 'O-O', 'Nf6', 'Qe2', 'Be7', 'Rd1',
+      'Nc6', 'Nf3', 'e6', 'Bc4', 'd6', 'O-O', 'Nf6', 'Qe2', 'Be7',
     ]);
-    expect(mainSchev).toBe(altOrderSchev);
+    const mainBeforeO_O = walkLine(sm, [
+      'e4', 'c5', 'd4', 'cxd4', 'c3', 'dxc3', 'Nxc3',
+      'Nc6', 'Nf3', 'd6', 'Bc4', 'e6', 'O-O', 'Nf6', 'Qe2', 'Be7',
+    ]);
+    expect(mainBeforeO_O).toBe(altOrderBeforeO_O);
+    expect(sm.nodes[mainSchev]).toBeDefined();
 
-    // Siberian Trap ...Ng4 & ...Qa5 refutation notes
-    const siberianNodeFen = walkLine(sm, [
+    // 2. Siberian Trap warning (8.Qe2 Ng4! 9.h3 Nd4 10.Nxd4 Qh2#) & prophylactic antidote (8.h3! a6 9.Qe2 Be7 10.Rd1 d6 11.Be3)
+    walkLine(sm, [
+      'e4', 'c5', 'd4', 'cxd4', 'c3', 'dxc3', 'Nxc3',
+      'Nc6', 'Nf3', 'e6', 'Bc4', 'Qc7', 'O-O', 'Nf6', 'h3', 'a6', 'Qe2', 'Be7', 'Rd1', 'd6', 'Be3',
+    ]);
+    const qe2Fen = walkLine(sm, [
       'e4', 'c5', 'd4', 'cxd4', 'c3', 'dxc3', 'Nxc3',
       'Nc6', 'Nf3', 'e6', 'Bc4', 'Qc7', 'O-O', 'Nf6', 'Qe2',
     ]);
-    const siberianNode = sm.nodes[siberianNodeFen]!;
-    const ng4Edge = siberianNode.edges.find((e) => e.san === 'Ng4')!;
-    const qa5Edge = siberianNode.edges.find((e) => e.san === 'Qa5')!;
+    const ng4Edge = sm.nodes[qe2Fen]!.edges.find((e) => e.san === 'Ng4')!;
     expect(ng4Edge.comment).toContain('Siberian Trap');
-    expect(qa5Edge).toBeDefined();
-
-    const nb5Fen = walkLine(sm, [
+    const trapMateFen = walkLine(sm, [
       'e4', 'c5', 'd4', 'cxd4', 'c3', 'dxc3', 'Nxc3',
-      'Nc6', 'Nf3', 'e6', 'Bc4', 'Qc7', 'O-O', 'Nf6', 'Qe2', 'Ng4', 'Nb5',
+      'Nc6', 'Nf3', 'e6', 'Bc4', 'Qc7', 'O-O', 'Nf6', 'Qe2', 'Ng4', 'h3', 'Nd4', 'Nxd4', 'Qh2#',
     ]);
-    expect(sm.nodes[nb5Fen]).toBeDefined();
+    expect(sm.nodes[trapMateFen]).toBeDefined();
 
-    // Finegold Defense + transposition
-    const finegoldA = walkLine(sm, [
+    // 3. Pin Defense (...Bg4?) Punishment: 6...Bg4 7.Bxf7+ Kxf7 8.Ng5+ Ke8 9.Qxg4 Nf6 10.Qe6
+    const pinPunishFen = walkLine(sm, [
       'e4', 'c5', 'd4', 'cxd4', 'c3', 'dxc3', 'Nxc3',
-      'e6', 'Nf3', 'd6', 'Bc4', 'a6', 'O-O', 'Be7', 'Qe2', 'Nf6', 'e5',
+      'Nc6', 'Nf3', 'd6', 'Bc4', 'Bg4', 'Bxf7+', 'Kxf7', 'Ng5+', 'Ke8', 'Qxg4', 'Nf6', 'Qe6',
     ]);
-    const finegoldB = walkLine(sm, [
-      'e4', 'c5', 'd4', 'cxd4', 'c3', 'dxc3', 'Nxc3',
-      'd6', 'Nf3', 'e6', 'Bc4', 'a6', 'O-O', 'Be7', 'Qe2', 'Nf6', 'e5',
-    ]);
-    expect(finegoldA).toBe(finegoldB);
+    expect(sm.nodes[pinPunishFen]).toBeDefined();
 
-    // Alapin transposition 3...Nf6 4.e5 Nd5
-    const alapinFen = walkLine(sm, ['e4', 'c5', 'd4', 'cxd4', 'c3', 'Nf6', 'e5', 'Nd5', 'cxd4', 'Nc6', 'Nf3', 'd6']);
-    const alapinAlt = walkLine(sm, ['e4', 'c5', 'd4', 'cxd4', 'c3', 'Nf6', 'e5', 'Nd5', 'cxd4', 'd6', 'Nf3', 'Nc6']);
-    expect(alapinFen).toBe(alapinAlt);
+    // 4. Taylor / Finegold Defense: 4...e6 5.Nf3 d6 6.Bc4 Nf6 7.O-O Be7 8.Qe2 a6 9.Rd1 Qc7 10.Bf4 (+ 6...a6 transposition)
+    const taylorA = walkLine(sm, [
+      'e4', 'c5', 'd4', 'cxd4', 'c3', 'dxc3', 'Nxc3',
+      'e6', 'Nf3', 'd6', 'Bc4', 'Nf6', 'O-O', 'Be7', 'Qe2', 'a6', 'Rd1', 'Qc7', 'Bf4',
+    ]);
+    const taylorB = walkLine(sm, [
+      'e4', 'c5', 'd4', 'cxd4', 'c3', 'dxc3', 'Nxc3',
+      'e6', 'Nf3', 'd6', 'Bc4', 'a6', 'O-O', 'Nf6', 'Qe2', 'Be7', 'Rd1', 'Qc7', 'Bf4',
+    ]);
+    expect(taylorA).toBe(taylorB);
+
+    // 5. Alapin Transposition: 3...Nf6 4.e5 Nd5 5.Nf3 Nc6 6.Bc4 Nb6 7.Bb3 d5 8.exd6 Qxd6 9.O-O (+ 5...d6 transposition)
+    const alapinA = walkLine(sm, [
+      'e4', 'c5', 'd4', 'cxd4', 'c3', 'Nf6', 'e5', 'Nd5', 'Nf3', 'Nc6', 'Bc4', 'Nb6', 'Bb3', 'd5', 'exd6', 'Qxd6', 'O-O',
+    ]);
+    const alapinB = walkLine(sm, [
+      'e4', 'c5', 'd4', 'cxd4', 'c3', 'Nf6', 'e5', 'Nd5', 'Nf3', 'd6', 'Bc4', 'Nb6', 'Bb3', 'Nc6', 'exd6', 'Qxd6', 'O-O',
+    ]);
+    expect(alapinA).toBe(alapinB);
   });
 
   it('covers required lines and transpositions in Scotch Gambit (White)', () => {

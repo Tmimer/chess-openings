@@ -88,7 +88,7 @@ function evaluateBoardStatic(chess: Chess): number {
 }
 
 /** Compute a simple greedy/tactical continuation line up to `plies` half-moves. */
-function buildContinuationPv(startFen: string, firstMove: Move, plies = 4): { scoreCp: number; pv: string[] } {
+function buildContinuationPv(startFen: string, firstMove: Move, plies = 6): { scoreCp: number; pv: string[] } {
   const chess = new Chess(startFen);
   const rootTurn = chess.turn();
   chess.move(firstMove);
@@ -204,7 +204,7 @@ export function createStockfishWorkerEngine(
     }
 
     const scoredLines = legalMoves
-      .map((m) => buildContinuationPv(currentFen, m, 4))
+      .map((m) => buildContinuationPv(currentFen, m, 6))
       .sort((a, b) => b.scoreCp - a.scoreCp);
 
     lastBestMove = scoredLines[0]?.pv[0] ?? '0000';

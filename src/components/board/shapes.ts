@@ -49,14 +49,26 @@ export interface ShapeInputs {
   bookMoveUci?: string | null;
   /** Red arrow: opponent's immediate PV[0] refutation of the user's mistake. */
   refutationMoveUci?: string | null;
+  /** Live Stockfish MultiPV arrows: PV[1] in blue, PV[2]/PV[3] in faint slate ('paleGrey'). */
+  enginePvMovesUci?: readonly (string | undefined)[];
 }
 
-/** All autoShapes for the board, de-duplicated by geometry+brush. Order: circles, annotation arrows, book, refutation. */
-export function buildAutoShapes({ annotation, bookMoveUci, refutationMoveUci }: ShapeInputs): DrawShape[] {
+/** All autoShapes for the board, de-duplicated by geometry+brush. Order: circles, annotation arrows, book, refutation, engine MultiPV. */
+export function buildAutoShapes({
+  annotation,
+  bookMoveUci,
+  refutationMoveUci,
+  enginePvMovesUci,
+}: ShapeInputs): DrawShape[] {
+  const pvArrows = (enginePvMovesUci ?? [])
+    .slice(0, 3)
+    .map((uci, idx) => uciToArrow(uci, idx === 0 ? 'blue' : 'paleGrey'));
+
   const shapes = [
     ...annotationToShapes(annotation),
     uciToArrow(bookMoveUci, 'green'),
     uciToArrow(refutationMoveUci, 'red'),
+    ...pvArrows,
   ].filter((s): s is DrawShape => s !== null);
   const seen = new Set<string>();
   return shapes.filter((s) => {

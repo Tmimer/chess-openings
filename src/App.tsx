@@ -22,6 +22,7 @@ import {
 import { DrillArena } from './components/drill';
 import { AutoBuilderModal } from './components/builder';
 import { PersonalBookStudio } from './components/personal';
+import { LichessTokenConfig } from './components/shared/LichessTokenConfig';
 import { VariationTree } from './components/tree';
 import { dueNodes } from './core/drillEngine';
 import type {
@@ -38,6 +39,7 @@ import {
   getAllPersonalBooks,
   getLastSyncedAt,
   importBackupJson,
+  resetSeedRepertoires,
   saveRepertoire,
   syncWithServer,
 } from './db';
@@ -233,6 +235,19 @@ export default function App() {
     setWorkspaceView('drill');
   }, []);
 
+  const handleResetSeedRepertoires = useCallback(async () => {
+    try {
+      const updated = await resetSeedRepertoires(db);
+      setRepertoires(updated);
+      setCustomDrillNodes(undefined);
+      setSelectedTreeFen(undefined);
+      setDrillSessionKey((k) => k + 1);
+      setBackupStatus('Reset starter seed repertoires to latest theory.');
+    } catch (err) {
+      setBackupStatus(err instanceof Error ? err.message : 'Failed to reset seed repertoires');
+    }
+  }, []);
+
   /* ------------------------------- Sync & Backup ------------------------------ */
 
   const handleApiUrlChange = (nextUrl: string) => {
@@ -379,7 +394,7 @@ export default function App() {
             <div
               role="tablist"
               aria-label="Primary workspace tabs"
-              className="inline-flex items-center rounded-lg bg-neutral-950 p-0.5 ring-1 ring-white/10"
+              className="hidden items-center rounded-lg bg-neutral-950 p-0.5 ring-1 ring-white/10 lg:inline-flex"
             >
               <button
                 type="button"
@@ -436,7 +451,7 @@ export default function App() {
               type="button"
               data-testid="tree-view-btn"
               onClick={openTreeAndPgn}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-white/5 px-2.5 py-1.5 text-xs font-medium text-neutral-200 ring-1 ring-white/10 transition hover:bg-white/10"
+              className="hidden items-center gap-1.5 rounded-lg bg-white/5 px-2.5 py-1.5 text-xs font-medium text-neutral-200 ring-1 ring-white/10 transition hover:bg-white/10 lg:inline-flex"
             >
               <FileText className="h-3.5 w-3.5 text-violet-300" aria-hidden="true" />
               <span className="hidden sm:inline">Variation Tree &amp; PGN</span>
@@ -559,7 +574,7 @@ export default function App() {
             )}
           </div>
 
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             {/* FastAPI Endpoint Config */}
             <div className="space-y-2 rounded-xl bg-neutral-950 p-3.5 ring-1 ring-white/10">
               <label className="block text-xs font-medium text-neutral-300">
@@ -588,11 +603,23 @@ export default function App() {
               </div>
             </div>
 
+            {/* Lichess API Token Config */}
+            <LichessTokenConfig />
+
             {/* Offline JSON Backup Export / Import */}
             <div className="space-y-2 rounded-xl bg-neutral-950 p-3.5 ring-1 ring-white/10">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-medium text-neutral-300">JSON Backup Export / Restore</span>
                 <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="reset-seed-repertoires-btn"
+                    onClick={() => void handleResetSeedRepertoires()}
+                    className="inline-flex items-center gap-1 rounded-md bg-amber-600/25 px-2.5 py-1 text-xs font-medium text-amber-100 ring-1 ring-amber-400/40 hover:bg-amber-600/35"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Reset Seed Repertoires
+                  </button>
                   <button
                     type="button"
                     onClick={() => void handleExportBackup()}
@@ -638,7 +665,7 @@ export default function App() {
       )}
 
       {/* Main Split-Pane Workspace (Desktop: DrillArena | VariationTree or PersonalBookStudio, Mobile: Tabbed) */}
-      <main className="mx-auto flex max-w-[1600px] flex-col gap-4 pb-28 lg:flex-row lg:items-start lg:gap-6 lg:px-6 lg:py-4 lg:pb-8">
+      <main className="mx-auto flex max-w-[1600px] flex-col gap-4 pb-32 lg:flex-row lg:items-start lg:gap-4 lg:px-5 lg:py-4 lg:pb-8">
         {workspaceView === 'personal' || mobileTab === 'personal' ? (
           <div className="min-w-0 flex-1">
             <PersonalBookStudio
@@ -660,6 +687,7 @@ export default function App() {
                 repertoire={activeRepertoire}
                 nodes={customDrillNodes}
                 onCardUpdate={handleCardUpdate}
+                onBoardFenChange={setSelectedTreeFen}
               />
             </div>
 
@@ -667,7 +695,7 @@ export default function App() {
             <aside
               aria-label="Repertoire Tree Sidebar"
               className={clsx(
-                'w-full px-3 lg:w-[440px] lg:shrink-0 lg:px-0 xl:w-[500px]',
+                'w-full px-3 lg:w-[370px] lg:shrink-0 lg:px-0 xl:w-[410px]',
                 mobileTab === 'tree' ? 'block pt-3' : 'hidden',
                 treeSidebarOpen ? 'lg:block' : 'lg:hidden',
               )}

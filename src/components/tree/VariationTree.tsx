@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { clsx } from 'clsx';
 import {
   ChevronDown,
@@ -6,7 +6,9 @@ import {
   Copy,
   Download,
   FileText,
+  GitBranch,
   GitMerge,
+  ListTree,
   MessageSquarePlus,
   Play,
   Plus,
@@ -28,25 +30,33 @@ import type {
 } from '../../core/types';
 import {
   BRUSH_OPTIONS,
+  buildContextLookahead,
+  buildStudyTablePairs,
   buildTreeModel,
   collectSubtreeTrainableNodes,
+  findTranspositionRows,
   formatAnnotationsToTags,
   getFsrsStatus,
   LETTER_BY_BRUSH,
   mergeImportedIntoRepertoire,
+  NAG_SUFFIX,
   summarizeFsrsCounts,
   updateRepertoireEdgeAnnotation,
 } from './treeUtils';
-import type { FsrsStatusInfo, TreeRow } from './treeUtils';
+import type { FsrsStatusInfo, StudySidelineBlock, TreeRow } from './treeUtils';
 
 /* -------------------------------------------------------------------------- */
 /* Props                                                                      */
 /* -------------------------------------------------------------------------- */
 
+export type VariationTreeViewMode = 'context' | 'study';
+
 export interface VariationTreeProps {
   repertoire: Repertoire;
-  /** Currently focused/selected normalized FEN. */
+  /** Currently focused/selected normalized FEN (tracks board during drills). */
   selectedFen?: NormalizedFen;
+  /** Default view mode (`'context'` Active Branch during drills, or `'study'` Compact Study Notation). */
+  defaultViewMode?: VariationTreeViewMode;
   /** Called when the user clicks/focuses any node in the tree. */
   onSelectNode?: (fen: NormalizedFen, edge?: RepertoireEdge, parentFen?: NormalizedFen) => void;
   /** Called when the user starts a drill from a node's subtree. */
@@ -62,12 +72,14 @@ export interface VariationTreeProps {
 /* Subcomponents                                                              */
 /* -------------------------------------------------------------------------- */
 
-function FsrsBadges({ status }: { status: FsrsStatusInfo }) {
+function FsrsBadges({ status, compact = false }: { status: FsrsStatusInfo; compact?: boolean }) {
+  const pad = compact ? 'px-1 py-0.5 text-[9px]' : 'px-1.5 py-0.5 text-[10px]';
   return (
     <span className="inline-flex flex-wrap items-center gap-1" data-testid="fsrs-badges">
       <span
         className={clsx(
-          'rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ring-1',
+          'rounded font-semibold uppercase tracking-wide ring-1',
+          pad,
           status.label === 'New' && 'bg-sky-500/15 text-sky-200 ring-sky-400/40',
           status.label === 'Learning' && 'bg-amber-500/15 text-amber-200 ring-amber-400/40',
           status.label === 'Review' && 'bg-emerald-500/15 text-emerald-200 ring-emerald-400/40',
@@ -76,17 +88,17 @@ function FsrsBadges({ status }: { status: FsrsStatusInfo }) {
         {status.label}
       </span>
       {status.isDue && (
-        <span className="rounded bg-red-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-red-200 ring-1 ring-red-400/40">
+        <span className={clsx('rounded bg-red-500/20 font-semibold uppercase tracking-wide text-red-200 ring-1 ring-red-400/40', pad)}>
           Due
         </span>
       )}
       {status.isLapsed && (
-        <span className="rounded bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-orange-200 ring-1 ring-orange-400/40">
+        <span className={clsx('rounded bg-orange-500/20 font-semibold uppercase tracking-wide text-orange-200 ring-1 ring-orange-400/40', pad)}>
           Lapsed{status.lapses > 0 ? ` (${status.lapses})` : ''}
         </span>
       )}
       <span
-        className="rounded bg-white/5 px-1.5 py-0.5 font-mono text-[10px] text-neutral-300 ring-1 ring-white/10"
+        className={clsx('rounded bg-white/5 font-mono text-neutral-300 ring-1 ring-white/10', pad)}
         title={`Stability: ${status.stabilityDays.toFixed(1)} days`}
       >
         {status.stabilityDays.toFixed(1)}d
@@ -146,7 +158,10 @@ function EdgeAnnotationEditor({ edge, onSave, onCancel }: EdgeEditorProps) {
     const nextCircles = previewAnnotations.circles.filter((_, i) => i !== index);
     setCsl(
       nextCircles
-        .map((c) => `${LETTER_BY_BRUSH[(c.brush as ArrowBrush) in LETTER_BY_BRUSH ? (c.brush as ArrowBrush) : 'green']}${c.square}`)
+        .map(
+          (c) =>
+            `${LETTER_BY_BRUSH[(c.brush as ArrowBrush) in LETTER_BY_BRUSH ? (c.brush as ArrowBrush) : 'green']}${c.square}`,
+        )
         .join(', '),
     );
   };
@@ -326,16 +341,33 @@ function EdgeAnnotationEditor({ edge, onSave, onCancel }: EdgeEditorProps) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Helpers                                                                    */
+/* -------------------------------------------------------------------------- */
+
+const COLLAPSED_SIDELINE_PREVIEW_MOVES = 3;
+
+function formatShortSanWithNag(edge: RepertoireEdge): string {
+  const nags = edge.nags.map((n) => NAG_SUFFIX[n] ?? '').join('');
+  return `${edge.san}${nags}`;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Main Component                                                             */
 /* -------------------------------------------------------------------------- */
 
 /**
- * Collapsible DAG Variation Tree explorer with Transposition Badges, FSRS indicators,
- * subtree drill triggers, PGN Import/Export, and inline comment/[%cal]/[%csl] editing.
+ * Compact Lichess-style DAG Variation Tree explorer featuring:
+ *  - Mode A ("Active Branch / Context View", default during drills): breadcrumb path,
+ *    immediate candidate moves, and up to 3 plies of lookahead, following the active board.
+ *  - Mode B ("Compact Study Notation"): 2-column mainline table + collapsible inline
+ *    sidelines with `[+N moves]` toggles.
+ *  - Transposition badges, FSRS indicators, subtree drill triggers, PGN Import/Export,
+ *    and inline `[%cal]` / `[%csl]` / comment editor.
  */
 export function VariationTree({
   repertoire,
   selectedFen,
+  defaultViewMode = 'context',
   onSelectNode,
   onDrillSubtree,
   onRepertoireChange,
@@ -343,7 +375,9 @@ export function VariationTree({
   className,
 }: VariationTreeProps) {
   const [internalSelectedFen, setInternalSelectedFen] = useState<NormalizedFen>(repertoire.rootFen);
+  const [viewMode, setViewMode] = useState<VariationTreeViewMode>(defaultViewMode);
   const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set());
+  const [expandedSidelines, setExpandedSidelines] = useState<Set<string>>(() => new Set());
   const [editingEdge, setEditingEdge] = useState<{ repId: string; key: string } | null>(null);
 
   const [pgnOpen, setPgnOpen] = useState(false);
@@ -353,17 +387,36 @@ export function VariationTree({
   const [importError, setImportError] = useState<string | null>(null);
   const [copiedPgn, setCopiedPgn] = useState(false);
 
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
   const importName = importNameDraft?.repId === repertoire.id ? importNameDraft.value : repertoire.name;
   const importColor = importColorDraft?.repId === repertoire.id ? importColorDraft.value : repertoire.color;
   const editingEdgeKey = editingEdge?.repId === repertoire.id ? editingEdge.key : null;
 
-  const activeFen = selectedFen ?? internalSelectedFen;
+  const activeFen =
+    selectedFen && repertoire.nodes[selectedFen]
+      ? selectedFen
+      : repertoire.nodes[internalSelectedFen]
+        ? internalSelectedFen
+        : repertoire.rootFen;
   const nowDate = now();
 
-  const { rows, incomingCounts, collapsibleKeys } = useMemo(
+  const { rows, incomingCounts, collapsibleKeys: studyCollapsibleKeys } = useMemo(
     () => buildTreeModel(repertoire),
     [repertoire],
   );
+
+  const { breadcrumbs, candidates, collapsibleKeys: contextCollapsibleKeys } = useMemo(
+    () => buildContextLookahead(repertoire, activeFen, incomingCounts, 3),
+    [repertoire, activeFen, incomingCounts],
+  );
+
+  const rootBlackToMove = repertoire.rootFen.split(' ')[1] === 'b';
+  const studyPairs = useMemo(
+    () => buildStudyTablePairs(rows, rootBlackToMove),
+    [rows, rootBlackToMove],
+  );
+  const allTranspositions = useMemo(() => findTranspositionRows(rows), [rows]);
 
   const exportedPgn = useMemo(() => exportRepertoireToPgn(repertoire), [repertoire]);
   const fsrsSummary = useMemo(() => summarizeFsrsCounts(repertoire, nowDate), [repertoire, nowDate]);
@@ -375,6 +428,14 @@ export function VariationTree({
     () => collectSubtreeTrainableNodes(repertoire, repertoire.rootFen),
     [repertoire],
   );
+
+  // Auto-scroll active node into view inside the bounded panel
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const activeEl = container.querySelector<HTMLElement>('[data-active-node="true"]');
+    activeEl?.scrollIntoView?.({ block: 'nearest' });
+  }, [activeFen, viewMode]);
 
   const handleSelectPosition = (fen: NormalizedFen, edge?: RepertoireEdge, parentFen?: NormalizedFen) => {
     setInternalSelectedFen(fen);
@@ -395,8 +456,35 @@ export function VariationTree({
     });
   };
 
-  const handleExpandAll = () => setCollapsedKeys(new Set());
-  const handleCollapseAll = () => setCollapsedKeys(new Set(collapsibleKeys));
+  const toggleSidelineExpanded = (key: string) => {
+    setExpandedSidelines((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const allSidelineKeys = useMemo(() => {
+    const keys: string[] = [];
+    for (const pair of studyPairs) {
+      for (const s of pair.whiteSidelines) keys.push(s.key);
+      for (const s of pair.blackSidelines) keys.push(s.key);
+    }
+    return keys;
+  }, [studyPairs]);
+
+  const handleExpandAll = () => {
+    setCollapsedKeys(new Set());
+    setExpandedSidelines(new Set(allSidelineKeys));
+  };
+
+  const handleCollapseAll = () => {
+    const combined =
+      viewMode === 'context' ? contextCollapsibleKeys : studyCollapsibleKeys;
+    setCollapsedKeys(new Set(combined));
+    setExpandedSidelines(new Set());
+  };
 
   const handleCopyPgn = async () => {
     try {
@@ -434,6 +522,8 @@ export function VariationTree({
       const nextRep = mergeIntoCurrent ? mergeImportedIntoRepertoire(repertoire, compiled) : compiled;
       onRepertoireChange?.(nextRep);
       setImportPgn('');
+      // Switch to Compact Study Notation so all newly imported lines & annotations are immediately visible
+      setViewMode('study');
     } catch (err) {
       setImportError(err instanceof Error ? err.message : String(err));
     }
@@ -446,7 +536,9 @@ export function VariationTree({
     setImportError(null);
   };
 
-  const renderRow = (row: TreeRow, depth: number) => {
+  /* --------------------------- Mode A Renderer ---------------------------- */
+
+  const renderContextRow = (row: TreeRow, lookaheadDepth: number) => {
     const hasChildren = row.children.length > 0;
     const isExpanded = !collapsedKeys.has(row.key);
     const isSelected = activeFen === row.edge.nextFen;
@@ -464,15 +556,17 @@ export function VariationTree({
           aria-expanded={hasChildren ? isExpanded : undefined}
           aria-selected={isSelected}
           data-testid={`tree-node-${row.edge.uci}`}
+          data-active-node={isSelected ? 'true' : undefined}
           onClick={() => handleSelectPosition(row.edge.nextFen, row.edge, row.parentFen)}
           className={clsx(
-            'group rounded-xl border px-2.5 py-2 transition cursor-pointer',
+            'group cursor-pointer rounded-xl border px-2.5 transition',
+            lookaheadDepth === 0 ? 'py-2' : 'py-1.5',
             isSelected
               ? 'border-violet-400/70 bg-violet-500/15'
               : 'border-white/5 bg-neutral-900/60 hover:border-white/15 hover:bg-neutral-900',
           )}
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               {hasChildren ? (
                 <button
@@ -484,15 +578,16 @@ export function VariationTree({
                   aria-label={isExpanded ? `Collapse ${row.moveLabel}` : `Expand ${row.moveLabel}`}
                   className="rounded p-0.5 text-neutral-400 hover:bg-white/10 hover:text-white"
                 >
-                  {isExpanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+                  {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                 </button>
               ) : (
-                <span className="inline-block w-5" aria-hidden="true" />
+                <span className="inline-block w-4" aria-hidden="true" />
               )}
 
               <span
                 className={clsx(
-                  'font-mono text-sm font-semibold',
+                  'font-mono font-semibold',
+                  lookaheadDepth === 0 ? 'text-sm' : 'text-xs',
                   row.isMainLine ? 'text-white' : 'text-neutral-300',
                 )}
               >
@@ -515,13 +610,7 @@ export function VariationTree({
                 </span>
               )}
 
-              {row.isCycleRef && (
-                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-200">
-                  Cycle ↩
-                </span>
-              )}
-
-              {fsrs && <FsrsBadges status={fsrs} />}
+              {fsrs && <FsrsBadges status={fsrs} compact={lookaheadDepth > 0} />}
 
               {row.edge.venomScore !== undefined && (
                 <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-200">
@@ -550,10 +639,10 @@ export function VariationTree({
                   );
                 }}
                 aria-label={`Edit notes for ${row.edge.san}`}
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-neutral-300 hover:bg-white/10 hover:text-white"
+                className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] text-neutral-300 hover:bg-white/10 hover:text-white"
               >
                 <MessageSquarePlus className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Notes</span>
+                {lookaheadDepth === 0 && <span className="hidden sm:inline">Notes</span>}
               </button>
 
               {onDrillSubtree && subtreeTrainable.length > 0 && (
@@ -564,7 +653,7 @@ export function VariationTree({
                     handleDrill(row.edge.nextFen);
                   }}
                   aria-label={`Drill subtree from ${row.edge.san}`}
-                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600/20 px-2 py-1 text-xs font-medium text-emerald-200 ring-1 ring-emerald-400/30 hover:bg-emerald-600/35"
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600/20 px-2 py-1 text-[11px] font-medium text-emerald-200 ring-1 ring-emerald-400/30 hover:bg-emerald-600/35"
                 >
                   <Play className="h-3 w-3" />
                   <span>Drill</span>
@@ -574,13 +663,7 @@ export function VariationTree({
           </div>
 
           {row.edge.comment && !isEditing && (
-            <p className="mt-1 pl-6 text-xs italic text-neutral-300">{row.edge.comment}</p>
-          )}
-
-          {row.isTranspositionRef && (
-            <p className="mt-1 pl-6 text-[11px] text-purple-300/80">
-              Merged transposition — continuation expanded in primary branch
-            </p>
+            <p className="mt-1 pl-5 text-[11px] italic text-neutral-300">{row.edge.comment}</p>
           )}
 
           {isEditing && (
@@ -606,17 +689,234 @@ export function VariationTree({
         {hasChildren && isExpanded && (
           <ul
             role="group"
-            className={clsx(
-              'mt-1.5 space-y-1.5 border-l border-white/10 pl-3',
-              depth > 4 && 'pl-2',
-            )}
+            data-testid={lookaheadDepth === 0 ? 'context-lookahead' : undefined}
+            className="mt-1 space-y-1 border-l border-white/10 pl-3"
           >
-            {row.children.map((child) => renderRow(child, depth + 1))}
+            {row.children.map((child) => renderContextRow(child, lookaheadDepth + 1))}
           </ul>
         )}
       </li>
     );
   };
+
+  /* --------------------------- Mode B Renderer ---------------------------- */
+
+  const renderStudyMainCell = (row: TreeRow | undefined, emptyLabel = '…') => {
+    if (!row) {
+      return <td className="px-2 py-1.5 font-mono text-neutral-500">{emptyLabel}</td>;
+    }
+
+    const isSelected = activeFen === row.edge.nextFen;
+    const fsrs = getFsrsStatus(row.targetNode?.card, nowDate);
+    const editId = `${row.parentFen}::${row.edge.uci}`;
+    const subtreeTrainable = collectSubtreeTrainableNodes(repertoire, row.edge.nextFen);
+
+    return (
+      <td className="px-1.5 py-1 align-top">
+        <div
+          role="treeitem"
+          aria-selected={isSelected}
+          data-testid={`tree-node-${row.edge.uci}`}
+          data-active-node={isSelected ? 'true' : undefined}
+          onClick={() => handleSelectPosition(row.edge.nextFen, row.edge, row.parentFen)}
+          className={clsx(
+            'group flex cursor-pointer flex-col gap-0.5 rounded-lg border px-2 py-1 transition',
+            isSelected
+              ? 'border-violet-400/70 bg-violet-500/20'
+              : 'border-transparent bg-neutral-950/60 hover:border-white/15 hover:bg-neutral-800/70',
+          )}
+        >
+          <div className="flex items-center justify-between gap-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-1">
+              <span className="font-mono text-xs font-semibold text-white">
+                {formatShortSanWithNag(row.edge)}
+              </span>
+              {row.isTransposition && (
+                <span
+                  data-testid="transposition-badge"
+                  className="inline-flex items-center gap-0.5 rounded-full bg-purple-500/25 px-1.5 py-0.5 text-[9px] font-semibold text-purple-200 ring-1 ring-purple-400/50"
+                >
+                  <GitMerge className="h-2.5 w-2.5" />
+                  Transposition ×{row.incomingCount}
+                </span>
+              )}
+              {fsrs && <FsrsBadges status={fsrs} compact />}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-0.5">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setEditingEdge((cur) =>
+                    cur?.repId === repertoire.id && cur.key === editId
+                      ? null
+                      : { repId: repertoire.id, key: editId },
+                  );
+                }}
+                aria-label={`Edit notes for ${row.edge.san}`}
+                title="Edit Notes & Arrows"
+                className="rounded p-1 text-neutral-400 hover:bg-white/10 hover:text-white"
+              >
+                <MessageSquarePlus className="h-3 w-3" />
+              </button>
+              {onDrillSubtree && subtreeTrainable.length > 0 && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleDrill(row.edge.nextFen);
+                  }}
+                  aria-label={`Drill subtree from ${row.edge.san}`}
+                  title="Drill from here"
+                  className="rounded p-1 text-emerald-300 hover:bg-emerald-500/20"
+                >
+                  <Play className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {row.edge.comment && (
+            <p className="line-clamp-2 text-[10px] italic text-neutral-300">{row.edge.comment}</p>
+          )}
+          {row.isTranspositionRef && (
+            <p className="text-[10px] text-purple-300/80">Merged transposition — expanded in primary branch</p>
+          )}
+        </div>
+      </td>
+    );
+  };
+
+  const renderSidelineBlock = (block: StudySidelineBlock) => {
+    const isExpanded = expandedSidelines.has(block.key);
+    const totalMoves = block.moves.length;
+    const canCollapse = totalMoves > COLLAPSED_SIDELINE_PREVIEW_MOVES;
+    const visibleMoves =
+      canCollapse && !isExpanded
+        ? block.moves.slice(0, COLLAPSED_SIDELINE_PREVIEW_MOVES)
+        : block.moves;
+    const hiddenCount = totalMoves - visibleMoves.length;
+
+    return (
+      <div
+        key={block.key}
+        data-testid={`study-sideline-${block.rootRow.edge.uci}`}
+        className="flex flex-wrap items-center gap-1 rounded-lg bg-neutral-950/90 px-2 py-1 text-[11px] text-neutral-300 ring-1 ring-white/10"
+      >
+        <span className="font-mono text-neutral-500">(</span>
+        {visibleMoves.map((m) => {
+          const isSelected = activeFen === m.edge.nextFen;
+          const editId = `${m.parentFen}::${m.edge.uci}`;
+          const subtreeTrainable = collectSubtreeTrainableNodes(repertoire, m.edge.nextFen);
+
+          return (
+            <span key={m.key} className="inline-flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                data-testid={`tree-node-${m.edge.uci}`}
+                data-active-node={isSelected ? 'true' : undefined}
+                onClick={() => handleSelectPosition(m.edge.nextFen, m.edge, m.parentFen)}
+                className={clsx(
+                  'inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono transition',
+                  isSelected
+                    ? 'bg-violet-500/30 text-white ring-1 ring-violet-400'
+                    : 'hover:bg-white/10 hover:text-white',
+                )}
+              >
+                <span>{m.moveLabel}</span>
+                {m.isTransposition && (
+                  <span
+                    data-testid="transposition-badge"
+                    className="inline-flex items-center gap-0.5 rounded-full bg-purple-500/25 px-1.5 py-0.5 text-[9px] font-semibold text-purple-200 ring-1 ring-purple-400/50"
+                  >
+                    Transposition ×{m.incomingCount}
+                  </span>
+                )}
+              </button>
+
+              {m.edge.comment && (
+                <span className="text-[10px] italic text-neutral-400">{m.edge.comment}</span>
+              )}
+
+              {m.isTranspositionRef && (
+                <span className="text-[10px] text-purple-300/80">Merged transposition</span>
+              )}
+
+              {isSelected && (
+                <span className="inline-flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    aria-label={`Edit notes for ${m.edge.san}`}
+                    onClick={() =>
+                      setEditingEdge((cur) =>
+                        cur?.repId === repertoire.id && cur.key === editId
+                          ? null
+                          : { repId: repertoire.id, key: editId },
+                      )
+                    }
+                    className="rounded p-0.5 text-neutral-300 hover:bg-white/10"
+                  >
+                    <MessageSquarePlus className="h-3 w-3" />
+                  </button>
+                  {onDrillSubtree && subtreeTrainable.length > 0 && (
+                    <button
+                      type="button"
+                      aria-label={`Drill subtree from ${m.edge.san}`}
+                      onClick={() => handleDrill(m.edge.nextFen)}
+                      className="rounded p-0.5 text-emerald-300 hover:bg-emerald-500/20"
+                    >
+                      <Play className="h-3 w-3" />
+                    </button>
+                  )}
+                </span>
+              )}
+            </span>
+          );
+        })}
+
+        {hiddenCount > 0 && <span className="text-neutral-500">…</span>}
+        <span className="font-mono text-neutral-500">)</span>
+
+        {canCollapse && (
+          <button
+            type="button"
+            data-testid={`sideline-expand-${block.rootRow.edge.uci}`}
+            onClick={() => toggleSidelineExpanded(block.key)}
+            className="ml-1 rounded bg-violet-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-200 ring-1 ring-violet-400/40 hover:bg-violet-500/30"
+          >
+            {isExpanded ? 'Collapse' : `[+${hiddenCount} moves]`}
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  /* --------------------------- Shared Transpositions Strip ---------------- */
+
+  const visibleContextFens = useMemo(() => {
+    const set = new Set<NormalizedFen>();
+    for (const b of breadcrumbs) set.add(b.targetFen);
+    const collect = (list: TreeRow[]) => {
+      for (const r of list) {
+        set.add(r.edge.nextFen);
+        if (r.children.length > 0) collect(r.children);
+      }
+    };
+    collect(candidates);
+    return set;
+  }, [breadcrumbs, candidates]);
+
+  const offBranchTranspositions = useMemo(() => {
+    const seen = new Set<NormalizedFen>();
+    return allTranspositions.filter((t) => {
+      if (visibleContextFens.has(t.edge.nextFen) || seen.has(t.edge.nextFen)) return false;
+      seen.add(t.edge.nextFen);
+      return true;
+    });
+  }, [allTranspositions, visibleContextFens]);
+
+  /* -------------------------------- Render -------------------------------- */
 
   return (
     <section
@@ -627,7 +927,7 @@ export function VariationTree({
         className,
       )}
     >
-      <header className="flex flex-wrap items-start justify-between gap-3 border-b border-white/10 pb-3">
+      <header className="flex flex-wrap items-start justify-between gap-2 border-b border-white/10 pb-3">
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-base font-semibold">{repertoire.name}</h2>
@@ -651,17 +951,57 @@ export function VariationTree({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {/* View Mode Toggle: Active Branch vs Compact Study Notation */}
+          <div
+            role="tablist"
+            aria-label="Tree view mode"
+            className="inline-flex items-center rounded-lg bg-neutral-950 p-0.5 ring-1 ring-white/10"
+          >
+            <button
+              type="button"
+              role="tab"
+              data-testid="tree-mode-context"
+              aria-selected={viewMode === 'context'}
+              onClick={() => setViewMode('context')}
+              className={clsx(
+                'inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition',
+                viewMode === 'context'
+                  ? 'bg-violet-600 text-white'
+                  : 'text-neutral-300 hover:text-white',
+              )}
+            >
+              <GitBranch className="h-3 w-3" />
+              Active Branch
+            </button>
+            <button
+              type="button"
+              role="tab"
+              data-testid="tree-mode-study"
+              aria-selected={viewMode === 'study'}
+              onClick={() => setViewMode('study')}
+              className={clsx(
+                'inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition',
+                viewMode === 'study'
+                  ? 'bg-violet-600 text-white'
+                  : 'text-neutral-300 hover:text-white',
+              )}
+            >
+              <ListTree className="h-3 w-3" />
+              Study Notation
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={handleExpandAll}
-            className="rounded-lg px-2.5 py-1.5 text-xs text-neutral-300 ring-1 ring-white/10 hover:bg-white/10"
+            className="rounded-lg px-2 py-1 text-[11px] text-neutral-300 ring-1 ring-white/10 hover:bg-white/10"
           >
             Expand All
           </button>
           <button
             type="button"
             onClick={handleCollapseAll}
-            className="rounded-lg px-2.5 py-1.5 text-xs text-neutral-300 ring-1 ring-white/10 hover:bg-white/10"
+            className="rounded-lg px-2 py-1 text-[11px] text-neutral-300 ring-1 ring-white/10 hover:bg-white/10"
           >
             Collapse All
           </button>
@@ -670,7 +1010,7 @@ export function VariationTree({
             aria-expanded={pgnOpen}
             onClick={() => setPgnOpen((v) => !v)}
             className={clsx(
-              'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ring-1 transition',
+              'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold ring-1 transition',
               pgnOpen
                 ? 'bg-violet-600 text-white ring-violet-400'
                 : 'bg-neutral-950 text-neutral-200 ring-white/15 hover:bg-white/10',
@@ -793,10 +1133,12 @@ export function VariationTree({
         </section>
       )}
 
+      {/* Root Position Bar */}
       <div
         role="button"
         tabIndex={0}
         data-testid="tree-root-node"
+        data-active-node={activeFen === repertoire.rootFen ? 'true' : undefined}
         onClick={() => handleSelectPosition(repertoire.rootFen)}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
@@ -805,7 +1147,7 @@ export function VariationTree({
           }
         }}
         className={clsx(
-          'flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs transition cursor-pointer',
+          'flex cursor-pointer flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs transition',
           activeFen === repertoire.rootFen
             ? 'border-violet-400/70 bg-violet-500/15'
             : 'border-white/10 bg-neutral-950/70 hover:border-white/20',
@@ -813,7 +1155,6 @@ export function VariationTree({
       >
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-semibold text-neutral-100">Root Position</span>
-          <span className="font-mono text-[11px] text-neutral-400">{repertoire.rootFen}</span>
           {rootIncoming > 1 && (
             <span
               data-testid="transposition-badge"
@@ -842,15 +1183,188 @@ export function VariationTree({
         )}
       </div>
 
-      {rows.length === 0 ? (
-        <p className="rounded-xl bg-neutral-950/50 p-4 text-center text-xs text-neutral-400">
-          No moves in this repertoire yet. Import a PGN or run the Auto-Builder to populate branches.
-        </p>
-      ) : (
-        <ul role="tree" aria-label="Repertoire Variations" className="space-y-1.5">
-          {rows.map((row) => renderRow(row, 0))}
-        </ul>
-      )}
+      {/* Bounded Scrollable Tree Container */}
+      <div
+        ref={scrollContainerRef}
+        data-testid="variation-tree-scroll"
+        className="max-h-[calc(100vh-12rem)] space-y-3 overflow-y-auto pr-1"
+      >
+        {rows.length === 0 ? (
+          <p className="rounded-xl bg-neutral-950/50 p-4 text-center text-xs text-neutral-400">
+            No moves in this repertoire yet. Import a PGN or run the Auto-Builder to populate branches.
+          </p>
+        ) : viewMode === 'context' ? (
+          <div className="space-y-3" data-testid="context-view">
+            {/* Breadcrumb Path from Move 1 to Current Board FEN */}
+            <nav aria-label="Active line breadcrumb" data-testid="context-breadcrumbs" className="flex flex-wrap items-center gap-1 rounded-xl bg-neutral-950/80 px-2.5 py-2 text-xs ring-1 ring-white/10">
+              <button
+                type="button"
+                onClick={() => handleSelectPosition(repertoire.rootFen)}
+                className={clsx(
+                  'rounded px-1.5 py-0.5 font-medium transition',
+                  breadcrumbs.length === 0
+                    ? 'bg-violet-600/30 text-violet-100'
+                    : 'text-neutral-300 hover:bg-white/10',
+                )}
+              >
+                Start
+              </button>
+              {breadcrumbs.map((step) => {
+                const isLast = step.targetFen === activeFen;
+                return (
+                  <Fragment key={`${step.parentFen}-${step.edge.uci}`}>
+                    <span className="text-neutral-600">›</span>
+                    <button
+                      type="button"
+                      data-active-node={isLast ? 'true' : undefined}
+                      onClick={() => handleSelectPosition(step.targetFen, step.edge, step.parentFen)}
+                      className={clsx(
+                        'inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono transition',
+                        isLast
+                          ? 'bg-violet-500/25 font-semibold text-white ring-1 ring-violet-400/50'
+                          : 'text-neutral-300 hover:bg-white/10',
+                      )}
+                    >
+                      <span>{step.moveLabel}</span>
+                    </button>
+                  </Fragment>
+                );
+              })}
+            </nav>
+
+            {/* Immediate Outgoing Candidates + up to 3-Ply Lookahead */}
+            {candidates.length === 0 ? (
+              <p className="rounded-xl bg-neutral-950/50 p-3 text-xs text-neutral-400">
+                End of recorded repertoire line. Click a breadcrumb above or switch to Study Notation to view the full tree.
+              </p>
+            ) : (
+              <ul
+                role="tree"
+                aria-label="Repertoire Variations"
+                data-testid="context-candidates"
+                className="space-y-1.5"
+              >
+                {candidates.map((row) => renderContextRow(row, 0))}
+              </ul>
+            )}
+
+            {/* Deep Transposition Hotspots outside the 3-ply lookahead window */}
+            {offBranchTranspositions.length > 0 && (
+              <div
+                data-testid="context-transpositions"
+                className="space-y-1.5 rounded-xl bg-neutral-950/60 p-2.5 text-xs ring-1 ring-purple-400/20"
+              >
+                <div className="text-[11px] font-medium text-purple-200">
+                  Transpositions in Repertoire
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {offBranchTranspositions.slice(0, 6).map((t) => (
+                    <button
+                      key={t.key}
+                      type="button"
+                      onClick={() => handleSelectPosition(t.edge.nextFen, t.edge, t.parentFen)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-purple-500/15 px-2 py-1 font-mono text-[11px] text-purple-100 ring-1 ring-purple-400/40 hover:bg-purple-500/25"
+                    >
+                      <span>{t.moveLabel}</span>
+                      <span
+                        data-testid="transposition-badge"
+                        className="rounded-full bg-purple-500/30 px-1.5 py-0.5 text-[9px] font-semibold"
+                      >
+                        Transposition ×{t.incomingCount}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          /* Mode B: Compact 2-Column Study Notation + Collapsible Inline Sidelines */
+          <div role="tree" aria-label="Repertoire Variations" className="space-y-2">
+            <table
+              data-testid="study-notation-table"
+              className="w-full border-collapse text-left text-xs"
+            >
+              <thead>
+                <tr className="border-b border-white/10 text-[10px] uppercase tracking-wide text-neutral-400">
+                  <th className="w-9 px-1.5 py-1">#</th>
+                  <th className="w-1/2 px-1.5 py-1">White</th>
+                  <th className="w-1/2 px-1.5 py-1">Black</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/5">
+                {studyPairs.map((pair) => {
+                  const sidelines = [...pair.whiteSidelines, ...pair.blackSidelines];
+                  const whiteEditId = pair.white
+                    ? `${pair.white.parentFen}::${pair.white.edge.uci}`
+                    : null;
+                  const blackEditId = pair.black
+                    ? `${pair.black.parentFen}::${pair.black.edge.uci}`
+                    : null;
+                  const editingRow =
+                    editingEdgeKey && editingEdgeKey === whiteEditId
+                      ? pair.white
+                      : editingEdgeKey && editingEdgeKey === blackEditId
+                        ? pair.black
+                        : undefined;
+                  const editingSidelineMove =
+                    !editingRow && editingEdgeKey
+                      ? sidelines
+                          .flatMap((s) => s.moves)
+                          .find((m) => `${m.parentFen}::${m.edge.uci}` === editingEdgeKey)
+                      : undefined;
+                  const targetEditing = editingRow ?? editingSidelineMove;
+
+                  return (
+                    <Fragment key={`turn-${pair.moveNumber}-${pair.white?.key ?? ''}-${pair.black?.key ?? ''}`}>
+                      <tr className="hover:bg-white/[0.02]">
+                        <td className="px-1.5 py-1.5 align-top font-mono text-[11px] font-semibold text-neutral-400">
+                          {pair.moveNumber}.
+                        </td>
+                        {renderStudyMainCell(pair.white, '…')}
+                        {renderStudyMainCell(pair.black, '')}
+                      </tr>
+
+                      {sidelines.length > 0 && (
+                        <tr>
+                          <td colSpan={3} className="px-2 pb-2 pt-0.5">
+                            <div className="space-y-1 border-l-2 border-violet-400/30 pl-2">
+                              {sidelines.map((block) => renderSidelineBlock(block))}
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+
+                      {targetEditing && (
+                        <tr>
+                          <td colSpan={3} className="px-1 pb-2">
+                            <EdgeAnnotationEditor
+                              edge={targetEditing.edge}
+                              onCancel={() => setEditingEdge(null)}
+                              onSave={(commentText, calText, cslText) => {
+                                const updated = updateRepertoireEdgeAnnotation(
+                                  repertoire,
+                                  targetEditing.parentFen,
+                                  targetEditing.edge.uci,
+                                  commentText,
+                                  calText,
+                                  cslText,
+                                );
+                                onRepertoireChange?.(updated);
+                                setEditingEdge(null);
+                              }}
+                            />
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
     </section>
   );
 }

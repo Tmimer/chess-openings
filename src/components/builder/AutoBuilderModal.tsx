@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { clsx } from 'clsx';
 import { createEmptyCard } from 'ts-fsrs';
-import { Bot, Check, Flame, GitBranch, Loader2, Play, Sparkles, UserCheck, X } from 'lucide-react';
+import { Bot, Check, Flame, GitBranch, KeyRound, Loader2, Play, Sparkles, UserCheck, X } from 'lucide-react';
+import { synthesizeFallbackExplorerResponse } from '../../core/explorerFallback';
 import {
   autoBuildRepertoireBranch,
   buildExplorerRequestUrl,
@@ -9,6 +10,11 @@ import {
   LichessExplorerQueue,
   rankUserNodeCandidates,
 } from '../../core/lichessAutoBuilder';
+import {
+  getLichessToken,
+  isLichessAuthError,
+  LICHESS_TOKEN_CHANGE_EVENT,
+} from '../../core/lichessToken';
 import type {
   AutoBuildBranchOptions,
   LichessExplorerResponse,
@@ -25,6 +31,7 @@ import type {
   VenomConfig,
 } from '../../core/types';
 import { formatCp } from '../board/chessUtils';
+import { LichessTokenConfig } from '../shared/LichessTokenConfig';
 import {
   cloneRepertoire,
   createAntiDryEvalDropGate,
@@ -221,12 +228,34 @@ function AutoBuilderDialog({
   const [phase, setPhase] = useState<BuilderPhase>('idle');
   const [progressNodes, setProgressNodes] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
+  const [authFallbackUsed, setAuthFallbackUsed] = useState<boolean>(false);
+  const [hasLichessToken, setHasLichessToken] = useState<boolean>(() => Boolean(getLichessToken()));
+  const [showTokenPanel, setShowTokenPanel] = useState<boolean>(false);
   const [workingRepertoire, setWorkingRepertoire] = useState<Repertoire | null>(null);
   const [decision, setDecision] = useState<CyborgDecision | null>(null);
   const [pendingQueue, setPendingQueue] = useState<CyborgQueueItem[]>([]);
 
   const visitedPliesRef = useRef<Map<NormalizedFen, number>>(new Map());
   const abortRef = useRef<AbortController | null>(null);
+  const sessionFallbackActiveRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    const syncTokenState = () => {
+      const configured = Boolean(getLichessToken());
+      setHasLichessToken(configured);
+      if (configured) {
+        sessionFallbackActiveRef.current = false;
+        setAuthFallbackUsed(false);
+      }
+    };
+    if (typeof globalThis.addEventListener === 'function') {
+      globalThis.addEventListener(LICHESS_TOKEN_CHANGE_EVENT, syncTokenState);
+      return () => {
+        globalThis.removeEventListener(LICHESS_TOKEN_CHANGE_EVENT, syncTokenState);
+      };
+    }
+    return undefined;
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -348,6 +377,34 @@ function AutoBuilderDialog({
 
   /* --------------------------- Cyborg step engine --------------------------- */
 
+  const fetchExplorerOrFallback = async (
+    fen: NormalizedFen,
+    signal: AbortSignal,
+  ): Promise<LichessExplorerResponse> => {
+    if (!sessionFallbackActiveRef.current) {
+      try {
+        return await explorerQueue.enqueue({
+          fen,
+          ratings: config.ratings,
+          speeds: config.speeds,
+          signal,
+        });
+      } catch (err) {
+        if (isLichessAuthError(err)) {
+          sessionFallbackActiveRef.current = true;
+          setAuthFallbackUsed(true);
+        } else {
+          throw err;
+        }
+      }
+    }
+    return synthesizeFallbackExplorerResponse({
+      fen,
+      personalBook: effectivePersonalBook,
+      signal,
+    });
+  };
+
   const stepCyborgUntilDecision = async (
     baseRep: Repertoire,
     initialQueue: CyborgQueueItem[],
@@ -376,12 +433,7 @@ function AutoBuilderDialog({
       setProgressNodes(Object.keys(rep.nodes).length);
 
       if (node.turn !== color) {
-        const response = await explorerQueue.enqueue({
-          fen: item.fen,
-          ratings: config.ratings,
-          speeds: config.speeds,
-          signal,
-        });
+        const response = await fetchExplorerOrFallback(item.fen, signal);
         const replies = selectPersonalBiasedOpponentReplies(
           item.fen,
           response,
@@ -421,6 +473,11 @@ function AutoBuilderDialog({
         cyborgTopN: antiDryForceSharpness ? 8 : 3,
         evaluateMoveDropCp: effectiveEvaluateMoveDropCp,
         queue: explorerQueue,
+        fallbackOnAuthError: true,
+        onAuthFallback: () => {
+          sessionFallbackActiveRef.current = true;
+          setAuthFallbackUsed(true);
+        },
         signal,
         now: now(),
       };
@@ -429,13 +486,12 @@ function AutoBuilderDialog({
       }
 
       const queryResult = await buildBranchFn(branchOptions);
+      if (queryResult.usedFallback) {
+        sessionFallbackActiveRef.current = true;
+        setAuthFallbackUsed(true);
+      }
 
-      const explorerResponse = await explorerQueue.enqueue({
-        fen: item.fen,
-        ratings: config.ratings,
-        speeds: config.speeds,
-        signal,
-      });
+      const explorerResponse = await fetchExplorerOrFallback(item.fen, signal);
 
       const soundCandidates = await rankUserNodeCandidates(
         item.fen,
@@ -510,6 +566,11 @@ function AutoBuilderDialog({
         mode: 'auto',
         evaluateMoveDropCp: effectiveEvaluateMoveDropCp,
         queue: explorerQueue,
+        fallbackOnAuthError: true,
+        onAuthFallback: () => {
+          sessionFallbackActiveRef.current = true;
+          setAuthFallbackUsed(true);
+        },
         signal: ctrl.signal,
         onProgress: (count) => setProgressNodes(count),
         now: now(),
@@ -519,6 +580,10 @@ function AutoBuilderDialog({
       }
 
       const result = await buildBranchFn(branchOptions);
+      if (result.usedFallback) {
+        sessionFallbackActiveRef.current = true;
+        setAuthFallbackUsed(true);
+      }
 
       const merged = mergeRepertoires(existingRepertoire, result.repertoire);
       finalizeRepertoireCards(merged, now());
@@ -659,6 +724,11 @@ function AutoBuilderDialog({
           mode: 'auto',
           evaluateMoveDropCp: effectiveEvaluateMoveDropCp,
           queue: explorerQueue,
+          fallbackOnAuthError: true,
+          onAuthFallback: () => {
+            sessionFallbackActiveRef.current = true;
+            setAuthFallbackUsed(true);
+          },
           signal: ctrl.signal,
           onProgress: (count) => setProgressNodes(count),
           now: now(),
@@ -667,6 +737,10 @@ function AutoBuilderDialog({
           branchOptions.personalBook = effectivePersonalBook;
         }
         const res = await buildBranchFn(branchOptions);
+        if (res.usedFallback) {
+          sessionFallbackActiveRef.current = true;
+          setAuthFallbackUsed(true);
+        }
         acc = mergeRepertoires(acc, res.repertoire);
       }
 
@@ -731,17 +805,37 @@ function AutoBuilderDialog({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              abortRef.current?.abort();
-              onClose();
-            }}
-            aria-label="Close Auto-Builder"
-            className="rounded-full p-2 text-neutral-300 hover:bg-white/10 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-400"
-          >
-            <X className="h-5 w-5" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowTokenPanel((v) => !v)}
+              aria-expanded={showTokenPanel || !hasLichessToken || authFallbackUsed}
+              className={clsx(
+                'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium ring-1 transition',
+                authFallbackUsed
+                  ? 'bg-amber-500/15 text-amber-200 ring-amber-400/40 hover:bg-amber-500/25'
+                  : hasLichessToken
+                    ? 'bg-emerald-500/15 text-emerald-200 ring-emerald-400/35 hover:bg-emerald-500/25'
+                    : 'bg-sky-500/15 text-sky-200 ring-sky-400/40 hover:bg-sky-500/25',
+              )}
+            >
+              <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">
+                {authFallbackUsed ? '401 Fallback' : hasLichessToken ? 'Token ✓' : 'API Token'}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                abortRef.current?.abort();
+                onClose();
+              }}
+              aria-label="Close Auto-Builder"
+              className="rounded-full p-2 text-neutral-300 hover:bg-white/10 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-400"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
         </header>
 
         <div className="flex-1 space-y-5 overflow-y-auto p-5 text-sm">
@@ -749,6 +843,20 @@ function AutoBuilderDialog({
             <div role="alert" className="rounded-xl bg-red-950/70 p-3 text-red-200 ring-1 ring-red-400/40">
               {error}
             </div>
+          )}
+
+          {(showTokenPanel || !hasLichessToken || authFallbackUsed) && (
+            <LichessTokenConfig
+              compact
+              authErrorOccurred={authFallbackUsed}
+              fallbackActive={authFallbackUsed}
+              onTokenSaved={(tok) => {
+                if (tok) {
+                  sessionFallbackActiveRef.current = false;
+                  setAuthFallbackUsed(false);
+                }
+              }}
+            />
           )}
 
           <div className={clsx('space-y-4', inputsLocked && 'opacity-70')}>

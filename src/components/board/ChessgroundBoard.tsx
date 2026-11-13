@@ -123,7 +123,10 @@ export function ChessgroundBoard({
 
   return (
     <div
-      className={clsx('relative aspect-square w-full touch-none select-none', className)}
+      className={clsx(
+        'relative aspect-square w-full overflow-hidden touch-none select-none',
+        className,
+      )}
       style={{ touchAction: 'none' }}
       data-testid="board-wrapper"
     >

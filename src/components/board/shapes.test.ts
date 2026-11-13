@@ -80,11 +80,18 @@ describe('shapes', () => {
     expect(safeBrush('paleBlue')).toBe('paleBlue');
   });
 
-  it('builds a green book arrow and a red refutation arrow', () => {
-    const shapes = buildAutoShapes({ bookMoveUci: 'e2e4', refutationMoveUci: 'd8h4' });
+  it('builds a green book arrow, red refutation arrow, and blue/slate MultiPV arrows', () => {
+    const shapes = buildAutoShapes({
+      bookMoveUci: 'e2e4',
+      refutationMoveUci: 'd8h4',
+      enginePvMovesUci: ['g1f3', 'f1c4', 'd2d4'],
+    });
     expect(shapes).toEqual([
       { orig: 'e2', dest: 'e4', brush: 'green' },
       { orig: 'd8', dest: 'h4', brush: 'red' },
+      { orig: 'g1', dest: 'f3', brush: 'blue' },
+      { orig: 'f1', dest: 'c4', brush: 'paleGrey' },
+      { orig: 'd2', dest: 'd4', brush: 'paleGrey' },
     ]);
   });
 

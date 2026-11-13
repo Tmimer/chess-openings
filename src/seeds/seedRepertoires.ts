@@ -20,40 +20,22 @@ export const SMITH_MORRA_PGN = `[Event "Smith-Morra Gambit"]
 [Site "VenomRep"]
 [Result "*"]
 
-1. e4 c5 2. d4 cxd4 3. c3 {Sacrifice a pawn for rapid central development and open files [%cal Gc3d4,Gd1d4] [%csl Gc4,Gd4]} dxc3
-(3... Nf6 4. e5 Nd5 5. cxd4 {Alapin transposition: White claims central space and easy piece play [%cal Ge5f6,Gd4e5]} Nc6
-  (5... d6 6. Nf3 Nc6 {Transposes back into the 5...Nc6 6.Nf3 Alapin line} 7. Bc4! Nb6 8. Bb5 dxe5 9. Nxe5 Bd7)
-6. Nf3! d6
-  (6... e6 7. Nc3! Nxc3 8. bxc3 d6 9. exd6 Bxd6 10. Bd3)
-  (6... g6?! {Hyper-accelerated fianchetto leaves d6 and f7 chronically weak} 7. Bc4! Nb6 8. Bb3 Bg7 9. Ng5! {High-Venom strike on f7 before Black can castle [%cal Gg5f7,Gc4f7] [%csl Rf7]} e6 10. Ne4! {Plants a dominant knight targeting d6 and f6 [%cal Ge4d6,Ge4f6] [%csl Gd6]})
-7. Bc4! e6 8. O-O Be7 9. Qe2 O-O 10. Rd1)
-(3... d3?! {Morra Declined Push Variation: 2000-level attempt to keep the c-file closed hands White an effortless tempo lead [%cal Gf1d3,Gg1f3] [%csl Gd3]} 4. Bxd3! Nc6 5. Nf3 d6 6. Bc4! Nf6 7. e5! {Dynamic central break punishing Black's lag in kingside development [%cal Ge5d6,Gc4f7] [%csl Rf7,Rd8]} dxe5
-  (7... Ng4?! 8. e6! fxe6 9. Ng5! Nge5 10. Bxe6 {Cripples Black's light squares and bottles up the f8-bishop [%cal Gg5e6,Ge6c8] [%csl Re6]})
-8. Nxe5! Nxe5 9. Bxf7+! {Deflection sacrifice winning the queen on d8 [%cal Gf7d8,Gd1d8] [%csl Rf7,Rd8]} Kxf7 10. Qxd8)
+1. e4 c5 2. d4 cxd4 3. c3 {Esserman's Smith-Morra Gambit: open c- and d-files for rapid piece pressure [%cal Gc3d4,Gd1d4] [%csl Gc4,Gd4]} dxc3
+(3... Nf6 4. e5 Nd5 5. Nf3 Nc6
+  (5... d6 6. Bc4 Nb6 7. Bb3 Nc6 {Transposes into the 5...Nc6 Alapin sideline} 8. exd6 Qxd6 9. O-O)
+6. Bc4 Nb6 7. Bb3 d5 8. exd6 Qxd6 9. O-O {Alapin Transposition: White enjoys an effortless development lead against Black's exposed queen [%cal Gf1e1,Gb1c3] [%csl Gd6]})
 4. Nxc3 Nc6
-(4... e6 5. Nf3 d6 6. Bc4 a6 {Finegold Defense: Black delays ...Nc6 to deny White Nb5 jumps [%csl Ra6,Yb5]}
-  (6... Nf6 7. O-O Be7 8. Qe2 a6 9. Rd1 Qc7 10. Bf4! {Finegold-Scheveningen hybrid: targets d6 [%cal Gf4d6,Gd1d6]})
-7. O-O Be7 8. Qe2 Nf6 9. e5! {Key central break against the Finegold Defense [%cal Ge5d6,Gf3e5]} dxe5 10. Nxe5 O-O 11. Rd1 Nbd7 12. Bf4)
-(4... d6 5. Nf3 e6
-  (5... Nf6 6. Bc4 Bg4?! {Common 2000-level blunder: routine pin walks straight into the Morra f7-explosion [%cal Gc4f7,Gf3e5] [%csl Rf7,Rg4]} 7. Ne5! {Offers the queen to force mate or win a piece [%cal Ge5f7,Gc4f7] [%csl Rf7,Rg4]} Bxd1??
-    (7... Be6 8. Bxe6 fxe6 9. Qb3! Qc8 10. Bf4 {Crushing double pressure on b7 and e6 [%cal Gb3b7,Gb3e6] [%csl Rb7,Re6]})
-  8. Bxf7# {Legal's Mate in the Smith-Morra! [%cal Gf7e8,Ge5e8] [%csl Re8]})
-  (5... Nc6 6. Bc4 a6?! {Delayed Najdorf move order invites an immediate e5/Rd1 tactical storm} 7. O-O Nf6 8. Qe2 Bg4?! 9. Rd1! e6 10. Bf4! Be7 11. e5! {Rips open the d-file while Black's king remains in the center [%cal Ge5d6,Gd1d6] [%csl Rd6]} Nh5 12. Be3 Nxe5 13. Nxe5! Bxe2 14. Bxe2! {White wins two pieces for the rook or traps the h5-knight [%cal Ge2h5,Gd1d6] [%csl Rh5,Rd6]} Nf6 15. Nc4)
-6. Bc4 a6 {Transposes directly into the Finegold Defense} 7. O-O Be7 8. Qe2 Nf6 9. e5! dxe5 10. Nxe5)
-5. Nf3 e6
-(5... d6 6. Bc4 e6 {Transposes into the mainline Scheveningen setup [%cal Gc4f7]} 7. O-O Nf6 8. Qe2 Be7 9. Rd1)
-6. Bc4 d6
-(6... Qc7 7. O-O Nf6 8. Qe2 Ng4?! {Siberian Trap: Black baits 9.h3?? Nd4! winning the queen or mating on h2 [%cal Rc6d4,Rc7h2] [%csl Rd4,Rh2]}
-  (8... a6 9. Rd1 d6 10. Bf4! Be7 11. Rac1 O-O 12. Bb3)
-  (8... Qa5?! {Early queen sortie eyeing c3 and e5} 9. Rd1! Be7 10. Bf4 O-O 11. Nb5! {Exploits the dark-square weaknesses on d6 and c7 [%cal Gb5d6,Gb5c7]})
-9. Nb5! {Refutes the Siberian Trap by attacking the queen first; 9.h3?? Nd4! fails tactically [%cal Gb5c7,Rc6d4] [%csl Gc7,Rd4]} Qb8 10. h3! Nge5 11. Nxe5 Nxe5 12. Bb3! a6 13. Nd4)
-(6... Nf6 7. O-O Qc7 {Transposes into the Siberian Trap complex} 8. Qe2 Ng4?! 9. Nb5! Qb8 10. h3!)
-7. O-O Nf6 8. Qe2 Be7
-(8... a6 9. Rd1 Qc7 10. Bf4! Be7 11. Rac1 O-O 12. Bb3! {Tucks the bishop away from ...Ne5 and keeps pressure on f7 [%cal Gb3f7]})
-9. Rd1! e5!?
-(9... O-O 10. e5! Ne8 11. Bf4! Qc7 12. Rac1 {Central domination with lasting compensation [%cal Gf4d6,Gd1d6]})
-(9... Qa5?! {Siberian-inspired ...Qa5 counterplay in the Scheveningen} 10. Nb5! O-O 11. Bd2! Qd8 12. Bf4 {Piles directly onto the backward d6-pawn [%cal Gf4d6,Gb5d6]})
-10. h3! {Prevents ...Bg4 pin before developing the dark-squared bishop [%csl Gg4]} O-O 11. Be3 Be6 12. Bxe6 fxe6 13. Rac1 Nh5 14. g3! Qe8 15. Nb5! {Invades the c7/d6 holes in the Taylor-Scheveningen structure [%cal Gb5c7,Gb5d6] [%csl Rc7,Rd6]} Qg6 16. Nc7! *`;
+(4... e6 5. Nf3 d6 6. Bc4 Nf6
+  (6... a6 7. O-O Nf6 {Transposes into the Taylor/Finegold setup} 8. Qe2 Be7 9. Rd1 Qc7 10. Bf4!)
+7. O-O Be7 8. Qe2 a6 9. Rd1 Qc7 10. Bf4! {Taylor / Finegold Defense: Bf4 locks onto the backward d6-pawn and c7-queen [%cal Gf4d6,Gd1d6] [%csl Rd6,Rc7]})
+5. Nf3 d6
+(5... e6 6. Bc4 d6 {Transposes into the Scheveningen setup [%cal Gc4f7]} 7. O-O Nf6 8. Qe2 Be7)
+(5... e6 6. Bc4 Qc7 7. O-O Nf6 8. h3! {Siberian Trap antidote: prophylactic h3 prevents ...Ng4 before playing Qe2 [%csl Gg4]}
+  (8. Qe2?! Ng4! {Siberian Trap warning: natural Qe2 allows ...Ng4! when 9.h3?? loses immediately to 9...Nd4! 10.Nxd4 Qh2# [%cal Rc6d4,Rc7h2] [%csl Rh2,Rf3]} 9. h3 Nd4 10. Nxd4 Qh2#)
+a6 9. Qe2 Be7 10. Rd1 d6 11. Be3)
+6. Bc4 e6
+(6... Bg4? 7. Bxf7+! {Pin Defense punishment: ...Bg4 walks into a crushing f7 sacrifice because the g4-bishop is undefended [%cal Gc4f7,Gf3g5] [%csl Rf7,Rg4]} Kxf7 8. Ng5+ Ke8 9. Qxg4 Nf6 10. Qe6 {Dominates dark squares while Black's king cannot castle [%csl Re6,Rf7]})
+7. O-O Nf6 8. Qe2 Be7 9. Rd1 e5!? {Black stakes space on e5, surrendering the d5-outpost [%csl Gd5]} 10. Be3 {Completes development and keeps control over the d5 outpost; ...Bg4 still fails tactically to Bxf7+! [%cal Ge3c5,Gc3d5] [%csl Gd5,Rf7]} O-O 11. Rac1! {Scheveningen Setup: every piece targets d5 and c5 with full gambit compensation [%cal Gc3d5,Gd1d5,Gc1c5] [%csl Gd5]} *`;
 
 export const SCOTCH_GAMBIT_PGN = `[Event "Scotch Gambit"]
 [Site "VenomRep"]

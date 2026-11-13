@@ -321,3 +321,229 @@ export function summarizeFsrsCounts(repertoire: Repertoire, nowDate: Date) {
 
   return { newCount, learningCount, dueCount, lapsedCount };
 }
+
+/* -------------------------------------------------------------------------- */
+/* Mode A (Context View) & Mode B (Compact Study Notation) Helpers            */
+/* -------------------------------------------------------------------------- */
+
+export interface BreadcrumbStep {
+  ply: number;
+  moveLabel: string;
+  edge: RepertoireEdge;
+  parentFen: NormalizedFen;
+  targetFen: NormalizedFen;
+  isTransposition: boolean;
+  incomingCount: number;
+}
+
+export interface StudySidelineBlock {
+  key: string;
+  rootRow: TreeRow;
+  moves: TreeRow[];
+}
+
+export interface StudyTurnPair {
+  moveNumber: number;
+  white?: TreeRow;
+  black?: TreeRow;
+  whiteSidelines: StudySidelineBlock[];
+  blackSidelines: StudySidelineBlock[];
+}
+
+/**
+ * Find the shortest mainline-preferred path from `repertoire.rootFen` to `targetFen`.
+ */
+export function findBreadcrumbPath(
+  repertoire: Repertoire,
+  targetFen: NormalizedFen,
+  incomingCounts: Map<NormalizedFen, number> = computeIncomingEdgeCounts(repertoire),
+): BreadcrumbStep[] {
+  if (targetFen === repertoire.rootFen || !repertoire.nodes[targetFen]) {
+    return [];
+  }
+
+  const rootBlackToMove = repertoire.rootFen.split(' ')[1] === 'b';
+  const visited = new Set<NormalizedFen>([repertoire.rootFen]);
+  const queue: Array<{ fen: NormalizedFen; ply: number; steps: BreadcrumbStep[] }> = [
+    { fen: repertoire.rootFen, ply: 0, steps: [] },
+  ];
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const node = repertoire.nodes[current.fen];
+    if (!node) continue;
+
+    for (const edge of node.edges) {
+      const incomingCount = incomingCounts.get(edge.nextFen) ?? 0;
+      const step: BreadcrumbStep = {
+        ply: current.ply,
+        moveLabel: formatMoveLabel(node.turn, current.ply, edge.san, edge.nags, rootBlackToMove),
+        edge,
+        parentFen: current.fen,
+        targetFen: edge.nextFen,
+        isTransposition: incomingCount > 1,
+        incomingCount,
+      };
+      const nextSteps = [...current.steps, step];
+      if (edge.nextFen === targetFen) {
+        return nextSteps;
+      }
+      if (!visited.has(edge.nextFen)) {
+        visited.add(edge.nextFen);
+        queue.push({ fen: edge.nextFen, ply: current.ply + 1, steps: nextSteps });
+      }
+    }
+  }
+
+  return [];
+}
+
+/**
+ * Build immediate outgoing candidate moves from `focusFen` plus up to `maxLookaheadPlies`
+ * (default 3) of lookahead for Mode A ("Active Branch / Context View").
+ */
+export function buildContextLookahead(
+  repertoire: Repertoire,
+  focusFen: NormalizedFen,
+  incomingCounts: Map<NormalizedFen, number> = computeIncomingEdgeCounts(repertoire),
+  maxLookaheadPlies = 3,
+): {
+  breadcrumbs: BreadcrumbStep[];
+  candidates: TreeRow[];
+  collapsibleKeys: string[];
+} {
+  const safeFocus = repertoire.nodes[focusFen] ? focusFen : repertoire.rootFen;
+  const breadcrumbs = findBreadcrumbPath(repertoire, safeFocus, incomingCounts);
+  const basePly = breadcrumbs.length;
+  const rootBlackToMove = repertoire.rootFen.split(' ')[1] === 'b';
+  const collapsibleKeys: string[] = [];
+  const ancestorFens = new Set<NormalizedFen>([
+    repertoire.rootFen,
+    ...breadcrumbs.map((b) => b.targetFen),
+  ]);
+
+  const expandContext = (
+    parentFen: NormalizedFen,
+    ply: number,
+    remainingPlies: number,
+    ancestors: Set<NormalizedFen>,
+  ): TreeRow[] => {
+    const parentNode = repertoire.nodes[parentFen];
+    if (!parentNode || parentNode.edges.length === 0) return [];
+
+    return parentNode.edges.map((edge, index) => {
+      const targetFen = edge.nextFen;
+      const targetNode = repertoire.nodes[targetFen];
+      const incomingCount = incomingCounts.get(targetFen) ?? 0;
+      const isCycleRef = ancestors.has(targetFen);
+      const key = `${parentFen}::${edge.uci}::${ply}`;
+
+      let children: TreeRow[] = [];
+      if (!isCycleRef && remainingPlies > 0 && targetNode && targetNode.edges.length > 0) {
+        const nextAncestors = new Set(ancestors);
+        nextAncestors.add(targetFen);
+        children = expandContext(targetFen, ply + 1, remainingPlies - 1, nextAncestors);
+        if (children.length > 0) {
+          collapsibleKeys.push(key);
+        }
+      }
+
+      return {
+        key,
+        parentFen,
+        edge,
+        targetNode,
+        ply,
+        moveLabel: formatMoveLabel(parentNode.turn, ply, edge.san, edge.nags, rootBlackToMove),
+        isMainLine: index === 0,
+        incomingCount,
+        isTransposition: incomingCount > 1,
+        isTranspositionRef: false,
+        isCycleRef,
+        children,
+      };
+    });
+  };
+
+  const candidates = expandContext(safeFocus, basePly, maxLookaheadPlies, ancestorFens);
+  return { breadcrumbs, candidates, collapsibleKeys };
+}
+
+/** Collect all transposed `TreeRow` occurrences in the full tree model. */
+export function findTranspositionRows(rows: TreeRow[]): TreeRow[] {
+  const result: TreeRow[] = [];
+  const walk = (list: TreeRow[]) => {
+    for (const row of list) {
+      if (row.isTransposition) result.push(row);
+      if (row.children.length > 0) walk(row.children);
+    }
+  };
+  walk(rows);
+  return result;
+}
+
+function flattenSideline(row: TreeRow): TreeRow[] {
+  const list: TreeRow[] = [row];
+  if (row.children.length === 0) return list;
+  const mainChild = row.children[0]!;
+  // Include any immediate sub-variations first or follow mainline spine linearly
+  for (const child of row.children) {
+    if (child === mainChild) continue;
+    list.push(...flattenSideline(child));
+  }
+  list.push(...flattenSideline(mainChild));
+  return list;
+}
+
+function moveNumberFromLabel(label: string, fallbackPly: number, rootBlackToMove: boolean): number {
+  const match = /^(\d+)/.exec(label);
+  if (match?.[1]) return Number(match[1]);
+  return Math.floor((fallbackPly + (rootBlackToMove ? 1 : 0)) / 2) + 1;
+}
+
+/**
+ * Group the mainline spine into compact 2-column `(moveNumber, white, black)` table rows
+ * while extracting sideline branches into inline `StudySidelineBlock` lists.
+ */
+export function buildStudyTablePairs(rows: TreeRow[], rootBlackToMove = false): StudyTurnPair[] {
+  const pairs: StudyTurnPair[] = [];
+  let siblings = rows;
+
+  while (siblings.length > 0) {
+    const mainRow = siblings[0]!;
+    const sidelines: StudySidelineBlock[] = siblings.slice(1).map((alt) => ({
+      key: alt.key,
+      rootRow: alt,
+      moves: flattenSideline(alt),
+    }));
+
+    const isBlack = mainRow.moveLabel.includes('...');
+    const moveNumber = moveNumberFromLabel(mainRow.moveLabel, mainRow.ply, rootBlackToMove);
+    const lastPair = pairs[pairs.length - 1];
+
+    if (!isBlack) {
+      pairs.push({
+        moveNumber,
+        white: mainRow,
+        black: undefined,
+        whiteSidelines: sidelines,
+        blackSidelines: [],
+      });
+    } else if (lastPair && lastPair.moveNumber === moveNumber && !lastPair.black) {
+      lastPair.black = mainRow;
+      lastPair.blackSidelines.push(...sidelines);
+    } else {
+      pairs.push({
+        moveNumber,
+        white: undefined,
+        black: mainRow,
+        whiteSidelines: [],
+        blackSidelines: sidelines,
+      });
+    }
+
+    siblings = mainRow.children;
+  }
+
+  return pairs;
+}
