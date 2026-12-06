@@ -106,6 +106,8 @@ interface ActiveEvaluation {
   linesByMultiPv: Map<number, UciPvLine>;
   cancelled: boolean;
   dispatchedGo: boolean;
+  /** True once any `info` line arrived after this search's `go`. */
+  sawInfo: boolean;
   resolve: (res: UciEvaluationResult) => void;
   reject: (err: unknown) => void;
 }
@@ -167,6 +169,9 @@ export class StockfishUciBridge {
       this.initResolvers.push(resolve);
       this.send('uci');
       this.send(`setoption name MultiPV value ${this.multiPv}`);
+      // Stockfish 10 defaults to Contempt 24, which biases scores toward the side to move at the
+      // root. Analysis compares positions with different sides to move, so it must be neutral.
+      this.send('setoption name Contempt value 0');
       this.send('isready');
       // Resolve on next microtask if a lightweight mock worker doesn't explicitly emit readyok
       if (!this.initialized) {
@@ -233,6 +238,7 @@ export class StockfishUciBridge {
           linesByMultiPv: new Map<number, UciPvLine>(),
           cancelled: false,
           dispatchedGo: false,
+          sawInfo: false,
           resolve,
           reject,
         };
@@ -286,6 +292,7 @@ export class StockfishUciBridge {
     }
 
     if (line.startsWith('info ')) {
+      if (this.activeEval?.dispatchedGo) this.activeEval.sawInfo = true;
       const parsed = parseUciInfoLine(line);
       if (parsed && this.activeEval) {
         this.activeEval.linesByMultiPv.set(parsed.multipv, parsed);
@@ -294,6 +301,12 @@ export class StockfishUciBridge {
     }
 
     if (line.startsWith('bestmove ')) {
+      // The Stockfish WASM build sometimes prints `bestmove` more than once per search. A
+      // leftover duplicate arriving after the next `go` would end that search with no lines,
+      // so only accept `bestmove` once the active search has produced output (every real
+      // search prints at least `info depth 0`), or after we cancelled it ourselves.
+      const active = this.activeEval;
+      if (!active || (!active.cancelled && (!active.dispatchedGo || !active.sawInfo))) return;
       const parts = line.split(/\s+/);
       const bestMoveUci = parts[1] ?? '0000';
       this.finishActiveEvaluation(bestMoveUci);

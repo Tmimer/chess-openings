@@ -25,6 +25,7 @@ import { PersonalBookStudio } from './components/personal';
 import { LichessTokenConfig } from './components/shared/LichessTokenConfig';
 import { VariationTree } from './components/tree';
 import { dueNodes } from './core/drillEngine';
+import { createStockfishCandidateEvaluator, getSharedPositionEvaluator } from './core/engineEvaluator';
 import { findSanPathToFen } from './core/lichessAutoBuilder';
 import type {
   FSRSCardState,
@@ -45,6 +46,9 @@ import {
   syncWithServer,
 } from './db';
 import { createSeedRepertoires } from './seeds';
+
+/** Real Stockfish soundness gate + MultiPV for Auto-Builder candidates (lazy: no worker until first use). */
+const builderCandidateEvaluator = createStockfishCandidateEvaluator(getSharedPositionEvaluator());
 
 const API_URL_STORAGE_KEY = 'venomrep:apiBaseUrl';
 const DEFAULT_REPERTOIRE_ID = 'seed-smith-morra-gambit';
@@ -830,6 +834,7 @@ export default function App() {
         currentBoardFen={currentBoardFen}
         currentBoardSanPath={currentBoardSanPath}
         personalBooks={personalBooksByColor}
+        evaluateMoveDropCp={builderCandidateEvaluator}
       />
     </div>
   );

@@ -192,13 +192,16 @@ export function createStockfishWorkerEngine(
     try {
       chess = new Chess(currentFen);
     } catch {
+      emit('info depth 0 score cp 0');
       emit('bestmove 0000');
       return;
     }
 
     const legalMoves = chess.moves({ verbose: true });
     if (legalMoves.length === 0) {
+      // Like real Stockfish: `info depth 0 score mate 0` (checkmated) or `cp 0` (stalemate).
       lastBestMove = '0000';
+      emit(`info depth 0 score ${chess.isCheckmate() ? 'mate 0' : 'cp 0'}`);
       emit('bestmove 0000');
       return;
     }

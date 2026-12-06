@@ -76,6 +76,11 @@ function buildMockExplorerResponse(rawFen: string | null): LichessExplorerRespon
       black,
       averageRating: 1850,
       evalCp: 20 - index * 8,
+      // The generic mock offers the first legal moves (a3, b4, ...), which real Stockfish would
+      // reject at the soundness gate. Complete precomputed engine data keeps this crawl
+      // deterministic: the app's evaluator skips Stockfish for moves that already carry it.
+      evalLossCp: index * 5,
+      multiPvEvalsCp: [-(20 - index * 8), -(20 - index * 8) - 60, -(20 - index * 8) - 110],
     }
   })
 
@@ -268,11 +273,24 @@ async function playLegalNonHintMove(
     'a7', 'h7', 'b7', 'g7', 'c7', 'd7', 'f7', 'e7', 'b8', 'g8',
   ].filter((sq) => sq !== hintOriginSquare)
 
+  const destSquares = page.locator('cg-board square.move-dest')
   for (const orig of candidateSquares) {
     const origPoint = await squareScreenCenter(cgBoard, orig, orientation)
     await tapOrClickAt(page, origPoint)
 
-    const destSquares = page.locator('cg-board square.move-dest')
+    // Chessground draws move-dest dots on the next animation frame: wait for this selection's
+    // dots instead of reading a stale count (which led to tapping dots of an earlier selection).
+    const hasDests = await destSquares
+      .first()
+      .waitFor({ state: 'attached', timeout: 750 })
+      .then(() => true)
+      .catch(() => false)
+    if (!hasDests) {
+      // Nothing to move here (empty square or blocked piece): tap again to clear any selection.
+      await tapOrClickAt(page, origPoint)
+      await expect(destSquares).toHaveCount(0)
+      continue
+    }
     const destCount = await destSquares.count()
     if (destCount > 0) {
       const destBox = await destSquares.first().boundingBox()

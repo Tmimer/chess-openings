@@ -78,6 +78,35 @@ export interface LichessExplorerMove {
   multiPvEvalsCp?: number[];
 }
 
+/** Engine data for one candidate move, as produced by a Stockfish candidate evaluator. */
+export interface CandidateEngineEval {
+  /** Centipawns lost vs. the engine's best move, from the mover's perspective (`>= 0`). */
+  evalLossCp?: number;
+  /** Evaluation after the move in centipawns, White's perspective. */
+  evalCp?: number;
+  /**
+   * Raw MultiPV scores of the position after the move (side to move = opponent), best first.
+   * Only the gaps between lines matter for the Opponent Fragility Cliff.
+   */
+  multiPvEvalsCp?: number[];
+}
+
+/** Stockfish hook used while ranking user candidate moves. */
+export type CandidateMoveEvaluator = (
+  fen: NormalizedFen,
+  uci: string,
+  move: LichessExplorerMove,
+  context?: { signal?: AbortSignal },
+) => Promise<number | CandidateEngineEval | undefined> | number | CandidateEngineEval | undefined;
+
+/** Normalize a {@link CandidateMoveEvaluator} result to a {@link CandidateEngineEval}. */
+export function toCandidateEngineEval(
+  result: number | CandidateEngineEval | undefined,
+): CandidateEngineEval | undefined {
+  if (result === undefined) return undefined;
+  return typeof result === 'number' ? { evalLossCp: result } : result;
+}
+
 /** Raw position response returned by the Lichess Opening Explorer. */
 export interface LichessExplorerResponse {
   white: number;
@@ -742,12 +771,12 @@ export interface AutoBuildBranchOptions {
   mode?: 'auto' | 'cyborg';
   /** Number of top candidate moves to return for Cyborg selection (defaults to `3`). */
   cyborgTopN?: number;
-  /** Optional Stockfish evaluation callback returning centipawn loss (`>= 0`) for a candidate move. */
-  evaluateMoveDropCp?: (
-    fen: NormalizedFen,
-    uci: string,
-    move: LichessExplorerMove,
-  ) => Promise<number | undefined> | number | undefined;
+  /**
+   * Optional Stockfish evaluation callback for a candidate move. Returns either the centipawn
+   * loss (`>= 0`) vs. the engine's best move, or a {@link CandidateEngineEval} that also carries
+   * the White-perspective `evalCp` and the MultiPV 3 scores after the move (Anti-Dry Cliff).
+   */
+  evaluateMoveDropCp?: CandidateMoveEvaluator;
   /** Optional PersonalBook to bias candidate ranking and opponent coverage using the player's own game history. */
   personalBook?: PersonalBook;
   /** Custom Lichess Explorer request queue (defaults to `defaultExplorerQueue`). */
@@ -899,6 +928,7 @@ export async function rankUserNodeCandidates(
   evaluateMoveDropCp?: AutoBuildBranchOptions['evaluateMoveDropCp'],
   personalBook?: PersonalBook,
   depthFromAnchor = 0,
+  signal?: AbortSignal,
 ): Promise<RepertoireEdge[]> {
   const totalFromMoves = response.moves.reduce(
     (sum, m) => sum + (m.white ?? 0) + (m.draws ?? 0) + (m.black ?? 0),
@@ -930,11 +960,17 @@ export async function rankUserNodeCandidates(
     const drawRate = raw.draws / gameCount;
     const pickRate = gameCount / totalPositionGames;
 
-    const explicitDrop =
+    const engine =
       evaluateMoveDropCp !== undefined
-        ? await evaluateMoveDropCp(fenBefore, resolved.uci, raw)
+        ? toCandidateEngineEval(await evaluateMoveDropCp(fenBefore, resolved.uci, raw, { signal }))
         : undefined;
-    const evalLossCp = explicitDrop ?? raw.evalLossCp ?? 0;
+    // Write real engine data back onto the explorer move so later sharpness analysis of the
+    // same response (e.g. Cyborg candidate cards) uses Stockfish MultiPV instead of heuristics.
+    if (engine?.evalCp !== undefined) raw.evalCp = engine.evalCp;
+    if (engine?.multiPvEvalsCp && engine.multiPvEvalsCp.length > 0) {
+      raw.multiPvEvalsCp = engine.multiPvEvalsCp;
+    }
+    const evalLossCp = engine?.evalLossCp ?? raw.evalLossCp ?? 0;
     const personalMoveStat = personalNode?.playerMoves[resolved.uci];
 
     const venomScore = computeVenomScore(
@@ -1321,6 +1357,7 @@ export async function scanRepertoireGaps(
         opts.evaluateMoveDropCp,
         opts.personalBook,
         current.depth + 1,
+        opts.signal,
       );
       if (rankedReplies.length === 0) continue;
 
@@ -1565,6 +1602,7 @@ export async function autoBuildRepertoireBranch(
         opts.evaluateMoveDropCp,
         opts.personalBook,
         ply,
+        opts.signal,
       );
       if (!capturedTopCandidates) {
         topCandidates = ranked.slice(0, cyborgTopN);

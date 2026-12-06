@@ -590,6 +590,7 @@ function AutoBuilderDialog({
         evaluateMoveDropCp,
         effectivePersonalBook,
         item.ply,
+        signal,
       );
 
       const rawCandidates =

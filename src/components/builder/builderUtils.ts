@@ -9,6 +9,7 @@ import {
   MIN_CANDIDATE_GAMES_PRESETS,
   scanRepertoireGaps,
   selectOpponentReplies,
+  toCandidateEngineEval,
 } from '../../core/lichessAutoBuilder';
 export {
   DEFAULT_MIN_CANDIDATE_GAMES,
@@ -528,20 +529,29 @@ export function createAntiDryEvalDropGate(options: {
     return baseEvaluateMoveDropCp;
   }
 
-  return async (fenBefore: NormalizedFen, uci: string, rawMove: LichessExplorerMove) => {
+  return async (fenBefore: NormalizedFen, uci: string, rawMove: LichessExplorerMove, context) => {
+    // Run the base (Stockfish) evaluator first so the cliff uses real MultiPV 3 when available.
+    const engine = baseEvaluateMoveDropCp
+      ? toCandidateEngineEval(await baseEvaluateMoveDropCp(fenBefore, uci, rawMove, context))
+      : undefined;
+    const enrichedMove: LichessExplorerMove = {
+      ...rawMove,
+      ...(engine?.evalCp !== undefined ? { evalCp: engine.evalCp } : {}),
+      ...(engine?.multiPvEvalsCp && engine.multiPvEvalsCp.length > 0
+        ? { multiPvEvalsCp: engine.multiPvEvalsCp }
+        : {}),
+    };
+
     const total = (rawMove.white ?? 0) + (rawMove.draws ?? 0) + (rawMove.black ?? 0);
     const drawRate = total > 0 ? (rawMove.draws ?? 0) / total : 0;
     const nextFen = resolveNextFenForExplorerMove(fenBefore, rawMove, uci) ?? fenBefore;
-    const multiPv = resolveMultiPvEvals(rawMove);
+    const multiPv = resolveMultiPvEvals(enrichedMove);
     const metrics = computeSharpnessAndCliff(multiPv, drawRate, nextFen);
 
-    if (metrics.isDry || metrics.opponentCliffCp < minOpponentCliffCp) {
-      return maxEvalDropCp + 1000;
-    }
-
-    if (baseEvaluateMoveDropCp) {
-      return await baseEvaluateMoveDropCp(fenBefore, uci, rawMove);
-    }
-    return rawMove.evalLossCp ?? 0;
+    const evalLossCp =
+      metrics.isDry || metrics.opponentCliffCp < minOpponentCliffCp
+        ? maxEvalDropCp + 1000
+        : (engine?.evalLossCp ?? rawMove.evalLossCp ?? 0);
+    return { ...engine, evalLossCp };
   };
 }

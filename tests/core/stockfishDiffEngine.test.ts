@@ -81,6 +81,45 @@ describe('StockfishUciBridge — MultiPV 3, cancellation (stop), and WASM fallba
     expect(res.lines.map((l) => l.multipv)).toEqual([1, 2, 3]);
   });
 
+  it('ignores a duplicated bestmove from the previous search (Stockfish WASM quirk)', async () => {
+    let search = 0;
+    const { worker, emit } = createMockUciWorker((_pos, _go, emitLine) => {
+      search += 1;
+      if (search === 1) {
+        emitLine('info depth 12 multipv 1 score cp 30 pv d7d5 c2c4');
+        emitLine('bestmove d7d5 ponder c2c4');
+      } else {
+        // The engine's real output for search 2 arrives a moment later.
+        setTimeout(() => {
+          emitLine('info depth 12 multipv 1 score cp 0 pv d7d5 d2d4');
+          emitLine('info depth 12 multipv 2 score cp -10 pv g8f6 c2c4');
+          emitLine('bestmove d7d5 ponder d2d4');
+        }, 5);
+      }
+    });
+
+    const bridge = new StockfishUciBridge(worker, 3);
+    await bridge.evaluatePosition('rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1', { depth: 12 });
+    const second = bridge.evaluatePosition('rnbqkbnr/pppppppp/8/8/8/5N2/PPPPPPPP/RNBQKB1R b KQkq - 1 1', { depth: 12 });
+    // A stray duplicate of search 1's bestmove lands after search 2's `go`.
+    await Promise.resolve();
+    emit('bestmove d7d5 ponder c2c4');
+
+    const res = await second;
+    expect(res.lines).toHaveLength(2);
+    expect(res.pv).toEqual(['d7d5', 'd2d4']);
+  });
+
+  it('resolves positions with no legal moves via the fallback engine', async () => {
+    const bridge = new StockfishUciBridge(createFallbackUciWorker(), 3);
+    // Fool's mate: White is checkmated.
+    const res = await bridge.evaluatePosition('rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3', {
+      depth: 4,
+    });
+    expect(res.bestMoveUci).toBe('0000');
+    expect(res.lines).toHaveLength(0);
+  });
+
   it('sends "stop" to cancel an in-flight search when a new request arrives', async () => {
     let callCount = 0;
     const { worker, receivedCommands } = createMockUciWorker((_pos, _go, emit) => {
