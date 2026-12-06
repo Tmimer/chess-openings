@@ -55,7 +55,7 @@ function buildMockExplorerResponse(rawFen: string | null): LichessExplorerRespon
   }
 
   const legalMoves = chess.moves({ verbose: true }).slice(0, 4)
-  const gameCounts = [640, 220, 75, 25]
+  const gameCounts = [6400, 2200, 1200, 250]
   let totalWhite = 0
   let totalDraws = 0
   let totalBlack = 0

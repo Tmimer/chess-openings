@@ -207,6 +207,45 @@ export interface VenomConfig {
   maxEvalDropCp: number;
   /** Maximum tree depth in plies. */
   maxDepthPlies: number;
+  /** Minimum Lichess Explorer games required for a candidate user move at the search anchor (default `1000`). */
+  minCandidateGames?: number;
+}
+
+/** Explicit search anchor mode for the Venom Auto-Builder. */
+export type SearchAnchorMode = 'tabiya' | 'current-board' | 'fill-gaps';
+
+/** One ply along a repertoire opening stem / path. */
+export interface OpeningStemPly {
+  ply: number;
+  turn: Color;
+  uci: string;
+  san: string;
+  label: string;
+  fenBefore: NormalizedFen;
+  fenAfter: NormalizedFen;
+}
+
+/** Auto-detected canonical tabiya or initial trunk for a repertoire. */
+export interface DetectedOpeningStem {
+  rootFen: NormalizedFen;
+  fullTrail: OpeningStemPly[];
+  defaultLockedPlyCount: number;
+  tabiyaFen: NormalizedFen;
+  formattedTabiyaLine: string;
+}
+
+/** An uncovered common opponent reply after the tabiya detected in Mode C gap scanning. */
+export interface RepertoireGap {
+  opponentNodeFen: NormalizedFen;
+  depthFromAnchor: number;
+  moveHistorySan: string[];
+  opponentMoveUci: string;
+  opponentMoveSan: string;
+  userTargetFen: NormalizedFen;
+  opponentMoveGames: number;
+  opponentPickRate: number;
+  recommendedReply?: RepertoireEdge;
+  topCandidates: RepertoireEdge[];
 }
 
 /* -------------------------------------------------------------------------- */

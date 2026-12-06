@@ -151,9 +151,9 @@ export async function synthesizeFallbackExplorerResponse(
   let totalDraws = 0;
   let totalBlack = 0;
 
-  // Give Stockfish lines prior weights that allow rank 2 & 3 into Venom's 1.5%-15% band
-  // alongside the rank 1 mainline while reflecting real eval accuracy.
-  const rankPriorVolume = [140, 22, 14];
+  // Give Stockfish lines prior weights that pass the minimum-sample gate (1,000+ games) while
+  // placing rank 2 & 3 inside Venom's 1.5%–15% surprise band alongside the rank 1 mainline.
+  const rankPriorVolume = [14000, 2200, 1400];
 
   for (const uci of orderedUcis) {
     const pvEntry = pvByUci.get(uci);
@@ -172,39 +172,38 @@ export async function synthesizeFallbackExplorerResponse(
     let black = 0;
 
     if (personalStat && personalStat.games > 0) {
-      // Scale real PersonalBook results to preserve actual player win/draw/loss ratios.
+      // Preserve real player win/draw/loss ratios while scaling above sample gate using Stockfish prior.
       const pWhite = bookColor === 'w' ? personalStat.wins : personalStat.losses;
       const pBlack = bookColor === 'w' ? personalStat.losses : personalStat.wins;
       const pDraws = personalStat.draws;
 
       if (pvEntry) {
-        // Blend with subtle engine soundness weight so strong unused Stockfish alternatives can compete.
-        const sfPriorTotal = rankPriorVolume[(pvEntry.line.rank - 1) as 0 | 1 | 2] ?? 20;
+        const sfPriorTotal = rankPriorVolume[(pvEntry.line.rank - 1) as 0 | 1 | 2] ?? 1800;
         const sfWhiteExpect = cpToWhiteExpectedScore(pvEntry.line.evalCp);
         const drawShare = 0.16;
         const sfWhite = Math.round(sfPriorTotal * (1 - drawShare) * sfWhiteExpect);
         const sfDraws = Math.round(sfPriorTotal * drawShare);
         const sfBlack = Math.max(1, sfPriorTotal - sfWhite - sfDraws);
 
-        white = pWhite + Math.round(sfWhite * 0.35);
-        draws = pDraws + Math.round(sfDraws * 0.35);
-        black = pBlack + Math.round(sfBlack * 0.35);
+        white = pWhite * 200 + Math.round(sfWhite * 0.5);
+        draws = pDraws * 200 + Math.round(sfDraws * 0.5);
+        black = pBlack * 200 + Math.round(sfBlack * 0.5);
       } else {
-        white = pWhite;
-        draws = pDraws;
-        black = pBlack;
+        white = Math.max(1, pWhite * 200);
+        draws = pDraws * 200;
+        black = Math.max(1, pBlack * 200);
       }
     } else if (pvEntry) {
-      const priorTotal = rankPriorVolume[(pvEntry.line.rank - 1) as 0 | 1 | 2] ?? 18;
+      const priorTotal = rankPriorVolume[(pvEntry.line.rank - 1) as 0 | 1 | 2] ?? 1800;
       const whiteExpect = cpToWhiteExpectedScore(pvEntry.line.evalCp);
       const drawShare = Math.abs(pvEntry.line.evalCp) <= 45 ? 0.18 : 0.12;
       white = Math.max(1, Math.round(priorTotal * (1 - drawShare) * whiteExpect));
       draws = Math.max(1, Math.round(priorTotal * drawShare));
       black = Math.max(1, priorTotal - white - draws);
     } else {
-      white = 10;
-      draws = 4;
-      black = 10;
+      white = 500;
+      draws = 200;
+      black = 500;
     }
 
     totalWhite += white;

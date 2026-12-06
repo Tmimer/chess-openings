@@ -10,7 +10,7 @@ import {
 } from '../../core/lichessAutoBuilder';
 import type { LichessExplorerResponse } from '../../core/lichessAutoBuilder';
 import { createEmptyPersonalBook, indexGamesBatch } from '../../core/personalBookEngine';
-import { normalizeFen, STANDARD_START_FEN } from '../../core/pgnCompiler';
+import { compilePgnToRepertoire, normalizeFen, STANDARD_START_FEN } from '../../core/pgnCompiler';
 import { fromFsrsCard } from '../../core/types';
 import type { PersonalBook, Repertoire } from '../../core/types';
 import { AutoBuilderModal } from './AutoBuilderModal';
@@ -138,6 +138,7 @@ describe('AutoBuilderModal', () => {
       maxSurpriseFreq: 0.12,
       maxEvalDropCp: 50,
       maxDepthPlies: 10,
+      minCandidateGames: 1000,
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Save Repertoire' }));
@@ -165,30 +166,30 @@ describe('AutoBuilderModal', () => {
     const queue = makeMockExplorerQueue(
       {
         [startFen]: {
-          white: 520,
-          draws: 220,
-          black: 260,
+          white: 10400,
+          draws: 4400,
+          black: 5200,
           moves: [
-            { uci: 'e2e4', san: 'e4', white: 420, draws: 180, black: 200, evalCp: 32, evalLossCp: 0 },
-            { uci: 'd2d4', san: 'd4', white: 75, draws: 20, black: 15, evalCp: 28, evalLossCp: 4 },
-            { uci: 'g1f3', san: 'Nf3', white: 25, draws: 20, black: 45, evalCp: 15, evalLossCp: 17 },
+            { uci: 'e2e4', san: 'e4', white: 8400, draws: 3600, black: 4000, evalCp: 32, evalLossCp: 0 },
+            { uci: 'd2d4', san: 'd4', white: 1500, draws: 400, black: 300, evalCp: 28, evalLossCp: 4 },
+            { uci: 'g1f3', san: 'Nf3', white: 500, draws: 400, black: 900, evalCp: 15, evalLossCp: 17 },
           ],
         },
         [afterD4]: {
-          white: 40,
-          draws: 20,
-          black: 40,
+          white: 800,
+          draws: 400,
+          black: 800,
           moves: [
-            { uci: 'd7d5', san: 'd5', white: 40, draws: 20, black: 40 },
+            { uci: 'd7d5', san: 'd5', white: 800, draws: 400, black: 800 },
           ],
         },
         [afterD4D5]: {
-          white: 60,
-          draws: 20,
-          black: 20,
+          white: 1200,
+          draws: 400,
+          black: 400,
           moves: [
-            { uci: 'c2c4', san: 'c4', white: 50, draws: 15, black: 15, evalCp: 35, evalLossCp: 0 },
-            { uci: 'g1f3', san: 'Nf3', white: 10, draws: 5, black: 5, evalCp: 18, evalLossCp: 17 },
+            { uci: 'c2c4', san: 'c4', white: 1000, draws: 300, black: 300, evalCp: 35, evalLossCp: 0 },
+            { uci: 'g1f3', san: 'Nf3', white: 200, draws: 100, black: 100, evalCp: 18, evalLossCp: 17 },
           ],
         },
         [afterD4D5C4]: {
@@ -231,7 +232,8 @@ describe('AutoBuilderModal', () => {
     const d4Card = screen.getByTestId('cyborg-candidate-d2d4');
     expect(d4Card.textContent).toContain('d4');
     expect(d4Card.textContent).toContain('Venom');
-    expect(d4Card.textContent).toContain('Pick 11.0%'); // 110 / 1000
+    expect(d4Card.textContent).toContain('2,200 games · 68.2% Win');
+    expect(d4Card.textContent).toContain('Pick 11.0%'); // 2,200 / 20,000
     expect(d4Card.textContent).toContain('Eval +0.28');
     expect(d4Card.textContent).toContain('Win 68.2%'); // 75 / 110
     expect(d4Card.textContent).toContain('Draw 18.2%'); // 20 / 110
@@ -310,22 +312,22 @@ describe('AutoBuilderModal', () => {
 
     const queue = makeMockExplorerQueue({
       [startFen]: {
-        white: 600,
-        draws: 200,
-        black: 200,
-        moves: [{ uci: 'e2e4', san: 'e4', white: 600, draws: 200, black: 200 }],
+        white: 12000,
+        draws: 4000,
+        black: 4000,
+        moves: [{ uci: 'e2e4', san: 'e4', white: 12000, draws: 4000, black: 4000 }],
       },
       [afterE4]: {
-        white: 400,
-        draws: 200,
-        black: 400,
-        moves: [{ uci: 'e7e5', san: 'e5', white: 400, draws: 200, black: 400 }],
+        white: 8000,
+        draws: 4000,
+        black: 8000,
+        moves: [{ uci: 'e7e5', san: 'e5', white: 8000, draws: 4000, black: 8000 }],
       },
       [afterE4E5]: {
-        white: 650,
-        draws: 150,
-        black: 200,
-        moves: [{ uci: 'g1f3', san: 'Nf3', white: 650, draws: 150, black: 200, evalCp: 30 }],
+        white: 13000,
+        draws: 3000,
+        black: 4000,
+        moves: [{ uci: 'g1f3', san: 'Nf3', white: 13000, draws: 3000, black: 4000, evalCp: 30 }],
       },
       [afterE4E5Nf3]: { white: 0, draws: 0, black: 0, moves: [] },
     });
@@ -365,18 +367,18 @@ describe('AutoBuilderModal', () => {
 
     const blackQueue = makeMockExplorerQueue({
       [startFen]: {
-        white: 500,
-        draws: 200,
-        black: 300,
-        moves: [{ uci: 'e2e4', san: 'e4', white: 500, draws: 200, black: 300 }],
+        white: 10000,
+        draws: 4000,
+        black: 6000,
+        moves: [{ uci: 'e2e4', san: 'e4', white: 10000, draws: 4000, black: 6000 }],
       },
       [afterE4]: {
-        white: 400,
-        draws: 200,
-        black: 400,
+        white: 8000,
+        draws: 4000,
+        black: 8000,
         moves: [
-          { uci: 'c7c5', san: 'c5', white: 35, draws: 15, black: 50, evalCp: -10, evalLossCp: 5 },
-          { uci: 'e7e5', san: 'e5', white: 365, draws: 185, black: 350, evalCp: -15, evalLossCp: 10 },
+          { uci: 'c7c5', san: 'c5', white: 700, draws: 300, black: 1000, evalCp: -10, evalLossCp: 5 },
+          { uci: 'e7e5', san: 'e5', white: 7300, draws: 3700, black: 7000, evalCp: -15, evalLossCp: 10 },
         ],
       },
       [afterE4C5]: { white: 0, draws: 0, black: 0, moves: [] },
@@ -490,31 +492,31 @@ describe('AutoBuilderModal', () => {
 
     const queue = makeMockExplorerQueue({
       [startFen]: {
-        white: 550,
-        draws: 200,
-        black: 250,
-        moves: [{ uci: 'e2e4', san: 'e4', white: 550, draws: 200, black: 250, evalCp: 30, evalLossCp: 0 }],
+        white: 11000,
+        draws: 4000,
+        black: 5000,
+        moves: [{ uci: 'e2e4', san: 'e4', white: 11000, draws: 4000, black: 5000, evalCp: 30, evalLossCp: 0 }],
       },
       [afterE4]: {
-        white: 500,
-        draws: 200,
-        black: 300,
+        white: 10000,
+        draws: 4000,
+        black: 6000,
         moves: [
-          { uci: 'e7e5', san: 'e5', white: 360, draws: 140, black: 200 },
-          { uci: 'c7c5', san: 'c5', white: 140, draws: 60, black: 100 },
+          { uci: 'e7e5', san: 'e5', white: 7200, draws: 2800, black: 4000 },
+          { uci: 'c7c5', san: 'c5', white: 2800, draws: 1200, black: 2000 },
         ],
       },
       [afterE4C5]: {
-        white: 520,
-        draws: 180,
-        black: 300,
+        white: 10400,
+        draws: 3600,
+        black: 6000,
         moves: [
           {
             uci: 'd2d4',
             san: 'd4',
-            white: 62,
-            draws: 8,
-            black: 30,
+            white: 1240,
+            draws: 160,
+            black: 600,
             evalCp: 25,
             evalLossCp: 5,
             multiPvEvalsCp: [25, -45, -90],
@@ -522,9 +524,9 @@ describe('AutoBuilderModal', () => {
           {
             uci: 'c2c3',
             san: 'c3',
-            white: 45,
-            draws: 55,
-            black: 50,
+            white: 900,
+            draws: 1100,
+            black: 1000,
             evalCp: 10,
             evalLossCp: 12,
             multiPvEvalsCp: [10, 5, 2],
@@ -585,39 +587,39 @@ describe('AutoBuilderModal', () => {
 
     const queue = makeMockExplorerQueue({
       [startFen]: {
-        white: 500,
-        draws: 300,
-        black: 200,
+        white: 10000,
+        draws: 6000,
+        black: 4000,
         moves: [
           // High draw (55% draw) + flat MultiPV (cliff = 4 cp) -> should be filtered out by Anti-Dry
           {
             uci: 'e2e4',
             san: 'e4',
-            white: 250,
-            draws: 550,
-            black: 200,
+            white: 5000,
+            draws: 11000,
+            black: 4000,
             evalCp: 20,
             evalLossCp: 0,
             multiPvEvalsCp: [20, 17, 15],
           },
-          // Sharp, low draw (10% draw) + high opponent cliff (|35 - (-55)| = 90cp, |35 - (-80)| = 115cp -> cliff = 100 cp)
+          // Sharp, low draw (10% draw) + high opponent cliff (cliff = 100 cp)
           {
             uci: 'd2d4',
             san: 'd4',
-            white: 70,
-            draws: 10,
-            black: 20,
+            white: 1400,
+            draws: 200,
+            black: 400,
             evalCp: 28,
             evalLossCp: 4,
             multiPvEvalsCp: [35, -55, -80],
           },
-          // Low draw (15%) but modest cliff (|22 - (-3)| = 25cp) -> filtered out when Min Opponent Cliff is set to 60 cp
+          // Low draw (15%) but modest cliff (26cp) -> filtered out when Min Opponent Cliff is set to 60 cp
           {
             uci: 'c2c4',
             san: 'c4',
-            white: 60,
-            draws: 15,
-            black: 25,
+            white: 1200,
+            draws: 300,
+            black: 500,
             evalCp: 22,
             evalLossCp: 6,
             multiPvEvalsCp: [22, -3, -8],
@@ -716,5 +718,108 @@ describe('AutoBuilderModal', () => {
     } finally {
       setLichessToken('');
     }
+  });
+
+  it('locks the Smith-Morra tabiya stem, supports Current Board & Fill Gaps modes, and filters 1-game flukes in Cyborg UI', async () => {
+    const smithMorraPgn =
+      '[Event "Smith-Morra Gambit"]\n[Result "*"]\n\n1. e4 c5 2. d4 cxd4 3. c3 dxc3 4. Nxc3 Nc6 5. Nf3 *';
+    const existingRep = compilePgnToRepertoire(smithMorraPgn, 'Smith-Morra Gambit', 'w', {
+      id: 'seed-smith-morra-gambit',
+      now: NOW,
+    });
+
+    const after4Nxc3 = normalizeFen('rnbqkbnr/pp1ppppp/8/8/4P3/2N5/PP3PPP/R1BQKBNR b KQkq - 0 4');
+    const after4Nxc3Nc6 = normalizeFen('r1bqkbnr/pp1ppppp/2n5/8/4P3/2N5/PP3PPP/R1BQKBNR w KQkq - 0 5');
+    const after4Nxc3E6 = normalizeFen('rnbqkbnr/pp1p1ppp/4p3/8/4P3/2N5/PP3PPP/R1BQKBNR w KQkq - 0 5');
+
+    const requestedUrls: string[] = [];
+    const queue = makeMockExplorerQueue(
+      {
+        [after4Nxc3]: {
+          white: 15_000,
+          draws: 5_000,
+          black: 10_000,
+          moves: [
+            { uci: 'b8c6', san: 'Nc6', white: 11_000, draws: 3_500, black: 7_500 },
+            // Uncovered common reply 4...e6
+            { uci: 'e7e6', san: 'e6', white: 4_000, draws: 1_500, black: 2_500 },
+          ],
+        },
+        [after4Nxc3Nc6]: {
+          white: 18_000,
+          draws: 4_000,
+          black: 8_000,
+          moves: [
+            // 1-game 100% win fluke -> must be hidden by Min Candidate Games (1,000)
+            { uci: 'a2a3', san: 'a3', white: 1, draws: 0, black: 0, evalCp: 10, evalLossCp: 5 },
+            // Legit 2,400-game 60% win sideline
+            { uci: 'f1c4', san: 'Bc4', white: 1440, draws: 160, black: 800, evalCp: 22, evalLossCp: 6 },
+            // Legit 20,000-game mainline
+            { uci: 'g1f3', san: 'Nf3', white: 10000, draws: 4000, black: 6000, evalCp: 28, evalLossCp: 0 },
+          ],
+        },
+        [after4Nxc3E6]: {
+          white: 4500,
+          draws: 1200,
+          black: 2300,
+          moves: [
+            { uci: 'g1f3', san: 'Nf3', white: 2800, draws: 700, black: 1500, evalCp: 25, evalLossCp: 0 },
+          ],
+        },
+      },
+      requestedUrls,
+    );
+
+    render(
+      <AutoBuilderModal
+        open={true}
+        onClose={vi.fn()}
+        onComplete={vi.fn()}
+        existingRepertoire={existingRep}
+        currentBoardFen={after4Nxc3Nc6}
+        currentBoardSanPath={['1.e4', 'c5', '2.d4', 'cxd4', '3.c3', 'dxc3', '4.Nxc3', 'Nc6']}
+        queue={queue}
+        now={() => NOW}
+      />,
+    );
+
+    // Mode A defaults to locked Smith-Morra stem
+    expect(screen.getByTestId('locked-stem-summary').textContent).toContain(
+      '1.e4 c5 2.d4 cxd4 3.c3 dxc3 4.Nxc3',
+    );
+    expect(screen.getByTestId('min-candidate-games-value').textContent).toBe('1,000 games');
+
+    // Step stem forward/back with +/- controls
+    fireEvent.click(screen.getByTestId('stem-lock-ply-btn'));
+    expect(screen.getByTestId('locked-stem-summary').textContent).toContain('4... Nc6'.replace('4... ', ''));
+    fireEvent.click(screen.getByTestId('stem-unlock-ply-btn'));
+    expect(screen.getByTestId('locked-stem-summary').textContent).toContain(
+      '1.e4 c5 2.d4 cxd4 3.c3 dxc3 4.Nxc3',
+    );
+
+    // Run Cyborg in Mode A -> must NOT query Move 1, only after 4.Nxc3
+    fireEvent.click(screen.getByRole('button', { name: 'Start Cyborg Mode' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('cyborg-panel')).toBeDefined();
+    });
+
+    expect(requestedUrls.some((u) => u.includes(encodeURIComponent(STANDARD_START_FEN.split(' ')[0]!)))).toBe(false);
+    // 1-game fluke a3 must be filtered out; Bc4 displays exact game count badge
+    expect(screen.queryByTestId('cyborg-candidate-a2a3')).toBeNull();
+    expect(screen.getByTestId('candidate-games-badge-f1c4').textContent).toBe('2,400 games · 60.0% Win');
+
+    // Switch back to config, test Mode B (Current Board Position) & Mode C (Fill Repertoire Gaps)
+    fireEvent.click(screen.getByRole('button', { name: 'Reset Configuration' }));
+    fireEvent.click(screen.getByTestId('anchor-mode-current-board'));
+    expect(screen.getByTestId('current-board-anchor-panel').textContent).toContain('4.Nxc3');
+
+    fireEvent.click(screen.getByTestId('anchor-mode-fill-gaps'));
+    fireEvent.click(screen.getByRole('button', { name: 'Auto-Crawl Repertoire' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('ready-discovered-gaps')).toBeDefined();
+    });
+    expect(screen.getByTestId('ready-discovered-gaps').textContent).toContain('e6');
+    expect(screen.getByTestId('ready-discovered-gaps').textContent).toContain('Nf3');
   });
 });

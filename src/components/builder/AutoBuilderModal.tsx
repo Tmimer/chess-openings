@@ -1,14 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { clsx } from 'clsx';
 import { createEmptyCard } from 'ts-fsrs';
-import { Bot, Check, Flame, GitBranch, KeyRound, Loader2, Play, Sparkles, UserCheck, X } from 'lucide-react';
+import { Bot, Check, Flame, GitBranch, KeyRound, Loader2, Lock, MapPin, Minus, Play, Plus, SearchCheck, Sparkles, UserCheck, X } from 'lucide-react';
 import { synthesizeFallbackExplorerResponse } from '../../core/explorerFallback';
 import {
   autoBuildRepertoireBranch,
   buildExplorerRequestUrl,
+  computeEffectiveMinGames,
+  DEFAULT_MIN_CANDIDATE_GAMES,
   defaultExplorerQueue,
+  detectOpeningStem,
+  findSanPathToFen,
+  formatStemLine,
   LichessExplorerQueue,
+  MIN_CANDIDATE_GAMES_PRESETS,
   rankUserNodeCandidates,
+  scanRepertoireGaps,
 } from '../../core/lichessAutoBuilder';
 import {
   getLichessToken,
@@ -25,9 +32,12 @@ import { fromFsrsCard } from '../../core/types';
 import type {
   Color,
   NormalizedFen,
+  OpeningStemPly,
   PersonalBook,
   Repertoire,
   RepertoireEdge,
+  RepertoireGap,
+  SearchAnchorMode,
   VenomConfig,
 } from '../../core/types';
 import { formatCp } from '../board/chessUtils';
@@ -72,6 +82,12 @@ export interface AutoBuilderModalProps {
   existingRepertoire?: Repertoire;
   /** Optional starting FEN override when opening the modal. */
   initialFen?: string;
+  /** Currently selected board FEN from DrillArena / VariationTree (for Mode B: Current Board Position). */
+  currentBoardFen?: string;
+  /** Pre-formatted SAN path to `currentBoardFen`. */
+  currentBoardSanPath?: string[];
+  /** Optional initial Search Anchor Mode (defaults to `'tabiya'`). */
+  initialAnchorMode?: SearchAnchorMode;
   /** Optional indexed PersonalBook (OpeningTree book) for personal opponent bias & habit replacement alerts. */
   personalBook?: PersonalBook | null;
   /** Optional dual personal books keyed by color (`white` / `black`). */
@@ -97,6 +113,7 @@ interface CyborgQueueItem {
   ply: number;
   lineSan: string[];
   facedOpponentMoveGames?: number;
+  isGapTarget?: boolean;
 }
 
 interface CyborgDecision {
@@ -182,6 +199,9 @@ function AutoBuilderDialog({
   onComplete,
   existingRepertoire,
   initialFen,
+  currentBoardFen,
+  currentBoardSanPath,
+  initialAnchorMode,
   personalBook,
   personalBooks,
   initialBiasByPersonalBook,
@@ -195,10 +215,18 @@ function AutoBuilderDialog({
   const explorerQueue = queue ?? defaultExplorerQueue;
   const startingSeedFen = initialFen ?? existingRepertoire?.rootFen ?? STANDARD_START_FEN;
 
+  const detectedStem = useMemo(
+    () => detectOpeningStem(existingRepertoire, startingSeedFen, existingRepertoire?.name),
+    [existingRepertoire, startingSeedFen],
+  );
+
   const [name, setName] = useState(existingRepertoire?.name ?? 'Venom Repertoire');
   const [color, setColor] = useState<Color>(existingRepertoire?.color ?? 'w');
   const [presetId, setPresetId] = useState<string>(() => detectInitialPresetId(startingSeedFen));
   const [customFen, setCustomFen] = useState<string>(startingSeedFen);
+  const [anchorMode, setAnchorMode] = useState<SearchAnchorMode>(initialAnchorMode ?? 'tabiya');
+  const [lockedPlyCount, setLockedPlyCount] = useState<number>(() => detectedStem.defaultLockedPlyCount);
+  const [discoveredGaps, setDiscoveredGaps] = useState<RepertoireGap[]>([]);
   const [ratings, setRatings] = useState<number[]>(DEFAULT_VENOM_CONFIG.ratings);
   const [speeds, setSpeeds] = useState<LichessSpeed[]>([...DEFAULT_VENOM_CONFIG.speeds]);
   const [style, setStyle] = useState<StylePreset>(DEFAULT_VENOM_CONFIG.style);
@@ -213,6 +241,9 @@ function AutoBuilderDialog({
   );
   const [maxEvalDropCp, setMaxEvalDropCp] = useState<number>(DEFAULT_VENOM_CONFIG.maxEvalDropCp);
   const [maxDepthPlies, setMaxDepthPlies] = useState<number>(DEFAULT_VENOM_CONFIG.maxDepthPlies);
+  const [minCandidateGames, setMinCandidateGames] = useState<number>(
+    DEFAULT_VENOM_CONFIG.minCandidateGames ?? DEFAULT_MIN_CANDIDATE_GAMES,
+  );
 
   const hasProvidedPersonalBook = Boolean(
     personalBook || personalBooks?.white || personalBooks?.black,
@@ -315,6 +346,39 @@ function AutoBuilderDialog({
     }
   }, [rawStartFen]);
 
+  const effectiveCurrentBoardFen: NormalizedFen | null = useMemo(() => {
+    const candidate = currentBoardFen ?? existingRepertoire?.rootFen;
+    if (!candidate) return normalizedStartFen;
+    try {
+      return normalizeFen(candidate);
+    } catch {
+      return normalizedStartFen;
+    }
+  }, [currentBoardFen, existingRepertoire?.rootFen, normalizedStartFen]);
+
+  const effectiveBoardSanPath: string[] = useMemo(() => {
+    if (currentBoardSanPath && currentBoardSanPath.length > 0) {
+      return currentBoardSanPath;
+    }
+    if (!effectiveCurrentBoardFen) return [];
+    return findSanPathToFen(existingRepertoire, effectiveCurrentBoardFen).map((s) => s.label);
+  }, [currentBoardSanPath, existingRepertoire, effectiveCurrentBoardFen]);
+
+  const lockedStemSlice: OpeningStemPly[] = useMemo(
+    () => (anchorMode === 'tabiya' || anchorMode === 'fill-gaps' ? detectedStem.fullTrail.slice(0, lockedPlyCount) : []),
+    [anchorMode, detectedStem.fullTrail, lockedPlyCount],
+  );
+
+  const effectiveAnchorFen: NormalizedFen | null = useMemo(() => {
+    if (anchorMode === 'current-board') {
+      return effectiveCurrentBoardFen ?? normalizedStartFen;
+    }
+    if (lockedStemSlice.length > 0) {
+      return lockedStemSlice[lockedStemSlice.length - 1]!.fenAfter;
+    }
+    return normalizedStartFen;
+  }, [anchorMode, effectiveCurrentBoardFen, lockedStemSlice, normalizedStartFen]);
+
   const config: VenomConfig = useMemo(
     () => ({
       ratings: [...ratings].sort((a, b) => a - b),
@@ -325,8 +389,19 @@ function AutoBuilderDialog({
       maxSurpriseFreq: maxSurprisePct / 100,
       maxEvalDropCp,
       maxDepthPlies,
+      minCandidateGames,
     }),
-    [ratings, speeds, style, minOpponentFreqPct, minSurprisePct, maxSurprisePct, maxEvalDropCp, maxDepthPlies],
+    [
+      ratings,
+      speeds,
+      style,
+      minOpponentFreqPct,
+      minSurprisePct,
+      maxSurprisePct,
+      maxEvalDropCp,
+      maxDepthPlies,
+      minCandidateGames,
+    ],
   );
 
   const validationError = useMemo(() => {
@@ -334,8 +409,11 @@ function AutoBuilderDialog({
     if (ratings.length === 0) return 'Select at least one target Lichess rating bracket.';
     if (speeds.length === 0) return 'Select at least one time control speed.';
     if (!name.trim()) return 'Enter a repertoire name.';
+    if (anchorMode === 'fill-gaps' && !existingRepertoire) {
+      return 'Fill Repertoire Gaps requires an active repertoire.';
+    }
     return null;
-  }, [fenError, ratings.length, speeds.length, name]);
+  }, [fenError, ratings.length, speeds.length, name, anchorMode, existingRepertoire]);
 
   const isBusy = phase === 'crawling';
   const inputsLocked = phase !== 'idle';
@@ -347,6 +425,7 @@ function AutoBuilderDialog({
     const preset = OPENING_PRESETS.find((p) => p.id === nextId);
     if (preset) {
       setCustomFen(preset.fen);
+      setLockedPlyCount(0);
       if (!existingRepertoire) setColor(preset.suggestedColor);
     }
   };
@@ -414,6 +493,13 @@ function AutoBuilderDialog({
     const queueItems = [...initialQueue];
     const rootBlackToMove = rep.rootFen.split(' ')[1] === 'b';
 
+    const anchorPlyOffset =
+      anchorMode === 'current-board'
+        ? effectiveBoardSanPath.length
+        : anchorMode === 'tabiya' || anchorMode === 'fill-gaps'
+          ? lockedStemSlice.length
+          : 0;
+
     while (queueItems.length > 0) {
       if (signal.aborted) {
         throw signal.reason ?? new DOMException('Aborted', 'AbortError');
@@ -421,13 +507,13 @@ function AutoBuilderDialog({
 
       const item = queueItems.shift()!;
       const remaining = config.maxDepthPlies - item.ply;
-      if (remaining <= 0) continue;
+      if (!item.isGapTarget && remaining <= 0) continue;
 
       const prevRemaining = visitedPliesRef.current.get(item.fen);
-      if (prevRemaining !== undefined && prevRemaining >= remaining) {
+      if (!item.isGapTarget && prevRemaining !== undefined && prevRemaining >= remaining) {
         continue;
       }
-      visitedPliesRef.current.set(item.fen, remaining);
+      visitedPliesRef.current.set(item.fen, Math.max(1, remaining));
 
       const node = ensureNodeOnRepertoire(rep, item.fen);
       setProgressNodes(Object.keys(rep.nodes).length);
@@ -453,7 +539,10 @@ function AutoBuilderDialog({
           childItems.push({
             fen: reply.nextFen,
             ply: item.ply + 1,
-            lineSan: [...item.lineSan, formatPlySan(node.turn, item.ply, reply.san, rootBlackToMove)],
+            lineSan: [
+              ...item.lineSan,
+              formatPlySan(node.turn, item.ply + anchorPlyOffset, reply.san, rootBlackToMove),
+            ],
             facedOpponentMoveGames: personalOppGamesByUci[reply.uci],
           });
         }
@@ -500,14 +589,20 @@ function AutoBuilderDialog({
         config,
         evaluateMoveDropCp,
         effectivePersonalBook,
+        item.ply,
       );
 
       const rawCandidates =
         soundCandidates.length > 0 ? soundCandidates : queryResult.topCandidates;
 
-      const sharpnessByUci = evaluateCandidatesSharpness(rawCandidates, explorerResponse);
+      const minReqGames = computeEffectiveMinGames(minCandidateGames, item.ply);
+      const sampleFilteredCandidates = rawCandidates.filter(
+        (cand) => cand.gameCount === undefined || cand.gameCount >= minReqGames,
+      );
+
+      const sharpnessByUci = evaluateCandidatesSharpness(sampleFilteredCandidates, explorerResponse);
       const { filtered, removedCount } = filterAntiDryCandidates(
-        rawCandidates,
+        sampleFilteredCandidates,
         sharpnessByUci,
         antiDryForceSharpness,
         minOpponentCliffCp,
@@ -546,12 +641,29 @@ function AutoBuilderDialog({
     return ctrl;
   };
 
+  const materializeLockedStemOnRep = (rep: Repertoire, stem: OpeningStemPly[]): void => {
+    for (const step of stem) {
+      const node = ensureNodeOnRepertoire(rep, step.fenBefore);
+      ensureNodeOnRepertoire(rep, step.fenAfter);
+      if (!node.edges.some((e) => e.uci === step.uci)) {
+        node.edges.push({
+          uci: step.uci,
+          san: step.san,
+          nextFen: step.fenAfter,
+          nags: [],
+          annotations: { arrows: [], circles: [] },
+        });
+      }
+    }
+  };
+
   const handleRunAuto = async () => {
-    if (validationError || !normalizedStartFen) return;
+    if (validationError || !effectiveAnchorFen) return;
     const ctrl = startAbortable();
     setError(null);
     setDecision(null);
     setPendingQueue([]);
+    setDiscoveredGaps([]);
     setProgressNodes(existingRepertoire ? Object.keys(existingRepertoire.nodes).length : 1);
     setPhase('crawling');
 
@@ -560,7 +672,10 @@ function AutoBuilderDialog({
         id: existingRepertoire?.id,
         name: name.trim(),
         color,
-        fen: normalizedStartFen,
+        fen: effectiveAnchorFen,
+        anchorMode,
+        anchorFen: effectiveAnchorFen,
+        lockedStem: lockedStemSlice.length > 0 ? lockedStemSlice : undefined,
         repertoire: existingRepertoire ? cloneRepertoire(existingRepertoire) : undefined,
         config,
         mode: 'auto',
@@ -584,6 +699,9 @@ function AutoBuilderDialog({
         sessionFallbackActiveRef.current = true;
         setAuthFallbackUsed(true);
       }
+      if (result.gapsFound) {
+        setDiscoveredGaps(result.gapsFound);
+      }
 
       const merged = mergeRepertoires(existingRepertoire, result.repertoire);
       finalizeRepertoireCards(merged, now());
@@ -601,26 +719,74 @@ function AutoBuilderDialog({
   };
 
   const handleStartCyborg = async () => {
-    if (validationError || !normalizedStartFen) return;
+    if (validationError || !effectiveAnchorFen) return;
     const ctrl = startAbortable();
     setError(null);
+    setDiscoveredGaps([]);
     visitedPliesRef.current = new Map();
 
     const baseRep = existingRepertoire
       ? cloneRepertoire(existingRepertoire)
-      : createEmptyRepertoire(name.trim(), color, normalizedStartFen, now());
+      : createEmptyRepertoire(name.trim(), color, normalizedStartFen ?? effectiveAnchorFen, now());
     baseRep.name = name.trim();
-    ensureNodeOnRepertoire(baseRep, normalizedStartFen);
+    if (lockedStemSlice.length > 0) {
+      materializeLockedStemOnRep(baseRep, lockedStemSlice);
+    }
+    ensureNodeOnRepertoire(baseRep, effectiveAnchorFen);
 
     setProgressNodes(Object.keys(baseRep.nodes).length);
     setPhase('crawling');
 
     try {
-      const stepped = await stepCyborgUntilDecision(
-        baseRep,
-        [{ fen: normalizedStartFen, ply: 0, lineSan: [] }],
-        ctrl.signal,
-      );
+      let initialQueue: CyborgQueueItem[];
+
+      if (anchorMode === 'fill-gaps' && existingRepertoire) {
+        const gaps = await scanRepertoireGaps({
+          repertoire: baseRep,
+          config,
+          anchorFen: effectiveAnchorFen,
+          queue: explorerQueue,
+          evaluateMoveDropCp: effectiveEvaluateMoveDropCp,
+          personalBook: effectivePersonalBook,
+          fallbackOnAuthError: true,
+          onAuthFallback: () => {
+            sessionFallbackActiveRef.current = true;
+            setAuthFallbackUsed(true);
+          },
+          signal: ctrl.signal,
+        });
+        setDiscoveredGaps(gaps);
+
+        const stemLabels = lockedStemSlice.map((s) => s.label);
+        initialQueue = gaps.map((gap) => {
+          const oppNode = ensureNodeOnRepertoire(baseRep, gap.opponentNodeFen);
+          ensureNodeOnRepertoire(baseRep, gap.userTargetFen);
+          if (!oppNode.edges.some((e) => e.uci === gap.opponentMoveUci)) {
+            oppNode.edges.push({
+              uci: gap.opponentMoveUci,
+              san: gap.opponentMoveSan,
+              nextFen: gap.userTargetFen,
+              nags: [],
+              annotations: { arrows: [], circles: [] },
+              gameCount: gap.opponentMoveGames,
+            });
+          }
+          return {
+            fen: gap.userTargetFen,
+            ply: gap.depthFromAnchor + 1,
+            lineSan: [...stemLabels, ...gap.moveHistorySan],
+            isGapTarget: true,
+          };
+        });
+      } else {
+        const initialLineSan =
+          anchorMode === 'current-board'
+            ? effectiveBoardSanPath
+            : lockedStemSlice.map((s) => s.label);
+        initialQueue = [{ fen: effectiveAnchorFen, ply: 0, lineSan: initialLineSan }];
+      }
+
+      const stepped = await stepCyborgUntilDecision(baseRep, initialQueue, ctrl.signal);
       setWorkingRepertoire(stepped.repertoire);
       setDecision(stepped.decision);
       setPendingQueue(stepped.queue);
@@ -935,11 +1101,207 @@ function AutoBuilderDialog({
                   onChange={(e) => {
                     setPresetId('custom');
                     setCustomFen(e.target.value);
+                    setLockedPlyCount(0);
                   }}
                   aria-label="Starting FEN"
                   className="w-full rounded-lg bg-neutral-950 px-3 py-2 font-mono text-xs text-neutral-200 ring-1 ring-white/15 focus:outline-none focus:ring-2 focus:ring-violet-400 disabled:cursor-not-allowed"
                 />
               </label>
+            </div>
+
+            {/* Search Anchor Mode (Tabiya Stem Lock / Current Board / Fill Repertoire Gaps) */}
+            <div className="space-y-3 rounded-xl bg-neutral-950/70 p-3.5 ring-1 ring-white/10">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium uppercase tracking-wide text-neutral-400">
+                  Search Anchor Mode
+                </span>
+                {effectiveAnchorFen && (
+                  <span
+                    data-testid="effective-anchor-fen"
+                    className="max-w-full truncate font-mono text-[11px] text-neutral-500"
+                  >
+                    Anchor: {effectiveAnchorFen}
+                  </span>
+                )}
+              </div>
+
+              <div
+                className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+                role="group"
+                aria-label="Search Anchor Mode"
+                data-testid="search-anchor-mode-group"
+              >
+                <button
+                  type="button"
+                  disabled={inputsLocked}
+                  data-testid="anchor-mode-tabiya"
+                  aria-pressed={anchorMode === 'tabiya'}
+                  onClick={() => setAnchorMode('tabiya')}
+                  className={clsx(
+                    'rounded-xl p-2.5 text-left ring-1 transition',
+                    anchorMode === 'tabiya'
+                      ? 'bg-violet-500/20 text-violet-100 ring-violet-400/70'
+                      : 'bg-neutral-900/80 text-neutral-300 ring-white/10 hover:bg-white/5',
+                  )}
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-semibold">
+                    <Lock className="h-3.5 w-3.5 text-violet-300" aria-hidden="true" />
+                    <span>Lock Opening Stem</span>
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-neutral-400">
+                    Preserves defining tabiya moves; searches sidelines after anchor.
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={inputsLocked}
+                  data-testid="anchor-mode-current-board"
+                  aria-pressed={anchorMode === 'current-board'}
+                  onClick={() => setAnchorMode('current-board')}
+                  className={clsx(
+                    'rounded-xl p-2.5 text-left ring-1 transition',
+                    anchorMode === 'current-board'
+                      ? 'bg-sky-500/20 text-sky-100 ring-sky-400/70'
+                      : 'bg-neutral-900/80 text-neutral-300 ring-white/10 hover:bg-white/5',
+                  )}
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-semibold">
+                    <MapPin className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
+                    <span>Current Board Position</span>
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-neutral-400">
+                    Anchors Venom search at the position currently selected on your board.
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={inputsLocked || !existingRepertoire}
+                  data-testid="anchor-mode-fill-gaps"
+                  aria-pressed={anchorMode === 'fill-gaps'}
+                  onClick={() => setAnchorMode('fill-gaps')}
+                  className={clsx(
+                    'rounded-xl p-2.5 text-left ring-1 transition disabled:cursor-not-allowed disabled:opacity-45',
+                    anchorMode === 'fill-gaps'
+                      ? 'bg-emerald-500/20 text-emerald-100 ring-emerald-400/70'
+                      : 'bg-neutral-900/80 text-neutral-300 ring-white/10 hover:bg-white/5',
+                  )}
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-semibold">
+                    <SearchCheck className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
+                    <span>Fill Repertoire Gaps</span>
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-neutral-400">
+                    Finds uncovered opponent replies after the tabiya and fills the best Venom reply.
+                  </div>
+                </button>
+              </div>
+
+              {(anchorMode === 'tabiya' || anchorMode === 'fill-gaps') && (
+                <div
+                  data-testid="locked-stem-panel"
+                  className="space-y-2 rounded-lg bg-neutral-900/90 p-2.5 ring-1 ring-white/10"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div data-testid="locked-stem-summary" className="font-medium text-neutral-200">
+                      <span className="text-violet-300">Locked Stem: </span>
+                      <span className="font-mono">
+                        {lockedStemSlice.length > 0
+                          ? formatStemLine(lockedStemSlice)
+                          : 'None (searching from Starting FEN)'}
+                      </span>
+                    </div>
+                    {detectedStem.fullTrail.length > 0 && (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={inputsLocked || lockedPlyCount <= 0}
+                          onClick={() => setLockedPlyCount((c) => Math.max(0, c - 1))}
+                          aria-label="Unlock previous stem ply"
+                          data-testid="stem-unlock-ply-btn"
+                          className="inline-flex h-6 w-6 items-center justify-center rounded bg-white/5 text-neutral-300 ring-1 ring-white/15 hover:bg-white/10 disabled:opacity-35"
+                        >
+                          <Minus className="h-3 w-3" />
+                        </button>
+                        <span className="px-1.5 font-mono text-[11px] text-neutral-400">
+                          {lockedPlyCount}/{detectedStem.fullTrail.length} plies
+                        </span>
+                        <button
+                          type="button"
+                          disabled={inputsLocked || lockedPlyCount >= detectedStem.fullTrail.length}
+                          onClick={() =>
+                            setLockedPlyCount((c) => Math.min(detectedStem.fullTrail.length, c + 1))
+                          }
+                          aria-label="Lock next stem ply"
+                          data-testid="stem-lock-ply-btn"
+                          className="inline-flex h-6 w-6 items-center justify-center rounded bg-white/5 text-neutral-300 ring-1 ring-white/15 hover:bg-white/10 disabled:opacity-35"
+                        >
+                          <Plus className="h-3 w-3" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {detectedStem.fullTrail.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5" data-testid="locked-stem-trail">
+                      {detectedStem.fullTrail.map((step, idx) => {
+                        const isLocked = idx < lockedPlyCount;
+                        return (
+                          <button
+                            key={`${step.ply}-${step.uci}`}
+                            type="button"
+                            disabled={inputsLocked}
+                            onClick={() => setLockedPlyCount(idx + 1)}
+                            data-testid={`stem-pill-${step.ply}`}
+                            className={clsx(
+                              'rounded-md px-2 py-0.5 font-mono text-[11px] ring-1 transition',
+                              isLocked
+                                ? 'bg-violet-500/25 font-semibold text-violet-100 ring-violet-400/50'
+                                : 'bg-neutral-950 text-neutral-400 ring-white/10 hover:bg-white/5',
+                            )}
+                          >
+                            {step.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {anchorMode === 'current-board' && (
+                <div
+                  data-testid="current-board-anchor-panel"
+                  className="space-y-1 rounded-lg bg-neutral-900/90 p-2.5 text-xs ring-1 ring-sky-400/30"
+                >
+                  <div className="font-medium text-sky-200">
+                    Board Path:{' '}
+                    <span className="font-mono text-white">
+                      {effectiveBoardSanPath.length > 0
+                        ? effectiveBoardSanPath.join(' ')
+                        : 'Root position'}
+                    </span>
+                  </div>
+                  <div className="truncate font-mono text-[11px] text-neutral-400">
+                    {effectiveCurrentBoardFen}
+                  </div>
+                </div>
+              )}
+
+              {anchorMode === 'fill-gaps' && (
+                <div
+                  data-testid="fill-gaps-anchor-panel"
+                  className="rounded-lg bg-neutral-900/90 p-2.5 text-xs text-emerald-200 ring-1 ring-emerald-400/30"
+                >
+                  Scans all repertoire branches after{' '}
+                  <span className="font-mono font-semibold text-white">
+                    {lockedStemSlice.length > 0 ? formatStemLine(lockedStemSlice) : 'root'}
+                  </span>{' '}
+                  for opponent replies ≥ {minOpponentFreqPct}% frequency and ≥{' '}
+                  {minCandidateGames.toLocaleString('en-US')} games with no user reply recorded.
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -1128,6 +1490,31 @@ function AutoBuilderDialog({
                   aria-label="Max Depth Plies"
                   className="w-full accent-sky-500"
                 />
+              </label>
+
+              <label className="block sm:col-span-2">
+                <div className="mb-1 flex items-center justify-between text-xs">
+                  <span className="font-medium text-neutral-300">
+                    Min Candidate Sample Size (Eliminates Flukes)
+                  </span>
+                  <span className="font-mono text-emerald-300" data-testid="min-candidate-games-value">
+                    {minCandidateGames.toLocaleString('en-US')} games
+                  </span>
+                </div>
+                <select
+                  value={minCandidateGames}
+                  disabled={inputsLocked}
+                  onChange={(e) => setMinCandidateGames(Number(e.target.value))}
+                  aria-label="Min Candidate Games"
+                  data-testid="min-candidate-games-select"
+                  className="w-full rounded-lg bg-neutral-900 px-3 py-1.5 text-xs text-neutral-100 ring-1 ring-white/15 focus:outline-none focus:ring-2 focus:ring-emerald-400 disabled:cursor-not-allowed"
+                >
+                  {MIN_CANDIDATE_GAMES_PRESETS.map((n) => (
+                    <option key={n} value={n}>
+                      {n.toLocaleString('en-US')} minimum games (Bayesian + 95% Wilson gate)
+                    </option>
+                  ))}
+                </select>
               </label>
             </div>
 
@@ -1377,6 +1764,12 @@ function AutoBuilderDialog({
                             <span className="rounded bg-violet-500/20 px-2 py-0.5 text-xs font-semibold text-violet-200 ring-1 ring-violet-400/40">
                               Venom {cand.venomScore !== undefined ? cand.venomScore.toFixed(1) : '—'}
                             </span>
+                            <span
+                              data-testid={`candidate-games-badge-${cand.uci}`}
+                              className="rounded bg-neutral-800 px-2 py-0.5 font-mono text-xs font-medium text-neutral-100 ring-1 ring-white/15"
+                            >
+                              {(cand.gameCount ?? 0).toLocaleString('en-US')} games · {winPct.toFixed(1)}% Win
+                            </span>
                             <span className="rounded bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-200 ring-1 ring-amber-400/30">
                               Pick {pickPct.toFixed(1)}%
                             </span>
@@ -1529,6 +1922,33 @@ function AutoBuilderDialog({
                             Venom {item.replacementVenomScore.toFixed(1)}
                           </span>
                         )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {discoveredGaps.length > 0 && (
+                <div
+                  data-testid="ready-discovered-gaps"
+                  className="space-y-1.5 rounded-xl bg-sky-950/50 p-3 text-xs text-sky-100 ring-1 ring-sky-400/40"
+                >
+                  <div className="font-semibold text-sky-300">
+                    Filled Uncovered Opponent Gaps ({discoveredGaps.length})
+                  </div>
+                  <ul className="space-y-1">
+                    {discoveredGaps.map((gap) => (
+                      <li
+                        key={`${gap.opponentNodeFen}-${gap.opponentMoveUci}`}
+                        className="flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <span>
+                          After <strong className="font-mono text-white">{gap.moveHistorySan.join(' ')}</strong> (
+                          {gap.opponentMoveGames.toLocaleString('en-US')}g, {(gap.opponentPickRate * 100).toFixed(1)}%) →{' '}
+                          <strong className="text-emerald-200">
+                            {gap.recommendedReply?.san ?? 'Custom'}
+                          </strong>
+                        </span>
                       </li>
                     ))}
                   </ul>

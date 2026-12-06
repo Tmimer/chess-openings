@@ -2,8 +2,22 @@ import { Chess } from 'chess.js';
 import { createEmptyCard } from 'ts-fsrs';
 import {
   computeSharpnessAndCliff,
+  DEFAULT_MIN_CANDIDATE_GAMES,
+  detectOpeningStem,
+  findSanPathToFen,
+  formatStemLine,
+  MIN_CANDIDATE_GAMES_PRESETS,
+  scanRepertoireGaps,
   selectOpponentReplies,
 } from '../../core/lichessAutoBuilder';
+export {
+  DEFAULT_MIN_CANDIDATE_GAMES,
+  detectOpeningStem,
+  findSanPathToFen,
+  formatStemLine,
+  MIN_CANDIDATE_GAMES_PRESETS,
+  scanRepertoireGaps,
+};
 import type {
   AutoBuildBranchOptions,
   LichessExplorerMove,
@@ -99,6 +113,7 @@ export const DEFAULT_VENOM_CONFIG: VenomConfig = {
   maxSurpriseFreq: 0.15,
   maxEvalDropCp: 35,
   maxDepthPlies: 6,
+  minCandidateGames: DEFAULT_MIN_CANDIDATE_GAMES,
 };
 
 export function cloneEdge(edge: RepertoireEdge): RepertoireEdge {

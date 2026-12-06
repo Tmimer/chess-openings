@@ -27,12 +27,16 @@ import { normalizeFen, STANDARD_START_FEN } from './pgnCompiler';
 import { fromFsrsCard, toNormalizedFen } from './types';
 import type {
   Color,
+  DetectedOpeningStem,
   NormalizedFen,
+  OpeningStemPly,
   PersonalBook,
   PersonalMoveStat,
   Repertoire,
   RepertoireEdge,
+  RepertoireGap,
   RepertoireNode,
+  SearchAnchorMode,
   VenomConfig,
 } from './types';
 
@@ -55,6 +59,8 @@ export const LICHESS_EXPLORER_URL = 'https://explorer.lichess.ovh/lichess';
 export const MASTERS_EXPLORER_URL = 'https://explorer.lichess.ovh/masters';
 export const DEFAULT_RATE_LIMIT_BACKOFF_MS = 60_000;
 export const OPPONENT_CUMULATIVE_COVERAGE_CAP = 0.9;
+export const DEFAULT_MIN_CANDIDATE_GAMES = 1000;
+export const MIN_CANDIDATE_GAMES_PRESETS = [250, 500, 1000, 2500, 5000] as const;
 
 /** Raw move entry returned by `https://explorer.lichess.ovh/lichess` or `/masters`. */
 export interface LichessExplorerMove {
@@ -398,6 +404,16 @@ export interface VenomScoreInput {
   frequency?: number;
   /** Centipawns lost vs. the engine's best move (Stockfish soundness gate). */
   evalLossCp?: number;
+  /** Total Lichess games recorded for this candidate move (`white + draws + black`). */
+  moveGames?: number;
+  /** Alias for `moveGames`. */
+  gameCount?: number;
+  /** Explicit number of wins for the repertoire owner in this candidate move. */
+  wins?: number;
+  /** Total games in the parent position (`white + draws + black`). */
+  parentGames?: number;
+  /** Depth (in plies) below the search anchor for sample-size floor scaling. */
+  depthFromAnchor?: number;
   /** Optional Stockfish MultiPV 3 evaluations after the candidate move for Anti-Dry Cliff scoring. */
   multiPvEvalsCp?: number[];
   /** Optional position FEN after the candidate move for pawn symmetry / tension analysis. */
@@ -416,6 +432,63 @@ function clamp01(value: number): number {
   if (Number.isNaN(value) || value <= 0) return 0;
   if (value >= 1) return 1;
   return value;
+}
+
+/**
+ * Compute the effective minimum candidate games floor scaled gracefully by depth from anchor:
+ * `Math.max(100, minCandidateGames * Math.pow(0.5, depthFromAnchor))`.
+ */
+export function computeEffectiveMinGames(
+  minCandidateGames = DEFAULT_MIN_CANDIDATE_GAMES,
+  depthFromAnchor = 0,
+): number {
+  if (minCandidateGames <= 0) return 0;
+  const scaled = minCandidateGames * Math.pow(0.5, Math.max(0, depthFromAnchor));
+  return Math.round(Math.min(minCandidateGames, Math.max(100, scaled)));
+}
+
+/**
+ * Bayesian prior-smoothed win rate using `k = 500` virtual games at a `0.50` prior:
+ * `smoothedWinRate = (wins + 250) / (moveGames + 500)`.
+ */
+export function computeBayesianSmoothedWinRate(
+  wins: number,
+  moveGames: number,
+  priorGames = 500,
+  priorWinRate = 0.5,
+): number {
+  const safeWins = Math.max(0, wins);
+  const safeGames = Math.max(0, moveGames);
+  if (safeGames + priorGames <= 0) return priorWinRate;
+  return (safeWins + priorGames * priorWinRate) / (safeGames + priorGames);
+}
+
+/**
+ * 95% Wilson Score Confidence Interval lower bound (`z = 1.96`).
+ * Penalizes tiny sample sizes while converging to raw `wins / moveGames` at high game counts.
+ */
+export function computeWilsonLowerBound(
+  wins: number,
+  moveGames: number,
+  z = 1.96,
+): number {
+  if (moveGames <= 0) return 0;
+  const p = clamp01(wins / moveGames);
+  const n = moveGames;
+  const z2 = z * z;
+  const denom = 1 + z2 / n;
+  const center = p + z2 / (2 * n);
+  const rad = z * Math.sqrt((p * (1 - p) + z2 / (4 * n)) / n);
+  return clamp01((center - rad) / denom);
+}
+
+/**
+ * Sample confidence bonus in `[0, 1]`: `Math.min(1, Math.log10(moveGames) / 4)`.
+ * Peaks at 1.0 for 10,000+ games and stays low for small samples.
+ */
+export function computeSampleConfidenceBonus(moveGames: number): number {
+  if (!Number.isFinite(moveGames) || moveGames <= 1) return 0;
+  return clamp01(Math.log10(moveGames) / 4);
 }
 
 /**
@@ -470,11 +543,40 @@ export function computeVenomScore(
     return -1000 - (evalDrop - config.maxEvalDropCp);
   }
 
-  const winRate = clamp01(moveStats.winRate);
+  const rawWinRate = clamp01(moveStats.winRate);
   const drawRate = clamp01(moveStats.drawRate);
   const pickRate = clamp01(moveStats.pickRate ?? moveStats.frequency ?? 0);
   const decisiveness = clamp01(1 - drawRate);
   const surprise = computeSurpriseBonus(pickRate, config);
+
+  const explicitGames = moveStats.moveGames ?? moveStats.gameCount;
+  const minReqGames = computeEffectiveMinGames(
+    config.minCandidateGames ?? DEFAULT_MIN_CANDIDATE_GAMES,
+    moveStats.depthFromAnchor ?? 0,
+  );
+
+  if (explicitGames !== undefined && explicitGames < minReqGames) {
+    return -2000 - (minReqGames - explicitGames);
+  }
+
+  const evalGames =
+    explicitGames ?? Math.max(1000, Math.round((pickRate || 0.05) * 20_000));
+  const wins = moveStats.wins ?? rawWinRate * evalGames;
+  const smoothedWinRate = computeBayesianSmoothedWinRate(wins, evalGames, 500, 0.5);
+  const wilsonLower = computeWilsonLowerBound(wins, evalGames, 1.96);
+
+  let effectiveWinRate = 0.55 * smoothedWinRate + 0.45 * wilsonLower;
+  if (
+    explicitGames !== undefined &&
+    moveStats.parentGames !== undefined &&
+    minReqGames > 0 &&
+    moveStats.parentGames < minReqGames * 2
+  ) {
+    effectiveWinRate = Math.min(effectiveWinRate, 0.5);
+  }
+
+  const sampleBonus = computeSampleConfidenceBonus(evalGames);
+  const winRate = effectiveWinRate;
 
   // Small soundness friction within the allowed window (0..maxEvalDropCp)
   const maxAllowed = Math.max(1, config.maxEvalDropCp);
@@ -512,6 +614,9 @@ export function computeVenomScore(
       break;
     }
   }
+
+  // Reward battle-tested sample sizes so thousands-of-games lines outrank low-sample flukes
+  rawScore *= 0.8 + 0.2 * sampleBonus;
 
   // Apply Anti-Dry Sharpness & Opponent Fragility Cliff adjustment when MultiPV or sharpness data is provided
   if (
@@ -622,6 +727,12 @@ export interface AutoBuildBranchOptions {
   rootFen?: NormalizedFen;
   /** Existing repertoire to extend in place (a new copy is returned). */
   repertoire?: Repertoire;
+  /** Search anchor strategy (`'tabiya'`, `'current-board'`, `'fill-gaps'`). */
+  anchorMode?: SearchAnchorMode;
+  /** Explicit anchor FEN to begin crawling from (without modifying moves before it). */
+  anchorFen?: NormalizedFen;
+  /** Locked stem plies prior to the anchor FEN that must be preserved untouched. */
+  lockedStem?: OpeningStemPly[];
   /** Venom scoring and tree depth configuration. */
   config: VenomConfig;
   /**
@@ -661,6 +772,8 @@ export interface AutoBuildBranchResult {
   topCandidates: RepertoireEdge[];
   /** True when Lichess returned HTTP 401 and local Stockfish + PersonalBook fallback was used. */
   usedFallback?: boolean;
+  /** Uncovered opponent reply gaps found and filled when `anchorMode === 'fill-gaps'`. */
+  gapsFound?: RepertoireGap[];
 }
 
 export interface BuildRepertoireOptions {
@@ -774,8 +887,9 @@ export function selectOpponentReplies(
 
 /**
  * Score and rank candidate user moves at a user node:
+ * - Strictly discards candidate moves below `computeEffectiveMinGames(minCandidateGames, depthFromAnchor)`.
  * - Filters out moves exceeding `config.maxEvalDropCp` (Stockfish soundness gate).
- * - Ranks remaining moves by Venom Score (`'venomous'` / `'sharp'`) or Master/Win weight (`'solid'`).
+ * - Ranks remaining moves by Bayesian/Wilson Venom Score (`'venomous'` / `'sharp'`) or `'solid'` weight.
  */
 export async function rankUserNodeCandidates(
   fenBefore: NormalizedFen,
@@ -784,6 +898,7 @@ export async function rankUserNodeCandidates(
   config: VenomConfig,
   evaluateMoveDropCp?: AutoBuildBranchOptions['evaluateMoveDropCp'],
   personalBook?: PersonalBook,
+  depthFromAnchor = 0,
 ): Promise<RepertoireEdge[]> {
   const totalFromMoves = response.moves.reduce(
     (sum, m) => sum + (m.white ?? 0) + (m.draws ?? 0) + (m.black ?? 0),
@@ -795,12 +910,17 @@ export async function rankUserNodeCandidates(
   );
   if (totalPositionGames <= 0) return [];
 
+  const minReqGames = computeEffectiveMinGames(
+    config.minCandidateGames ?? DEFAULT_MIN_CANDIDATE_GAMES,
+    depthFromAnchor,
+  );
+
   const personalNode = personalBook?.nodes[fenBefore];
   const scoredEdges: RepertoireEdge[] = [];
 
   for (const raw of response.moves) {
     const gameCount = (raw.white ?? 0) + (raw.draws ?? 0) + (raw.black ?? 0);
-    if (gameCount <= 0) continue;
+    if (gameCount <= 0 || gameCount < minReqGames) continue;
 
     const resolved = resolveMoveEdge(fenBefore, raw);
     if (!resolved) continue;
@@ -823,6 +943,10 @@ export async function rankUserNodeCandidates(
         drawRate,
         pickRate,
         evalLossCp,
+        moveGames: gameCount,
+        wins,
+        parentGames: totalPositionGames,
+        depthFromAnchor,
         multiPvEvalsCp: raw.multiPvEvalsCp,
         fen: resolved.nextFen,
         personalMoveStat,
@@ -831,7 +955,7 @@ export async function rankUserNodeCandidates(
       evalLossCp,
     );
 
-    // Soundness gate: skip moves disqualified by Stockfish eval drop
+    // Soundness & sample-size gates: skip disqualified moves
     if (venomScore < 0) continue;
 
     const orig = resolved.uci.slice(0, 2);
@@ -858,6 +982,366 @@ export async function rankUserNodeCandidates(
   return scoredEdges;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Opening Tabiya Detection, SAN Path Lookup, and Gap Scanner                */
+/* -------------------------------------------------------------------------- */
+
+interface CanonicalTabiyaSpec {
+  id?: string;
+  pattern: RegExp;
+  moves: string[];
+}
+
+const CANONICAL_OPENING_TABIYAS: readonly CanonicalTabiyaSpec[] = [
+  {
+    id: 'seed-smith-morra-gambit',
+    pattern: /smith[- ]?morra|\bmorra\b/i,
+    moves: ['e4', 'c5', 'd4', 'cxd4', 'c3', 'dxc3', 'Nxc3'],
+  },
+  {
+    id: 'seed-scotch-gambit',
+    pattern: /scotch gambit/i,
+    moves: ['e4', 'e5', 'Nf3', 'Nc6', 'd4', 'exd4', 'Bc4'],
+  },
+  {
+    id: 'seed-sicilian-najdorf-dragon',
+    pattern: /\bnajdorf\b/i,
+    moves: ['e4', 'c5', 'Nf3', 'd6', 'd4', 'cxd4', 'Nxd4', 'Nf6', 'Nc3', 'a6'],
+  },
+  {
+    id: 'seed-kings-indian-defense',
+    pattern: /king['’]?s indian|\bkid\b/i,
+    moves: ['d4', 'Nf6', 'c4', 'g6', 'Nc3', 'Bg7', 'e4', 'd6'],
+  },
+];
+
+const MAX_STEM_TRAIL_PLIES = 16;
+
+function formatPlyLabel(plyIndex: number, turn: Color, san: string, rootStartsBlack = false): string {
+  const effectiveIndex = plyIndex + (rootStartsBlack ? 1 : 0);
+  const moveNumber = Math.floor(effectiveIndex / 2) + 1;
+  return turn === 'w' ? `${moveNumber}.${san}` : `${moveNumber}...${san}`;
+}
+
+/** Format an ordered list of stem plies into standard PGN move numbering (`1.e4 c5 2.d4 ...`). */
+export function formatStemLine(plies: OpeningStemPly[]): string {
+  if (plies.length === 0) return 'Starting position';
+  const tokens: string[] = [];
+  for (let i = 0; i < plies.length; i++) {
+    const p = plies[i]!;
+    if (p.turn === 'w') {
+      tokens.push(p.label);
+    } else if (i === 0) {
+      tokens.push(p.label);
+    } else {
+      tokens.push(p.san);
+    }
+  }
+  return tokens.join(' ');
+}
+
+function buildStemFromSanMoves(startFen: NormalizedFen, moves: string[]): OpeningStemPly[] {
+  const chess = new Chess(`${startFen} 0 1`);
+  const rootStartsBlack = chess.turn() === 'b';
+  const trail: OpeningStemPly[] = [];
+
+  for (let i = 0; i < moves.length; i++) {
+    const fenBefore = normalizeFen(chess.fen());
+    const turn: Color = chess.turn() === 'b' ? 'b' : 'w';
+    let played;
+    try {
+      played = chess.move(moves[i]!);
+    } catch {
+      played = null;
+    }
+    if (!played) break;
+    const fenAfter = normalizeFen(chess.fen());
+    const uci = `${played.from}${played.to}${played.promotion ?? ''}`;
+    trail.push({
+      ply: i + 1,
+      turn,
+      uci,
+      san: played.san,
+      label: formatPlyLabel(i, turn, played.san, rootStartsBlack),
+      fenBefore,
+      fenAfter,
+    });
+  }
+  return trail;
+}
+
+/**
+ * Detect the defining opening stem / tabiya for a repertoire.
+ * Matches canonical tabiyas (Smith-Morra, Scotch Gambit, Najdorf, KID) or walks
+ * the repertoire's trunk from `rootFen`, returning both the full walkable trail
+ * (so the user can `+`/`-` locked plies) and the default locked ply count.
+ */
+export function detectOpeningStem(
+  repertoire?: Repertoire | null,
+  fallbackRootFen?: string,
+  nameHint?: string,
+): DetectedOpeningStem {
+  const rootFen = repertoire?.rootFen ?? normalizeFen(fallbackRootFen ?? STANDARD_START_FEN);
+  const labelToMatch = `${repertoire?.id ?? ''} ${repertoire?.name ?? ''} ${nameHint ?? ''}`.trim();
+  const canonical = CANONICAL_OPENING_TABIYAS.find(
+    (spec) => (spec.id && repertoire?.id === spec.id) || spec.pattern.test(labelToMatch),
+  );
+
+  const fullTrail: OpeningStemPly[] = [];
+  const seenFens = new Set<NormalizedFen>();
+  let cursorFen: NormalizedFen = rootFen;
+  let defaultLockedPlyCount = 0;
+
+  if (canonical) {
+    const canonicalTrail = buildStemFromSanMoves(normalizeFen(STANDARD_START_FEN), canonical.moves);
+    for (const step of canonicalTrail) {
+      seenFens.add(step.fenBefore);
+      fullTrail.push(step);
+      cursorFen = step.fenAfter;
+    }
+    defaultLockedPlyCount = canonicalTrail.length;
+  }
+
+  // Continue extending the trail along the repertoire's main trunk (edges[0]) up to MAX_STEM_TRAIL_PLIES
+  const startBlack = rootFen.split(' ')[1] === 'b';
+  let foundBranchPoint = false;
+  while (repertoire && fullTrail.length < MAX_STEM_TRAIL_PLIES) {
+    if (seenFens.has(cursorFen)) break;
+    const node = repertoire.nodes[cursorFen];
+    if (!node || node.edges.length === 0) break;
+
+    if (!canonical && !foundBranchPoint) {
+      if (node.edges.length === 1) {
+        defaultLockedPlyCount = fullTrail.length + 1;
+      } else {
+        foundBranchPoint = true;
+      }
+    }
+
+    const primaryEdge = node.edges[0]!;
+    seenFens.add(cursorFen);
+    const idx = fullTrail.length;
+    fullTrail.push({
+      ply: idx + 1,
+      turn: node.turn,
+      uci: primaryEdge.uci,
+      san: primaryEdge.san,
+      label: formatPlyLabel(idx, node.turn, primaryEdge.san, startBlack),
+      fenBefore: cursorFen,
+      fenAfter: primaryEdge.nextFen,
+    });
+    cursorFen = primaryEdge.nextFen;
+  }
+
+  if (!canonical && defaultLockedPlyCount === 0 && fullTrail.length > 0 && repertoire) {
+    // Even if root already has alternatives, lock at least the mainline up to 1 ply if root has >0 moves?
+    // Keep 0 when user hasn't committed a unique first move, unless a single trunk exists.
+    const rootNode = repertoire.nodes[rootFen];
+    if (rootNode && rootNode.edges.length === 1) {
+      defaultLockedPlyCount = Math.min(fullTrail.length, 6);
+    }
+  }
+
+  defaultLockedPlyCount = Math.min(defaultLockedPlyCount, fullTrail.length);
+  const tabiyaFen =
+    defaultLockedPlyCount > 0 ? fullTrail[defaultLockedPlyCount - 1]!.fenAfter : rootFen;
+
+  return {
+    rootFen,
+    fullTrail,
+    defaultLockedPlyCount,
+    tabiyaFen,
+    formattedTabiyaLine: formatStemLine(fullTrail.slice(0, defaultLockedPlyCount)),
+  };
+}
+
+/**
+ * Find the shortest SAN/UCI move trail from `repertoire.rootFen` to `targetFen` via BFS.
+ */
+export function findSanPathToFen(
+  repertoire: Repertoire | undefined | null,
+  targetFen: NormalizedFen,
+): OpeningStemPly[] {
+  if (!repertoire) return [];
+  const normTarget = toNormalizedFen(targetFen);
+  if (normTarget === repertoire.rootFen) return [];
+
+  const rootStartsBlack = repertoire.rootFen.split(' ')[1] === 'b';
+  const visited = new Set<NormalizedFen>([repertoire.rootFen]);
+  const bfsQueue: Array<{ fen: NormalizedFen; path: OpeningStemPly[] }> = [
+    { fen: repertoire.rootFen, path: [] },
+  ];
+
+  while (bfsQueue.length > 0) {
+    const current = bfsQueue.shift()!;
+    const node = repertoire.nodes[current.fen];
+    if (!node) continue;
+
+    for (const edge of node.edges) {
+      if (visited.has(edge.nextFen)) continue;
+      const idx = current.path.length;
+      const step: OpeningStemPly = {
+        ply: idx + 1,
+        turn: node.turn,
+        uci: edge.uci,
+        san: edge.san,
+        label: formatPlyLabel(idx, node.turn, edge.san, rootStartsBlack),
+        fenBefore: current.fen,
+        fenAfter: edge.nextFen,
+      };
+      const nextPath = [...current.path, step];
+      if (edge.nextFen === normTarget) {
+        return nextPath;
+      }
+      visited.add(edge.nextFen);
+      bfsQueue.push({ fen: edge.nextFen, path: nextPath });
+    }
+  }
+
+  return [];
+}
+
+export interface ScanRepertoireGapsOptions {
+  repertoire: Repertoire;
+  config: VenomConfig;
+  anchorFen?: NormalizedFen;
+  queue?: LichessExplorerQueue;
+  evaluateMoveDropCp?: AutoBuildBranchOptions['evaluateMoveDropCp'];
+  personalBook?: PersonalBook;
+  fallbackOnAuthError?: boolean;
+  onAuthFallback?: () => void;
+  signal?: AbortSignal;
+  maxGaps?: number;
+}
+
+/**
+ * Scan an existing repertoire from `anchorFen` onward for common opponent replies
+ * (`pickRate >= config.minOpponentFreq` and `games >= effectiveMinGames`) that have no
+ * reply recorded for the user yet, returning prioritized {@link RepertoireGap} entries.
+ */
+export async function scanRepertoireGaps(
+  opts: ScanRepertoireGapsOptions,
+): Promise<RepertoireGap[]> {
+  const rep = opts.repertoire;
+  const stem = detectOpeningStem(rep);
+  const startFen = normalizeFen(opts.anchorFen ?? stem.tabiyaFen ?? rep.rootFen);
+  const queue = opts.queue ?? defaultExplorerQueue;
+  const maxGaps = opts.maxGaps ?? 12;
+
+  let authFallbackActive = false;
+  const fetchPositionExplorer = async (fen: NormalizedFen): Promise<LichessExplorerResponse> => {
+    if (!authFallbackActive) {
+      try {
+        return await queue.enqueue({
+          fen,
+          ratings: opts.config.ratings,
+          speeds: opts.config.speeds,
+          signal: opts.signal,
+        });
+      } catch (err) {
+        if (isLichessAuthError(err) && opts.fallbackOnAuthError !== false) {
+          authFallbackActive = true;
+          opts.onAuthFallback?.();
+        } else {
+          throw err;
+        }
+      }
+    }
+    return synthesizeFallbackExplorerResponse({
+      fen,
+      personalBook: opts.personalBook,
+      signal: opts.signal,
+    });
+  };
+
+  // BFS reachable nodes from `startFen` inside `rep`
+  const visited = new Set<NormalizedFen>([startFen]);
+  const bfsQueue: Array<{ fen: NormalizedFen; depth: number; lineSan: string[] }> = [
+    { fen: startFen, depth: 0, lineSan: [] },
+  ];
+  const gaps: RepertoireGap[] = [];
+
+  while (bfsQueue.length > 0 && gaps.length < maxGaps) {
+    if (opts.signal?.aborted) {
+      throw opts.signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
+
+    const current = bfsQueue.shift()!;
+    const node = rep.nodes[current.fen];
+    if (!node) continue;
+
+    // Traverse existing child nodes first
+    for (const edge of node.edges) {
+      if (!visited.has(edge.nextFen) && current.depth < opts.config.maxDepthPlies + 8) {
+        visited.add(edge.nextFen);
+        bfsQueue.push({
+          fen: edge.nextFen,
+          depth: current.depth + 1,
+          lineSan: [...current.lineSan, edge.san],
+        });
+      }
+    }
+
+    // Only opponent-turn nodes can reveal uncovered opponent replies
+    if (node.turn === rep.color) continue;
+
+    const response = await fetchPositionExplorer(node.fen);
+    const totalFromMoves = response.moves.reduce(
+      (sum, m) => sum + (m.white ?? 0) + (m.draws ?? 0) + (m.black ?? 0),
+      0,
+    );
+    const totalPositionGames = Math.max(
+      totalFromMoves,
+      (response.white ?? 0) + (response.draws ?? 0) + (response.black ?? 0),
+    );
+    if (totalPositionGames <= 0) continue;
+
+    const minOppGames = computeEffectiveMinGames(
+      opts.config.minCandidateGames ?? DEFAULT_MIN_CANDIDATE_GAMES,
+      current.depth,
+    );
+
+    const commonReplies = selectOpponentReplies(node.fen, response, opts.config);
+    for (const reply of commonReplies) {
+      if (gaps.length >= maxGaps) break;
+      const oppGames = reply.gameCount ?? 0;
+      if (oppGames < minOppGames) continue;
+
+      const recordedOppEdge = node.edges.find((e) => e.uci === reply.uci);
+      const childUserNode = rep.nodes[reply.nextFen];
+      const hasUserReply = Boolean(recordedOppEdge && childUserNode && childUserNode.edges.length > 0);
+      if (hasUserReply) continue;
+
+      const userResponse = await fetchPositionExplorer(reply.nextFen);
+      const rankedReplies = await rankUserNodeCandidates(
+        reply.nextFen,
+        rep.color,
+        userResponse,
+        opts.config,
+        opts.evaluateMoveDropCp,
+        opts.personalBook,
+        current.depth + 1,
+      );
+      if (rankedReplies.length === 0) continue;
+
+      gaps.push({
+        opponentNodeFen: node.fen,
+        depthFromAnchor: current.depth,
+        moveHistorySan: [...current.lineSan, reply.san],
+        opponentMoveUci: reply.uci,
+        opponentMoveSan: reply.san,
+        userTargetFen: reply.nextFen,
+        opponentMoveGames: oppGames,
+        opponentPickRate: oppGames / totalPositionGames,
+        recommendedReply: rankedReplies[0],
+        topCandidates: rankedReplies.slice(0, 3),
+      });
+    }
+  }
+
+  return gaps.sort((a, b) => b.opponentMoveGames - a.opponentMoveGames);
+}
+
 /**
  * Crawl the Lichess Explorer and build or extend a repertoire branch.
  *
@@ -876,10 +1360,10 @@ export async function autoBuildRepertoireBranch(
   const id = opts.repertoire?.id ?? opts.id ?? globalThis.crypto.randomUUID();
   const name = opts.repertoire?.name ?? opts.name ?? 'Venom Repertoire';
   const color = opts.color;
-  const startFen = normalizeFen(
+  const fallbackStartFen = normalizeFen(
     opts.fen ?? opts.rootFen ?? opts.repertoire?.rootFen ?? STANDARD_START_FEN,
   );
-  const rootFen = opts.repertoire?.rootFen ?? startFen;
+  const rootFen = opts.repertoire?.rootFen ?? fallbackStartFen;
   const queue = opts.queue ?? defaultExplorerQueue;
   const mode = opts.mode ?? 'auto';
   const cyborgTopN = opts.cyborgTopN ?? 3;
@@ -917,12 +1401,111 @@ export async function autoBuildRepertoireBranch(
   };
 
   ensureNode(rootFen);
+
+  // Resolve locked stem and search anchor FEN so pre-anchor moves are never altered
+  let effectiveStem: OpeningStemPly[] = opts.lockedStem ?? [];
+  if (!opts.lockedStem && opts.anchorMode === 'tabiya' && opts.repertoire) {
+    const detected = detectOpeningStem(opts.repertoire, fallbackStartFen);
+    effectiveStem = detected.fullTrail.slice(0, detected.defaultLockedPlyCount);
+  }
+
+  for (const step of effectiveStem) {
+    const stemNode = ensureNode(step.fenBefore);
+    ensureNode(step.fenAfter);
+    if (!stemNode.edges.some((e) => e.uci === step.uci)) {
+      stemNode.edges.push({
+        uci: step.uci,
+        san: step.san,
+        nextFen: step.fenAfter,
+        nags: [],
+        annotations: { arrows: [], circles: [] },
+      });
+    }
+  }
+
+  const lockedPreAnchorFens = new Set<NormalizedFen>(effectiveStem.map((s) => s.fenBefore));
+  const startFen = normalizeFen(
+    opts.anchorFen ??
+      (effectiveStem.length > 0 ? effectiveStem[effectiveStem.length - 1]!.fenAfter : fallbackStartFen),
+  );
   ensureNode(startFen);
 
   let topCandidates: RepertoireEdge[] = [];
   let capturedTopCandidates = false;
   let authFallbackActive = false;
   let usedFallback = false;
+  let gapsFound: RepertoireGap[] | undefined;
+
+  if (opts.anchorMode === 'fill-gaps' && opts.repertoire) {
+    gapsFound = await scanRepertoireGaps({
+      repertoire: opts.repertoire,
+      config: opts.config,
+      anchorFen: startFen,
+      queue,
+      evaluateMoveDropCp: opts.evaluateMoveDropCp,
+      personalBook: opts.personalBook,
+      fallbackOnAuthError: opts.fallbackOnAuthError,
+      onAuthFallback: () => {
+        authFallbackActive = true;
+        usedFallback = true;
+        opts.onAuthFallback?.();
+      },
+      signal: opts.signal,
+    });
+
+    for (const gap of gapsFound) {
+      if (topCandidates.length === 0 && gap.topCandidates.length > 0) {
+        topCandidates = gap.topCandidates.slice(0, cyborgTopN);
+      }
+      if (!gap.recommendedReply || lockedPreAnchorFens.has(gap.opponentNodeFen)) continue;
+      const oppNode = ensureNode(gap.opponentNodeFen);
+      const userNode = ensureNode(gap.userTargetFen);
+      if (!oppNode.edges.some((e) => e.uci === gap.opponentMoveUci)) {
+        oppNode.edges.push({
+          uci: gap.opponentMoveUci,
+          san: gap.opponentMoveSan,
+          nextFen: gap.userTargetFen,
+          nags: [],
+          annotations: { arrows: [], circles: [] },
+          gameCount: gap.opponentMoveGames,
+        });
+      }
+      ensureNode(gap.recommendedReply.nextFen);
+      const existingIdx = userNode.edges.findIndex((e) => e.uci === gap.recommendedReply!.uci);
+      if (existingIdx >= 0) {
+        userNode.edges[existingIdx] = gap.recommendedReply;
+      } else {
+        userNode.edges.push(gap.recommendedReply);
+      }
+    }
+
+    for (const node of Object.values(nodes)) {
+      if (node.turn === color && node.edges.length > 0 && !node.card) {
+        node.card = fromFsrsCard(createEmptyCard(now), {
+          nodeFen: node.fen,
+          repertoireId: id,
+        });
+      }
+    }
+
+    const repertoire: Repertoire = {
+      id,
+      name,
+      color,
+      rootFen,
+      nodes,
+      updatedAt: now.getTime(),
+    };
+
+    return {
+      repertoire,
+      rootFen,
+      nodes,
+      topCandidates,
+      gapsFound,
+      ...(usedFallback ? { usedFallback: true } : {}),
+    };
+  }
 
   const fetchPositionExplorer = async (fen: NormalizedFen): Promise<LichessExplorerResponse> => {
     if (!authFallbackActive) {
@@ -957,6 +1540,10 @@ export async function autoBuildRepertoireBranch(
     if (opts.signal?.aborted) {
       throw opts.signal.reason ?? new DOMException('Aborted', 'AbortError');
     }
+    // Never mutate or overwrite pre-anchor locked stem positions via transposition/back-edges
+    if (ply > 0 && lockedPreAnchorFens.has(fen)) {
+      return;
+    }
     const remaining = maxDepth - ply;
     if (remaining <= 0) return;
 
@@ -977,6 +1564,7 @@ export async function autoBuildRepertoireBranch(
         opts.config,
         opts.evaluateMoveDropCp,
         opts.personalBook,
+        ply,
       );
       if (!capturedTopCandidates) {
         topCandidates = ranked.slice(0, cyborgTopN);
@@ -1046,6 +1634,7 @@ export async function autoBuildRepertoireBranch(
     rootFen,
     nodes,
     topCandidates,
+    ...(gapsFound ? { gapsFound } : {}),
     ...(usedFallback ? { usedFallback: true } : {}),
   };
 }

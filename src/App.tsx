@@ -25,6 +25,7 @@ import { PersonalBookStudio } from './components/personal';
 import { LichessTokenConfig } from './components/shared/LichessTokenConfig';
 import { VariationTree } from './components/tree';
 import { dueNodes } from './core/drillEngine';
+import { findSanPathToFen } from './core/lichessAutoBuilder';
 import type {
   FSRSCardState,
   NormalizedFen,
@@ -133,6 +134,13 @@ export default function App() {
     if (!activeRepertoire) return 0;
     return dueNodes(activeRepertoire).length;
   }, [activeRepertoire]);
+
+  const currentBoardFen = selectedTreeFen ?? activeRepertoire.rootFen;
+
+  const currentBoardSanPath = useMemo(
+    () => findSanPathToFen(activeRepertoire, currentBoardFen).map((s) => s.label),
+    [activeRepertoire, currentBoardFen],
+  );
 
   /* -------------------------- Repertoire Persistence ------------------------- */
 
@@ -819,7 +827,8 @@ export default function App() {
         onClose={() => setBuilderOpen(false)}
         onComplete={handleBuilderComplete}
         existingRepertoire={activeRepertoire}
-        initialFen={selectedTreeFen ?? activeRepertoire.rootFen}
+        currentBoardFen={currentBoardFen}
+        currentBoardSanPath={currentBoardSanPath}
         personalBooks={personalBooksByColor}
       />
     </div>

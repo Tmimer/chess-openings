@@ -7,15 +7,22 @@ import {
   LichessExplorerQueue,
   autoBuildRepertoireBranch,
   buildRepertoire,
+  computeBayesianSmoothedWinRate,
+  computeEffectiveMinGames,
+  computeSampleConfidenceBonus,
   computeSurpriseBonus,
   computeVenomScore,
+  computeWilsonLowerBound,
+  detectOpeningStem,
   rankCandidates,
+  rankUserNodeCandidates,
+  scanRepertoireGaps,
   setLichessToken,
 } from '../../src/core/lichessAutoBuilder';
 import { createEmptyPersonalBook, indexGamesBatch } from '../../src/core/personalBookEngine';
 import type { LichessExplorerResponse } from '../../src/core/lichessAutoBuilder';
-import { normalizeFen, STANDARD_START_FEN } from '../../src/core/pgnCompiler';
-import type { VenomConfig } from '../../src/core/types';
+import { compilePgnToRepertoire, normalizeFen, STANDARD_START_FEN } from '../../src/core/pgnCompiler';
+import type { NormalizedFen, VenomConfig } from '../../src/core/types';
 
 const BASE_CONFIG: VenomConfig = {
   ratings: [1600, 1800, 2000],
@@ -262,59 +269,59 @@ describe('autoBuildRepertoireBranch — opponent coverage, soundness filtering, 
     //        OR after 1.e4 e5 (ply 2, White user) we test sideline vs mainline!
     const responsesByFen: Record<string, LichessExplorerResponse> = {
       [START_NORM]: {
-        white: 500,
-        draws: 250,
-        black: 250,
+        white: 50000,
+        draws: 25000,
+        black: 25000,
         moves: [
-          // Make e4 the top move at ply 0
-          { uci: 'e2e4', san: 'e4', white: 60, draws: 10, black: 30, evalLossCp: 0 },
+          // Make e4 the top move at ply 0 (10,000 games)
+          { uci: 'e2e4', san: 'e4', white: 6000, draws: 1000, black: 3000, evalLossCp: 0 },
         ],
       },
       [AFTER_E4]: {
-        // Opponent node (Black): total = 1000 games
-        //  - e5: 450 (45%) -> cum 45%
-        //  - c5: 300 (30%) -> cum 75%
-        //  - e6: 160 (16%) -> cum 91% (>= 90% cap reached!)
-        //  - c6:  60 ( 6%) -> >= minOpponentFreq (5%), but skipped because 90% coverage already reached
-        //  - d5:  30 ( 3%) -> < minOpponentFreq (5%), skipped
-        white: 500,
-        draws: 200,
-        black: 300,
+        // Opponent node (Black): total = 100,000 games
+        //  - e5: 45,000 (45%) -> cum 45%
+        //  - c5: 30,000 (30%) -> cum 75%
+        //  - e6: 16,000 (16%) -> cum 91% (>= 90% cap reached!)
+        //  - c6:  6,000 ( 6%) -> >= minOpponentFreq (5%), but skipped because 90% coverage already reached
+        //  - d5:  3,000 ( 3%) -> < minOpponentFreq (5%), skipped
+        white: 50000,
+        draws: 20000,
+        black: 30000,
         moves: [
-          { uci: 'e7e5', san: 'e5', white: 220, draws: 90, black: 140 },
-          { uci: 'c7c5', san: 'c5', white: 150, draws: 60, black: 90 },
-          { uci: 'e7e6', san: 'e6', white: 80, draws: 30, black: 50 },
-          { uci: 'c7c6', san: 'c6', white: 30, draws: 15, black: 15 },
-          { uci: 'd7d5', san: 'd5', white: 20, draws: 5, black: 5 },
+          { uci: 'e7e5', san: 'e5', white: 22000, draws: 9000, black: 14000 },
+          { uci: 'c7c5', san: 'c5', white: 15000, draws: 6000, black: 9000 },
+          { uci: 'e7e6', san: 'e6', white: 8000, draws: 3000, black: 5000 },
+          { uci: 'c7c6', san: 'c6', white: 3000, draws: 1500, black: 1500 },
+          { uci: 'd7d5', san: 'd5', white: 2000, draws: 500, black: 500 },
         ],
       },
       [AFTER_E4_E5]: {
-        // User node (White) at ply 2: total = 1000 games
-        //  1) Nf3: 600 games (60% mainline), drawish: 288 W (48%), 228 D (38%), 84 B, evalLossCp: 0
-        //  2) Bc4: 50 games (5% surprise band), high-win decisive: 30 W (60%), 4 D (8%), 16 B, evalLossCp: 10
-        //  3) f4: 50 games (5% surprise band), higher win (64%), BUT unsound: evalLossCp: 90 (> 35 gate!)
-        //  4) Nc3: 80 games (8% surprise band), solid win: 44 W (55%), 12 D (15%), 24 B, evalLossCp: 15
-        white: 500,
-        draws: 250,
-        black: 250,
+        // User node (White) at ply 2: total = 100,000 games
+        //  1) Nf3: 60,000 games (60% mainline), drawish: 48% W, 38% D, evalLossCp: 0
+        //  2) Bc4: 5,000 games (5% surprise band), high-win decisive: 60% W, 8% D, evalLossCp: 10
+        //  3) f4: 5,000 games (5% surprise band), higher win (64%), BUT unsound: evalLossCp: 90 (> 35 gate!)
+        //  4) Nc3: 8,000 games (8% surprise band), solid win: 55% W, 15% D, evalLossCp: 15
+        white: 50000,
+        draws: 25000,
+        black: 25000,
         moves: [
-          { uci: 'g1f3', san: 'Nf3', white: 288, draws: 228, black: 84, evalLossCp: 0 },
-          { uci: 'f1c4', san: 'Bc4', white: 30, draws: 4, black: 16, evalLossCp: 10 },
-          { uci: 'f2f4', san: 'f4', white: 32, draws: 3, black: 15, evalLossCp: 90 },
-          { uci: 'b1c3', san: 'Nc3', white: 44, draws: 12, black: 24, evalLossCp: 15 },
+          { uci: 'g1f3', san: 'Nf3', white: 28800, draws: 22800, black: 8400, evalLossCp: 0 },
+          { uci: 'f1c4', san: 'Bc4', white: 3000, draws: 400, black: 1600, evalLossCp: 10 },
+          { uci: 'f2f4', san: 'f4', white: 3200, draws: 300, black: 1500, evalLossCp: 90 },
+          { uci: 'b1c3', san: 'Nc3', white: 4400, draws: 1200, black: 2400, evalLossCp: 15 },
         ],
       },
       [AFTER_E4_C5]: {
-        white: 150,
-        draws: 60,
-        black: 90,
-        moves: [{ uci: 'g1f3', san: 'Nf3', white: 85, draws: 30, black: 35, evalLossCp: 0 }],
+        white: 15000,
+        draws: 6000,
+        black: 9000,
+        moves: [{ uci: 'g1f3', san: 'Nf3', white: 8500, draws: 3000, black: 3500, evalLossCp: 0 }],
       },
       [AFTER_E4_E6]: {
-        white: 80,
-        draws: 30,
-        black: 50,
-        moves: [{ uci: 'd2d4', san: 'd4', white: 45, draws: 15, black: 20, evalLossCp: 0 }],
+        white: 8000,
+        draws: 3000,
+        black: 5000,
+        moves: [{ uci: 'd2d4', san: 'd4', white: 4500, draws: 1500, black: 2000, evalLossCp: 0 }],
       },
     };
 
@@ -355,15 +362,15 @@ describe('autoBuildRepertoireBranch — opponent coverage, soundness filtering, 
 
   it('returns the top 3 sound candidates in cyborg mode for interactive selection', async () => {
     const response: LichessExplorerResponse = {
-      white: 500,
-      draws: 250,
-      black: 250,
+      white: 50000,
+      draws: 25000,
+      black: 25000,
       moves: [
-        { uci: 'g1f3', san: 'Nf3', white: 288, draws: 228, black: 84, evalLossCp: 0 }, // 60% drawish mainline
-        { uci: 'f1c4', san: 'Bc4', white: 30, draws: 4, black: 16, evalLossCp: 10 }, // 5% venomous #1
-        { uci: 'b1c3', san: 'Nc3', white: 44, draws: 12, black: 24, evalLossCp: 15 }, // 8% venomous #2
-        { uci: 'c2c3', san: 'c3', white: 14, draws: 20, black: 16, evalLossCp: 25 }, // 5% low-win #4
-        { uci: 'f2f4', san: 'f4', white: 35, draws: 2, black: 13, evalLossCp: 120 }, // unsound -> filtered out
+        { uci: 'g1f3', san: 'Nf3', white: 28800, draws: 22800, black: 8400, evalLossCp: 0 }, // 60% drawish mainline
+        { uci: 'f1c4', san: 'Bc4', white: 3000, draws: 400, black: 1600, evalLossCp: 10 }, // 5% venomous #1
+        { uci: 'b1c3', san: 'Nc3', white: 4400, draws: 1200, black: 2400, evalLossCp: 15 }, // 8% venomous #2
+        { uci: 'c2c3', san: 'c3', white: 1400, draws: 2000, black: 1600, evalLossCp: 25 }, // 5% low-win #4
+        { uci: 'f2f4', san: 'f4', white: 3500, draws: 200, black: 1300, evalLossCp: 120 }, // unsound -> filtered out
       ],
     };
 
@@ -480,5 +487,205 @@ describe('Lichess Explorer HTTP 401 token auth & Stockfish + PersonalBook fallba
     expect(rootNode).toBeDefined();
     expect(rootNode!.edges.length).toBeGreaterThan(0);
     expect(res.topCandidates.length).toBeGreaterThan(0);
+  });
+});
+
+describe('Minimum Sample Size Gate, Bayesian/Wilson Win Rate & Opening Tabiya Anchor', () => {
+  it('strictly rejects 1-game (100% win) and 50-game flukes when minCandidateGames = 1000, selecting a 2,500-game 57% line instead', async () => {
+    const fen = normalizeFen('rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2');
+    const config: VenomConfig = {
+      ...BASE_CONFIG,
+      minCandidateGames: 1000,
+    };
+
+    // Direct computeVenomScore rejects low-sample moves (< 1000 games)
+    expect(
+      computeVenomScore(
+        { winRate: 1.0, drawRate: 0, pickRate: 0.05, moveGames: 1, wins: 1, parentGames: 5000 },
+        config,
+        0,
+      ),
+    ).toBeLessThan(0);
+    expect(
+      computeVenomScore(
+        { winRate: 0.9, drawRate: 0, pickRate: 0.05, moveGames: 50, wins: 45, parentGames: 5000 },
+        config,
+        0,
+      ),
+    ).toBeLessThan(0);
+
+    // Statistical helper checks
+    expect(computeBayesianSmoothedWinRate(1, 1)).toBeCloseTo(251 / 501, 4);
+    expect(computeWilsonLowerBound(1, 1)).toBeLessThan(0.25);
+    expect(computeSampleConfidenceBonus(10)).toBeLessThan(computeSampleConfidenceBonus(2500));
+    expect(computeEffectiveMinGames(1000, 0)).toBe(1000);
+    expect(computeEffectiveMinGames(1000, 1)).toBe(500);
+    expect(computeEffectiveMinGames(1000, 4)).toBe(100);
+
+    const response: LichessExplorerResponse = {
+      white: 25_000,
+      draws: 10_000,
+      black: 15_000,
+      moves: [
+        // 1-game 100% win fluke -> MUST BE REJECTED
+        { uci: 'a2a3', san: 'a3', white: 1, draws: 0, black: 0, evalLossCp: 5 },
+        // 50-game 90% win fluke -> MUST BE REJECTED
+        { uci: 'b2b3', san: 'b3', white: 45, draws: 0, black: 5, evalLossCp: 5 },
+        // 2,500-game 57% win sound sideline (5% pickRate) -> MUST BE SELECTED
+        { uci: 'f1c4', san: 'Bc4', white: 1425, draws: 250, black: 825, evalLossCp: 8 },
+        // 30,000-game 48% drawish mainline
+        { uci: 'g1f3', san: 'Nf3', white: 14400, draws: 11400, black: 4200, evalLossCp: 0 },
+      ],
+    };
+
+    const ranked = await rankUserNodeCandidates(fen, 'w', response, config, undefined, undefined, 0);
+    expect(ranked.map((r) => r.san)).not.toContain('a3');
+    expect(ranked.map((r) => r.san)).not.toContain('b3');
+    expect(ranked[0]!.san).toBe('Bc4');
+    expect(ranked[0]!.gameCount).toBe(2500);
+  });
+
+  it('locks the Smith-Morra tabiya (1.e4 c5 2.d4 cxd4 3.c3 dxc3 4.Nxc3), never alters moves 1–4, and crawls only after 4.Nxc3', async () => {
+    const smithMorraPgn =
+      '[Event "Smith-Morra Gambit"]\n[Result "*"]\n\n1. e4 c5 2. d4 cxd4 3. c3 dxc3 4. Nxc3 Nc6 5. Nf3 *';
+    const existingRep = compilePgnToRepertoire(smithMorraPgn, 'Smith-Morra Gambit', 'w', {
+      id: 'seed-smith-morra-gambit',
+    });
+
+    const stem = detectOpeningStem(existingRep);
+    expect(stem.defaultLockedPlyCount).toBe(7);
+    expect(stem.formattedTabiyaLine).toBe('1.e4 c5 2.d4 cxd4 3.c3 dxc3 4.Nxc3');
+
+    const rootNorm = normalizeFen(STANDARD_START_FEN);
+    const after4Nxc3 = stem.tabiyaFen; // After 4.Nxc3 (Black to move)
+    const after4Nxc3Nc6 = normalizeFen(
+      'r1bqkbnr/pp1ppppp/2n5/8/4P3/2N5/PP3PPP/R1BQKBNR w KQkq - 0 5',
+    );
+    const after5Nf3 = normalizeFen(
+      'r1bqkbnr/pp1ppppp/2n5/8/4P3/2N2N2/PP3PPP/R1BQKB1R b KQkq - 0 5',
+    );
+    const after5Bc4 = normalizeFen(
+      'r1bqkbnr/pp1ppppp/2n5/8/2B1P3/2N5/PP3PPP/R1BQK1NR b KQkq - 0 5',
+    );
+
+    const queriedFens: NormalizedFen[] = [];
+    const responses: Record<string, LichessExplorerResponse> = {
+      [after4Nxc3]: {
+        white: 22_000,
+        draws: 8_000,
+        black: 10_000,
+        moves: [
+          { uci: 'b8c6', san: 'Nc6', white: 22_000, draws: 8_000, black: 10_000 },
+        ],
+      },
+      [after4Nxc3Nc6]: {
+        white: 18_000,
+        draws: 4_000,
+        black: 10_000,
+        moves: [
+          // Uncommon high-win 5.Bc4 sideline (2,400 games, 60% W, 7.5% pickRate)
+          { uci: 'f1c4', san: 'Bc4', white: 1440, draws: 160, black: 800, evalLossCp: 5 },
+          // Mainline 5.Nf3 (24,000 games, 50% W, 75% pickRate)
+          { uci: 'g1f3', san: 'Nf3', white: 12000, draws: 4800, black: 7200, evalLossCp: 0 },
+        ],
+      },
+      [after5Nf3]: { white: 0, draws: 0, black: 0, moves: [] },
+      [after5Bc4]: { white: 0, draws: 0, black: 0, moves: [] },
+    };
+
+    const queue = new LichessExplorerQueue({
+      cache: new DexieExplorerCache(`cache-tabiya-${Date.now()}`),
+      fetchFn: vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        const fenKey = normalizeFen(url.searchParams.get('fen') ?? STANDARD_START_FEN);
+        queriedFens.push(fenKey);
+        return makeJsonResponse(responses[fenKey] ?? { white: 0, draws: 0, black: 0, moves: [] });
+      }) as unknown as typeof fetch,
+    });
+
+    const result = await autoBuildRepertoireBranch({
+      color: 'w',
+      repertoire: existingRep,
+      anchorMode: 'tabiya',
+      config: { ...BASE_CONFIG, maxDepthPlies: 2, minCandidateGames: 1000 },
+      queue,
+    });
+
+    // Must NEVER query Move 1 (startpos) or any move prior to 4.Nxc3
+    expect(queriedFens).not.toContain(rootNorm);
+    for (const preStep of stem.fullTrail.slice(0, stem.defaultLockedPlyCount)) {
+      expect(queriedFens).not.toContain(preStep.fenBefore);
+    }
+    expect(queriedFens[0]).toBe(after4Nxc3);
+
+    // Moves 1..4 remain locked & intact
+    expect(result.repertoire.nodes[rootNorm]!.edges.map((e) => e.san)).toEqual(['e4']);
+
+    // Continuation after 4.Nxc3 ...Nc6 includes the venomous continuation
+    const postStemUserNode = result.repertoire.nodes[after4Nxc3Nc6]!;
+    expect(postStemUserNode.edges.some((e) => e.san === 'Bc4')).toBe(true);
+  });
+
+  it('scans uncovered opponent replies after the tabiya in scanRepertoireGaps (Mode C)', async () => {
+    const smithMorraPgn =
+      '[Event "Smith-Morra Gambit"]\n[Result "*"]\n\n1. e4 c5 2. d4 cxd4 3. c3 dxc3 4. Nxc3 Nc6 5. Nf3 *';
+    const existingRep = compilePgnToRepertoire(smithMorraPgn, 'Smith-Morra Gambit', 'w', {
+      id: 'seed-smith-morra-gambit',
+    });
+    const stem = detectOpeningStem(existingRep);
+    const after4Nxc3 = stem.tabiyaFen;
+    const after4Nxc3E6 = normalizeFen(
+      'rnbqkbnr/pp1p1ppp/4p3/8/4P3/2N5/PP3PPP/R1BQKBNR w KQkq - 0 5',
+    );
+    const after5Nf3 = normalizeFen(
+      'rnbqkbnr/pp1p1ppp/4p3/8/4P3/2N2N2/PP3PPP/R1BQKB1R b KQkq - 0 5',
+    );
+
+    const queue = new LichessExplorerQueue({
+      cache: new DexieExplorerCache(`cache-gaps-${Date.now()}`),
+      fetchFn: vi.fn(async (input: RequestInfo | URL) => {
+        const fenKey = normalizeFen(new URL(String(input)).searchParams.get('fen') ?? STANDARD_START_FEN);
+        if (fenKey === after4Nxc3) {
+          return makeJsonResponse({
+            white: 15000,
+            draws: 5000,
+            black: 10000,
+            moves: [
+              { uci: 'b8c6', san: 'Nc6', white: 11000, draws: 3500, black: 7500 },
+              // Uncovered 4...e6 (8,000 games = 26.7% > 5% threshold)
+              { uci: 'e7e6', san: 'e6', white: 4000, draws: 1500, black: 2500 },
+            ],
+          });
+        }
+        if (fenKey === after4Nxc3E6) {
+          return makeJsonResponse({
+            white: 4500,
+            draws: 1200,
+            black: 2300,
+            moves: [
+              { uci: 'g1f3', san: 'Nf3', white: 2800, draws: 700, black: 1500, evalLossCp: 0 },
+              { uci: 'f1c4', san: 'Bc4', white: 1700, draws: 500, black: 800, evalLossCp: 5 },
+            ],
+          });
+        }
+        if (fenKey === after5Nf3) {
+          return makeJsonResponse({ white: 0, draws: 0, black: 0, moves: [] });
+        }
+        return makeJsonResponse({ white: 0, draws: 0, black: 0, moves: [] });
+      }) as unknown as typeof fetch,
+    });
+
+    const gaps = await scanRepertoireGaps({
+      repertoire: existingRep,
+      config: { ...BASE_CONFIG, minCandidateGames: 1000, maxDepthPlies: 4 },
+      anchorFen: after4Nxc3,
+      queue,
+    });
+
+    expect(gaps.length).toBeGreaterThanOrEqual(1);
+    const e6Gap = gaps.find((g) => g.opponentMoveSan === 'e6');
+    expect(e6Gap).toBeDefined();
+    expect(e6Gap!.opponentMoveGames).toBe(8000);
+    expect(e6Gap!.recommendedReply).toBeDefined();
   });
 });
