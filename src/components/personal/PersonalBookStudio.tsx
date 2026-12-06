@@ -830,8 +830,15 @@ export function PersonalBookStudio({
   /** Color the current tasks were scanned for (the PersonalBook's color). */
   const taskColor: Color = personalBook?.color ?? color;
   const injectTarget = useMemo(
-    () => resolveInjectTarget(taskColor, activeRepertoire, repertoires ?? [], injectTargetChoice),
-    [taskColor, activeRepertoire, repertoires, injectTargetChoice],
+    () =>
+      resolveInjectTarget(
+        taskColor,
+        activeRepertoire,
+        repertoires ?? [],
+        injectTargetChoice,
+        tasks.map((t) => t.fen),
+      ),
+    [taskColor, activeRepertoire, repertoires, injectTargetChoice, tasks],
   );
 
   const handleInjectAndDrill = async (task: RepertoireInsightTask) => {

@@ -21,6 +21,14 @@ describe('resolveInjectTarget', () => {
     expect(res.matching.map((r) => r.id)).toEqual(['white-a', 'white-b']);
   });
 
+  it('prefers the matching repertoire that already contains the task positions', () => {
+    const kid = rep('kid', 'b');
+    const najdorf = rep('najdorf', 'b');
+    najdorf.nodes = { 'after-e4': { fen: 'after-e4', turn: 'b', edges: [] } } as unknown as Repertoire['nodes'];
+    const res = resolveInjectTarget('b', whiteA, [whiteA, kid, najdorf], null, ['after-e4' as Repertoire['rootFen']]);
+    expect(res.targetId).toBe('najdorf');
+  });
+
   it('falls back to a new repertoire when nothing matches', () => {
     expect(resolveInjectTarget('w', black, [black], null).targetId).toBe(NEW_REPERTOIRE_TARGET);
   });
