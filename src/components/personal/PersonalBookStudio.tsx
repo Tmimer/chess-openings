@@ -58,6 +58,7 @@ import {
   createPersonalBookStockfishEvaluator,
   getSharedPositionEvaluator,
 } from '../../core/engineEvaluator';
+import { createDefaultGameIndexer, type GameBatchIndexer } from '../../core/gameIndexer';
 import { StockfishUciBridge, getDefaultStockfishBridge } from '../../core/stockfishDiffEngine';
 import type {
   Color,
@@ -113,6 +114,8 @@ export interface PersonalBookStudioProps {
   streamLichessFn?: typeof streamLichessPersonalGames;
   /** Optional custom/mock insight task scanner. */
   scanTasksFn?: typeof scanPersonalBookForVenomTasks;
+  /** Game indexer factory per stream (defaults to a Web Worker indexer in browsers). */
+  createIndexerFn?: () => GameBatchIndexer;
   /** Optional Venom scoring/building configuration override. */
   venomConfig?: VenomConfig;
   /** Optional fetch implementation for HTTP streaming calls. */
@@ -147,13 +150,13 @@ function isDualBooks(res: PersonalBook | DualPersonalBooks): res is DualPersonal
   return !('nodes' in res);
 }
 
-function extractBookForColor(
+/** Normalize a streamer result (dual books, or a single book for one color) onto `seed`. */
+function toDualResult(
   res: PersonalBook | DualPersonalBooks,
-  color: Color,
-  fallback: PersonalBook,
-): PersonalBook {
-  if (!isDualBooks(res)) return res;
-  return (color === 'w' ? res.white : res.black) ?? fallback;
+  seed: { white: PersonalBook; black: PersonalBook },
+): { white: PersonalBook; black: PersonalBook } {
+  if (isDualBooks(res)) return { white: res.white ?? seed.white, black: res.black ?? seed.black };
+  return res.color === 'w' ? { ...seed, white: res } : { ...seed, black: res };
 }
 
 function mergeMoveStatRecord(
@@ -346,6 +349,7 @@ export function PersonalBookStudio({
   streamChessComFn = streamChessComArchives,
   streamLichessFn = streamLichessPersonalGames,
   scanTasksFn = scanPersonalBookForVenomTasks,
+  createIndexerFn = createDefaultGameIndexer,
   venomConfig = DEFAULT_VENOM_CONFIG,
   fetchFn = globalThis.fetch.bind(globalThis),
   now = () => Date.now(),
@@ -581,70 +585,79 @@ export function PersonalBookStudio({
     setProgress({ monthsCompleted: 0, totalMonths: 1, gamesIndexed: 0 });
     setCurrentArchiveLabel(trimmedChess ? 'archive' : 'Lichess NDJSON');
 
+    // Index on a Web Worker in the browser (inline in tests), both colors in one stream pass.
+    const indexer = createIndexerFn();
     try {
       const syncedBooks: PersonalBook[] = [];
       const wrappedFetch = makeFilteredFetchFn(fetchFn, selectedSpeeds, (label) => {
         setCurrentArchiveLabel(label);
       });
 
+      const loadDualBooks = async (platform: PersonalBook['platform'], username: string) => {
+        const [white, black] = await Promise.all(
+          (['w', 'b'] as const).map(
+            async (c) =>
+              (await getPersonalBook(platform, username, c, database)) ??
+              createEmptyPersonalBook({ username, platform, color: c }),
+          ),
+        );
+        return { white: white!, black: black! };
+      };
+
       if (trimmedChess) {
-        const existingChess = await getPersonalBook('chesscom', trimmedChess, color, database);
-        const seedBook =
-          existingChess ??
-          createEmptyPersonalBook({
-            username: trimmedChess,
-            platform: 'chesscom',
-            color,
-          });
-        setCachedMonthsCount(seedBook.sealedArchiveMonths.length);
+        const dual = await loadDualBooks('chesscom', trimmedChess);
+        // Snapshot sealed months: the streamer seals months in place.
+        const sealedBefore = {
+          white: [...dual.white.sealedArchiveMonths],
+          black: [...dual.black.sealedArchiveMonths],
+        };
+        const viewBook = color === 'w' ? dual.white : dual.black;
+        setCachedMonthsCount(viewBook.sealedArchiveMonths.length);
 
         const res = await streamChessComFn({
           username: trimmedChess,
-          book: seedBook,
+          book: dual,
           fetchFn: wrappedFetch,
           politeDelayMs: 250,
           now: new Date(now()),
+          indexer,
           onProgress: (p) => {
             setProgress(p);
           },
         });
-        const updatedChess = extractBookForColor(res, color, seedBook);
+        const updated = toDualResult(res, dual);
         // Only treat archive months as permanently sealed when indexing all time controls.
-        const bookToSave: PersonalBook =
-          selectedSpeeds.length < TIME_CONTROL_LABELS.length
-            ? {
-                ...updatedChess,
-                sealedArchiveMonths: seedBook.sealedArchiveMonths,
-              }
-            : updatedChess;
-
-        await savePersonalBook(bookToSave, database);
-        syncedBooks.push(bookToSave);
-        setCachedMonthsCount(bookToSave.sealedArchiveMonths.length);
+        const partialSpeeds = selectedSpeeds.length < TIME_CONTROL_LABELS.length;
+        for (const side of ['white', 'black'] as const) {
+          const book = updated[side];
+          const bookToSave: PersonalBook = partialSpeeds
+            ? { ...book, sealedArchiveMonths: sealedBefore[side] }
+            : book;
+          await savePersonalBook(bookToSave, database);
+          if (bookToSave.color === color) {
+            syncedBooks.push(bookToSave);
+            setCachedMonthsCount(bookToSave.sealedArchiveMonths.length);
+          }
+        }
       }
 
       if (trimmedLichess) {
-        const existingLichess = await getPersonalBook('lichess', trimmedLichess, color, database);
-        const seedBook =
-          existingLichess ??
-          createEmptyPersonalBook({
-            username: trimmedLichess,
-            platform: 'lichess',
-            color,
-          });
-
+        const dual = await loadDualBooks('lichess', trimmedLichess);
         const res = await streamLichessFn({
           username: trimmedLichess,
-          book: seedBook,
-          sinceMs: existingLichess?.lastSyncedTimestampMs || undefined,
+          book: dual,
           fetchFn: wrappedFetch,
+          indexer,
           onProgress: (p) => {
             setProgress(p);
           },
         });
-        const updatedLichess = extractBookForColor(res, color, seedBook);
-        await savePersonalBook(updatedLichess, database);
-        syncedBooks.push(updatedLichess);
+        const updated = toDualResult(res, dual);
+        for (const side of ['white', 'black'] as const) {
+          const book = updated[side];
+          await savePersonalBook(book, database);
+          if (book.color === color) syncedBooks.push(book);
+        }
       }
 
       const merged = mergePersonalBooksForView(syncedBooks, color);
@@ -656,6 +669,7 @@ export function PersonalBookStudio({
     } catch (err) {
       setStreamError(err instanceof Error ? err.message : 'Failed to stream game history.');
     } finally {
+      indexer.dispose?.();
       setStreaming(false);
     }
   };

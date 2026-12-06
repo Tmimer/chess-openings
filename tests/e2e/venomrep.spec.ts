@@ -650,7 +650,10 @@ test.describe('VenomRep E2E Suite', () => {
     // Enter Chess.com username and stream history
     const usernameInput = page.getByTestId('chesscom-username-input')
     await usernameInput.fill('Hikaru')
+    // Indexing runs in a real Web Worker (pgnIndexer.worker.ts), not on the main thread.
+    const indexerWorkerRequest = page.waitForRequest((req) => req.url().includes('pgnIndexer.worker'))
     await page.getByTestId('stream-history-btn').click()
+    await indexerWorkerRequest
 
     // Wait for a RepertoireInsightTask leak card to render
     const firstTaskCard = page.getByTestId('insight-task-card').first()

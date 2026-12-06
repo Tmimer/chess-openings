@@ -429,9 +429,12 @@ export function indexGameIntoBook(
   gameInput: IndexableGameInput,
   book: PersonalBook,
   maxPlies = MAX_OPENING_PLIES,
+  /** Skip games played at or before this time (already in the book from an earlier sync). */
+  minPlayedAtMs?: number,
 ): boolean {
   const data = extractGameData(gameInput);
   if (!data) return false;
+  if (minPlayedAtMs !== undefined && data.playedAtMs <= minPlayedAtMs) return false;
 
   const targetUser = book.username.trim().toLowerCase();
   const isWhite = data.whiteUsername.trim().toLowerCase() === targetUser;
@@ -518,15 +521,35 @@ export function indexGameIntoPersonalBooks(
   gameInput: IndexableGameInput,
   books: DualPersonalBooks,
   maxPlies = MAX_OPENING_PLIES,
+  options: GameRoutingOptions = {},
 ): boolean {
+  const wants = (side: BookSide) => !options.sides || options.sides.includes(side);
   let indexed = false;
-  if (books.white && indexGameIntoBook(gameInput, books.white, maxPlies)) {
+  if (
+    books.white &&
+    wants('white') &&
+    indexGameIntoBook(gameInput, books.white, maxPlies, options.minPlayedAtMs?.white)
+  ) {
     indexed = true;
   }
-  if (books.black && indexGameIntoBook(gameInput, books.black, maxPlies)) {
+  if (
+    books.black &&
+    wants('black') &&
+    indexGameIntoBook(gameInput, books.black, maxPlies, options.minPlayedAtMs?.black)
+  ) {
     indexed = true;
   }
   return indexed;
+}
+
+export type BookSide = 'white' | 'black';
+
+/** Per-batch routing for dual-book indexing. */
+export interface GameRoutingOptions {
+  /** Only index into these books (e.g. a Chess.com month sealed for one color only). */
+  sides?: BookSide[];
+  /** Per-book "already synced up to" time: older games are skipped for that book. */
+  minPlayedAtMs?: Partial<Record<BookSide, number>>;
 }
 
 /**
@@ -629,21 +652,94 @@ export function handlePgnIndexerWorkerMessage(
   });
 }
 
+/* -------------------------------------------------------------------------- */
+/* Resident-book session protocol (used by `createWorkerGameIndexer`)         */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Books stay inside the worker for a whole stream: the main thread sends only game batches and
+ * receives counts, then fetches one snapshot at the end. This avoids structured-cloning
+ * multi-megabyte books on every batch.
+ */
+export type PgnIndexerSessionRequest =
+  | { type: 'session-begin'; id: number; whiteBook?: PersonalBook; blackBook?: PersonalBook }
+  | {
+      type: 'session-index';
+      id: number;
+      games: IndexableGameInput[];
+      maxPlies?: number;
+      routing?: GameRoutingOptions;
+    }
+  | { type: 'session-snapshot'; id: number };
+
+export type PgnIndexerSessionResponse =
+  | { type: 'session-ack'; id: number }
+  | { type: 'session-indexed'; id: number; newlyIndexed: number; gamesIndexed: number }
+  | { type: 'session-snapshot'; id: number; whiteBook?: PersonalBook; blackBook?: PersonalBook }
+  | { type: 'session-error'; id: number; message: string };
+
+/** Create a stateful handler for the resident-book protocol (one per worker). */
+export function createPgnIndexerSessionHandler(): (
+  request: PgnIndexerSessionRequest,
+  emit: (response: PgnIndexerSessionResponse) => void,
+) => void {
+  let books: DualPersonalBooks = {};
+  return (request, emit) => {
+    try {
+      switch (request.type) {
+        case 'session-begin':
+          books = { white: request.whiteBook, black: request.blackBook };
+          emit({ type: 'session-ack', id: request.id });
+          return;
+        case 'session-index': {
+          let newlyIndexed = 0;
+          for (const game of request.games) {
+            if (indexGameIntoPersonalBooks(game, books, request.maxPlies ?? MAX_OPENING_PLIES, request.routing)) {
+              newlyIndexed += 1;
+            }
+          }
+          emit({
+            type: 'session-indexed',
+            id: request.id,
+            newlyIndexed,
+            gamesIndexed: (books.white?.totalGamesIndexed ?? 0) + (books.black?.totalGamesIndexed ?? 0),
+          });
+          return;
+        }
+        case 'session-snapshot':
+          emit({ type: 'session-snapshot', id: request.id, whiteBook: books.white, blackBook: books.black });
+          return;
+      }
+    } catch (err) {
+      emit({
+        type: 'session-error',
+        id: request.id,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+}
+
 const isDedicatedWorkerScope =
   typeof globalThis !== 'undefined' &&
   typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope !== 'undefined';
 
 if (isDedicatedWorkerScope) {
   const workerGlobal = globalThis as unknown as {
-    postMessage: (data: PgnIndexerWorkerResponse) => void;
+    postMessage: (data: PgnIndexerWorkerResponse | PgnIndexerSessionResponse) => void;
     addEventListener: (
       type: 'message',
-      listener: (event: MessageEvent<PgnIndexerWorkerRequest>) => void,
+      listener: (event: MessageEvent<PgnIndexerWorkerRequest | PgnIndexerSessionRequest>) => void,
     ) => void;
   };
-  workerGlobal.addEventListener('message', (event: MessageEvent<PgnIndexerWorkerRequest>) => {
-    if (event.data && event.data.type === 'index-batch') {
-      handlePgnIndexerWorkerMessage(event.data, (res) => workerGlobal.postMessage(res));
+  const handleSession = createPgnIndexerSessionHandler();
+  workerGlobal.addEventListener('message', (event) => {
+    const data = event.data;
+    if (!data) return;
+    if (data.type === 'index-batch') {
+      handlePgnIndexerWorkerMessage(data, (res) => workerGlobal.postMessage(res));
+    } else {
+      handleSession(data, (res) => workerGlobal.postMessage(res));
     }
   });
 }

@@ -283,6 +283,13 @@ describe('PersonalBookStudio', () => {
     expect(persisted?.totalGamesIndexed).toBe(420);
     expect(persisted?.sealedArchiveMonths).toEqual(['2025/01', '2025/02', '2026/09']);
 
+    // One stream pass targets both colors, and both books are persisted.
+    const streamedBook = (streamChessComSpy.mock.calls[0]![0] as { book: { white?: PersonalBook; black?: PersonalBook } })
+      .book;
+    expect(streamedBook.white?.color).toBe('w');
+    expect(streamedBook.black?.color).toBe('b');
+    expect(await getPersonalBook('chesscom', 'Hikaru', 'b')).toBeDefined();
+
     // Side-by-side Personal Explorer + Lichess 2000-2200 stats + Venom score
     await waitFor(() => {
       expect(screen.getByTestId('explorer-row-e2e4').textContent).toContain('300');

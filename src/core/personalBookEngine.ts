@@ -30,12 +30,16 @@ import {
   MAX_OPENING_PLIES,
 } from '../workers/pgnIndexer.worker';
 import type {
+  BookSide,
   ChessComArchiveGame,
   DualPersonalBooks,
+  GameRoutingOptions,
   IndexableGameInput,
   IndexingProgress,
   LichessNdjsonGame,
 } from '../workers/pgnIndexer.worker';
+import { applyIndexedBooks, inlineGameIndexer } from './gameIndexer';
+import type { GameBatchIndexer, GameIndexSession } from './gameIndexer';
 import {
   computeEffectiveMinGames,
   computeGatedWinRate,
@@ -164,6 +168,37 @@ export interface ChessComStreamerOptions {
   onProgress?: (progress: IndexingProgress) => void;
   /** Optional AbortSignal. */
   signal?: AbortSignal;
+  /** Game indexer (defaults to the synchronous inline indexer; pass a worker indexer in browsers). */
+  indexer?: GameBatchIndexer;
+}
+
+function bookSide(book: PersonalBook): BookSide {
+  return book.color === 'w' ? 'white' : 'black';
+}
+
+/**
+ * Run `body` with an indexing session, then always apply the session's final book state to
+ * `dual` (also after errors/aborts, so partial progress is kept). Errors from `body` win.
+ */
+async function withIndexSession<T>(
+  indexer: GameBatchIndexer,
+  dual: DualPersonalBooks,
+  body: (session: GameIndexSession) => Promise<T>,
+): Promise<T> {
+  const session = indexer.begin(dual);
+  let result: T;
+  try {
+    result = await body(session);
+  } catch (err) {
+    try {
+      applyIndexedBooks(dual, await session.finish());
+    } catch {
+      // Keep the original error.
+    }
+    throw err;
+  }
+  applyIndexedBooks(dual, await session.finish());
+  return result;
 }
 
 async function fetchWithExponentialBackoff(
@@ -238,72 +273,69 @@ export async function streamChessComArchives(
   const archivesJson = (await archivesRes.json()) as { archives?: string[] };
   const rawArchives = Array.isArray(archivesJson.archives) ? archivesJson.archives : [];
 
-  // Shared sealed months set across all target books
-  const sealedSet = new Set<string>();
-  for (const b of books) {
-    for (const ym of b.sealedArchiveMonths) {
-      sealedSet.add(ym);
-    }
-  }
+  // Books needing a month: each book seals months independently (e.g. a White book synced
+  // before the Black one existed), so a month is fetched if ANY book still needs it and is
+  // indexed only into the books that do (no double counting).
+  const booksNeeding = (yearMonth: string) =>
+    yearMonth ? books.filter((b) => !b.sealedArchiveMonths.includes(yearMonth)) : books;
 
-  // Sort newest month to oldest, then filter out already-sealed months
+  // Sort newest month to oldest, then filter out months already sealed in every book
   const orderedArchives = rawArchives
     .map((url) => ({
       url,
       yearMonth: extractArchiveYearMonth(url) ?? '',
     }))
     .sort((a, b) => b.yearMonth.localeCompare(a.yearMonth))
-    .filter((entry) => !entry.yearMonth || !sealedSet.has(entry.yearMonth));
+    .filter((entry) => booksNeeding(entry.yearMonth).length > 0);
 
   const totalMonths = orderedArchives.length;
   let monthsCompleted = 0;
 
-  for (let i = 0; i < orderedArchives.length; i++) {
-    const entry = orderedArchives[i]!;
-    if (options.signal?.aborted) {
-      throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
-    }
+  await withIndexSession(options.indexer ?? inlineGameIndexer, dual, async (session) => {
+    for (let i = 0; i < orderedArchives.length; i++) {
+      const entry = orderedArchives[i]!;
+      if (options.signal?.aborted) {
+        throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
+      }
 
-    // Polite 250ms delay between monthly archive fetches
-    if (i > 0 && politeDelayMs > 0) {
-      await sleepFn(politeDelayMs, options.signal);
-    }
+      // Polite 250ms delay between monthly archive fetches
+      if (i > 0 && politeDelayMs > 0) {
+        await sleepFn(politeDelayMs, options.signal);
+      }
 
-    const monthRes = await fetchWithExponentialBackoff(
-      entry.url,
-      { method: 'GET', headers: { Accept: 'application/json' } },
-      fetchFn,
-      sleepFn,
-      baseBackoffMs,
-      maxRetries,
-      options.signal,
-    );
+      const monthRes = await fetchWithExponentialBackoff(
+        entry.url,
+        { method: 'GET', headers: { Accept: 'application/json' } },
+        fetchFn,
+        sleepFn,
+        baseBackoffMs,
+        maxRetries,
+        options.signal,
+      );
 
-    const monthData = (await monthRes.json()) as { games?: ChessComArchiveGame[] };
-    const games = Array.isArray(monthData.games) ? monthData.games : [];
+      const monthData = (await monthRes.json()) as { games?: ChessComArchiveGame[] };
+      const games = Array.isArray(monthData.games) ? monthData.games : [];
 
-    for (const game of games) {
-      indexGameIntoPersonalBooks(game, dual, maxPlies);
-    }
+      const needing = booksNeeding(entry.yearMonth);
+      const gamesIndexed = await session.indexBatch(games, maxPlies, {
+        sides: needing.map(bookSide),
+      });
 
-    // Seal any month strictly before the current calendar month
-    if (entry.yearMonth && entry.yearMonth < currentYearMonth) {
-      sealedSet.add(entry.yearMonth);
-      for (const b of books) {
-        if (!b.sealedArchiveMonths.includes(entry.yearMonth)) {
+      // Seal any month strictly before the current calendar month
+      if (entry.yearMonth && entry.yearMonth < currentYearMonth) {
+        for (const b of needing) {
           b.sealedArchiveMonths.push(entry.yearMonth);
         }
       }
-    }
 
-    monthsCompleted += 1;
-    const gamesIndexed = books.reduce((sum, b) => sum + b.totalGamesIndexed, 0);
-    options.onProgress?.({
-      monthsCompleted,
-      totalMonths,
-      gamesIndexed,
-    });
-  }
+      monthsCompleted += 1;
+      options.onProgress?.({
+        monthsCompleted,
+        totalMonths,
+        gamesIndexed,
+      });
+    }
+  });
 
   const nowMs = (options.now ?? new Date()).getTime();
   for (const b of books) {
@@ -336,6 +368,10 @@ export interface LichessStreamerOptions {
   token?: string;
   /** Optional AbortSignal. */
   signal?: AbortSignal;
+  /** Game indexer (defaults to the synchronous inline indexer; pass a worker indexer in browsers). */
+  indexer?: GameBatchIndexer;
+  /** NDJSON games per indexer batch (default 200). */
+  batchSize?: number;
 }
 
 /**
@@ -353,9 +389,18 @@ export async function streamLichessPersonalGames(
   }
 
   const username = (options.username ?? primaryBook.username).trim();
-  const sinceMs = options.sinceMs ?? primaryBook.lastSyncedTimestampMs ?? 0;
+  // One request for both colors: start from the least recently synced book. A book that is
+  // further ahead skips games it already has (per-book threshold), so nothing is counted twice.
+  const sinceMs =
+    options.sinceMs ?? Math.min(...books.map((b) => b.lastSyncedTimestampMs ?? 0));
+  const minPlayedAtMs: Partial<Record<BookSide, number>> = {};
+  for (const b of books) {
+    if (b.lastSyncedTimestampMs > sinceMs) minPlayedAtMs[bookSide(b)] = b.lastSyncedTimestampMs;
+  }
+  const routing: GameRoutingOptions = Object.keys(minPlayedAtMs).length > 0 ? { minPlayedAtMs } : {};
   const fetchFn = options.fetchFn ?? ((...args) => globalThis.fetch(...args));
   const maxPlies = options.maxPlies ?? MAX_OPENING_PLIES;
+  const batchSize = Math.max(1, options.batchSize ?? 200);
 
   const url = `https://lichess.org/api/games/user/${encodeURIComponent(username)}?moves=true&opening=true&since=${sinceMs}`;
   const response = await fetchFn(url, {
@@ -370,49 +415,64 @@ export async function streamLichessPersonalGames(
     throw new Error(`Lichess NDJSON stream failed with HTTP ${response.status}`);
   }
 
-  const processLine = (rawLine: string) => {
-    const trimmed = rawLine.trim();
-    if (!trimmed) return;
-    indexGameIntoPersonalBooks(trimmed, dual, maxPlies);
-    const gamesIndexed = books.reduce((sum, b) => sum + b.totalGamesIndexed, 0);
-    options.onProgress?.({
-      monthsCompleted: 1,
-      totalMonths: 1,
-      gamesIndexed,
-    });
-  };
+  await withIndexSession(options.indexer ?? inlineGameIndexer, dual, async (session) => {
+    let pendingLines: string[] = [];
+    const flush = async () => {
+      if (pendingLines.length === 0) return;
+      const batch = pendingLines;
+      pendingLines = [];
+      const gamesIndexed = await session.indexBatch(batch, maxPlies, routing);
+      options.onProgress?.({
+        monthsCompleted: 1,
+        totalMonths: 1,
+        gamesIndexed,
+      });
+    };
+    const processLine = async (rawLine: string) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed) return;
+      pendingLines.push(trimmed);
+      if (pendingLines.length >= batchSize) await flush();
+    };
 
-  if (response.body && typeof response.body.getReader === 'function') {
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
+    if (response.body && typeof response.body.getReader === 'function') {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
 
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      for (;;) {
+        if (options.signal?.aborted) {
+          throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
+        }
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
 
-      let newlineIdx = buffer.indexOf('\n');
-      while (newlineIdx >= 0) {
-        const line = buffer.slice(0, newlineIdx);
-        buffer = buffer.slice(newlineIdx + 1);
-        processLine(line);
-        newlineIdx = buffer.indexOf('\n');
+        let newlineIdx = buffer.indexOf('\n');
+        while (newlineIdx >= 0) {
+          const line = buffer.slice(0, newlineIdx);
+          buffer = buffer.slice(newlineIdx + 1);
+          await processLine(line);
+          newlineIdx = buffer.indexOf('\n');
+        }
+        // Keep the progress bar moving between full batches on slow streams.
+        await flush();
+      }
+
+      buffer += decoder.decode();
+      if (buffer.trim().length > 0) {
+        for (const line of buffer.split(/\r?\n/)) {
+          await processLine(line);
+        }
+      }
+    } else {
+      const fullText = await response.text();
+      for (const line of fullText.split(/\r?\n/)) {
+        await processLine(line);
       }
     }
-
-    buffer += decoder.decode();
-    if (buffer.trim().length > 0) {
-      for (const line of buffer.split(/\r?\n/)) {
-        processLine(line);
-      }
-    }
-  } else {
-    const fullText = await response.text();
-    for (const line of fullText.split(/\r?\n/)) {
-      processLine(line);
-    }
-  }
+    await flush();
+  });
 
   return options.book;
 }
