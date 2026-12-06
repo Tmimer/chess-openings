@@ -84,6 +84,14 @@ interface Session {
 
 const EMPTY_STATS: DrillSummary = { reviewed: 0, coldPasses: 0, assistedPasses: 0, fullMisses: 0 };
 
+interface DiffViewState {
+  loading: boolean;
+  error: string | null;
+  result: MoveDiffResult | null;
+}
+
+const EMPTY_DIFF_STATE: DiffViewState = { loading: false, error: null, result: null };
+
 type ToBoardFen = (fen: NormalizedFen) => string;
 
 function startNode(base: Session, fen: NormalizedFen | null, queue: NormalizedFen[], toBoardFen: ToBoardFen): Session {
@@ -170,12 +178,23 @@ export function DrillArena({
     error: string | null;
     lines: MultiPvLine[];
   }>({ fen: null, error: null, lines: [] });
-  const [promo, setPromo] = useState<{ orig: string; dest: string } | null>(null);
-  const [diffOpen, setDiffOpen] = useState(false);
-  const [diffState, setDiffState] = useState<{ loading: boolean; error: string | null; result: MoveDiffResult | null }>(
-    { loading: false, error: null, result: null },
-  );
-  const startedAt = useRef(Date.now());
+  // Per-node UI state is tagged with the node's `session.serial`: state from an earlier node reads
+  // as empty, so nothing needs resetting (no setState inside an effect) when the node changes.
+  const [promoState, setPromoState] = useState<{ serial: number; orig: string; dest: string } | null>(null);
+  const [diffOpenSerial, setDiffOpenSerial] = useState<number | null>(null);
+  const [diffStateRaw, setDiffStateRaw] = useState<DiffViewState & { serial: number }>({
+    ...EMPTY_DIFF_STATE,
+    serial: -1,
+  });
+  const promo = promoState?.serial === session.serial ? promoState : null;
+  const setPromo = (next: { orig: string; dest: string } | null) =>
+    setPromoState(next ? { ...next, serial: session.serial } : null);
+  const diffOpen = diffOpenSerial === session.serial;
+  const setDiffOpen = (open: boolean) => setDiffOpenSerial(open ? session.serial : null);
+  const diffState: DiffViewState = diffStateRaw.serial === session.serial ? diffStateRaw : EMPTY_DIFF_STATE;
+  const setDiffState = (next: DiffViewState) => setDiffStateRaw({ ...next, serial: session.serial });
+  // Set to the real start time by the per-node effect below (no impure call during render).
+  const startedAt = useRef(0);
   const diffRequest = useRef(0);
   const diffCache = useRef(new Map<string, MoveDiffResult>());
   const multiPvCache = useRef(new Map<NormalizedFen, MultiPvLine[]>());
@@ -189,13 +208,11 @@ export function DrillArena({
     return card ? { ...base, card } : base;
   }, [repertoire, session.currentFen, session.cards]);
 
-  // Reset per-node UI state whenever the current node changes.
+  // New node: restart the answer clock and invalidate in-flight diff requests. (Drawer, diff and
+  // promotion state are keyed by `session.serial`, so they clear themselves.)
   useEffect(() => {
     startedAt.current = Date.now();
     diffRequest.current += 1;
-    setDiffOpen(false);
-    setDiffState({ loading: false, error: null, result: null });
-    setPromo(null);
   }, [session.serial]);
 
   // Fire completion exactly once.

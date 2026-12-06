@@ -69,7 +69,10 @@ export function ChessgroundBoard({
   const hostRef = useRef<HTMLDivElement>(null);
   const apiRef = useRef<Api | null>(null);
   const onMoveRef = useRef(onMove);
-  onMoveRef.current = onMove;
+  // Keep the latest callback for chessground's event handler without writing a ref during render.
+  useEffect(() => {
+    onMoveRef.current = onMove;
+  }, [onMove]);
 
   // Create once.
   useEffect(() => {
