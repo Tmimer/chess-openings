@@ -295,7 +295,7 @@ export function createStockfishWorkerEngine(
 export function createWasmLowLevelEngine(
   wasmJsSource: string,
   wasmBinary?: ArrayBuffer,
-  basePath = '/stockfish/',
+  basePath = `${STOCKFISH_ASSET_BASE}/`,
 ): LowLevelUciEngine {
   const listeners = new Set<(line: string) => void>();
   const normalizedBase = basePath.endsWith('/') ? basePath : `${basePath}/`;
@@ -363,11 +363,17 @@ export function createWasmLowLevelEngine(
 }
 
 /**
+ * `public/stockfish/` under the app's base path, so the engine also loads when the app is served
+ * from a subpath (e.g. GitHub Pages at `/<repo>/`).
+ */
+export const STOCKFISH_ASSET_BASE = `${(import.meta.env?.BASE_URL ?? '/').replace(/\/+$/, '')}/stockfish`;
+
+/**
  * Load the real single-threaded Stockfish WASM (or ASM.js fallback) from `public/stockfish/`
  * inside a browser Web Worker.
  */
 export async function loadBrowserStockfishWasmEngine(
-  baseUrl = '/stockfish',
+  baseUrl = STOCKFISH_ASSET_BASE,
 ): Promise<LowLevelUciEngine> {
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const wasmSupported =
@@ -423,7 +429,7 @@ if (isDedicatedWorkerScope) {
     }
   });
 
-  void loadBrowserStockfishWasmEngine('/stockfish')
+  void loadBrowserStockfishWasmEngine(STOCKFISH_ASSET_BASE)
     .then((wasmEngine) => {
       activeController = createStockfishWorkerEngine((line) => {
         workerGlobal.postMessage(line);
