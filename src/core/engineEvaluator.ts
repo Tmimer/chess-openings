@@ -15,6 +15,7 @@
  */
 import { Chess } from 'chess.js';
 import type { CandidateEngineEval, CandidateMoveEvaluator, LichessExplorerMove } from './lichessAutoBuilder';
+import type { CandidateStockfishAnalysis } from './personalBookEngine';
 import { normalizeFen } from './pgnCompiler';
 import { StockfishUciBridge } from './stockfishDiffEngine';
 import type { EvaluatePositionOptions, UciEvaluationResult } from './stockfishDiffEngine';
@@ -55,6 +56,9 @@ export function getAnalysisStockfishBridge(): StockfishUciBridge {
   return analysisBridge;
 }
 
+/** One promise chain per bridge, so evaluators sharing a worker never preempt each other. */
+const bridgeChains = new WeakMap<EngineBridgeLike, Promise<unknown>>();
+
 function abortError(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException('Aborted', 'AbortError');
 }
@@ -73,7 +77,6 @@ export function createCachedPositionEvaluator(
   };
 
   const cache = new Map<string, UciEvaluationResult>();
-  let chain: Promise<unknown> = Promise.resolve();
 
   return (fen, signal) => {
     const key = `${normalizeFen(fen)}|d${depth}|pv${multiPv}`;
@@ -81,12 +84,13 @@ export function createCachedPositionEvaluator(
     if (cached) return Promise.resolve(cached);
     if (signal?.aborted) return Promise.reject(abortError(signal));
 
+    const bridge = resolveBridge();
+    const chain = bridgeChains.get(bridge) ?? Promise.resolve();
     const run = chain.then(async () => {
       const again = cache.get(key);
       if (again) return again;
       if (signal?.aborted) throw abortError(signal);
 
-      const bridge = resolveBridge();
       const onAbort = () => bridge.stop?.();
       signal?.addEventListener('abort', onAbort, { once: true });
       try {
@@ -103,7 +107,10 @@ export function createCachedPositionEvaluator(
         signal?.removeEventListener('abort', onAbort);
       }
     });
-    chain = run.catch(() => undefined);
+    bridgeChains.set(
+      bridge,
+      run.catch(() => undefined),
+    );
     return run;
   };
 }
@@ -194,6 +201,41 @@ export async function evaluateMoveWithEngine(
     evalLossCp: Math.max(0, Math.round(moverEvalBeforeCp - moverEvalAfterCp)),
     evalCp: mover === 'w' ? moverEvalAfterCp : -moverEvalAfterCp,
     multiPvEvalsCp: candidate.multiPvEvalsCp,
+  };
+}
+
+/**
+ * Build the Stockfish evaluator used by `scanPersonalBookForVenomTasks`:
+ * - Candidate moves (`moveUci` + `context.fenBefore`): real `evalDropCp` vs. the engine's best
+ *   move, `evalCp` from the side to move after the move (opponent), and MultiPV 3.
+ * - Positions (no move): side-to-move `evalCp`, MultiPV 3 and the engine's best move.
+ */
+export function createPersonalBookStockfishEvaluator(
+  evaluate: PositionEvaluator = getSharedPositionEvaluator(),
+): (
+  fen: string,
+  moveUci?: string,
+  context?: { fenBefore?: string },
+) => Promise<CandidateStockfishAnalysis> {
+  return async (fen, moveUci, context) => {
+    if (moveUci && context?.fenBefore) {
+      const res = await evaluateMoveWithEngine(evaluate, context.fenBefore, moveUci);
+      if (res) {
+        return {
+          multiPvEvalsCp: res.multiPvEvalsCp.length > 0 ? res.multiPvEvalsCp : [-res.moverEvalAfterCp],
+          evalDropCp: res.evalLossCp,
+          evalCp: -res.moverEvalAfterCp,
+        };
+      }
+    }
+    const result = await evaluate(fen);
+    if (!result) return { multiPvEvalsCp: [0, 0, 0] };
+    const lines = [...result.lines].sort((a, b) => a.multipv - b.multipv).map((l) => l.scoreCp);
+    return {
+      multiPvEvalsCp: lines.length > 0 ? lines : [result.scoreCp],
+      evalCp: result.scoreCp,
+      bestMoveUci: result.bestMoveUci,
+    };
   };
 }
 

@@ -36,7 +36,12 @@ import type {
   IndexingProgress,
   LichessNdjsonGame,
 } from '../workers/pgnIndexer.worker';
-import { computeSurpriseBonus } from './lichessAutoBuilder';
+import {
+  computeEffectiveMinGames,
+  computeGatedWinRate,
+  computeSurpriseBonus,
+  DEFAULT_MIN_CANDIDATE_GAMES,
+} from './lichessAutoBuilder';
 import type { LichessExplorerMove, LichessExplorerResponse } from './lichessAutoBuilder';
 import { buildLichessAuthHeaders, isLichessAuthError } from './lichessToken';
 import { synthesizeFallbackExplorerResponse } from './explorerFallback';
@@ -554,6 +559,8 @@ export type FlexibleStockfishEvaluator =
   | ((
       fenAfterOrBefore: NormalizedFen | string,
       moveUci?: string,
+      /** For candidate moves: the position before `moveUci`, so `evalDropCp` can be computed. */
+      context?: { fenBefore?: NormalizedFen },
     ) =>
       | Promise<CandidateStockfishAnalysis | number[]>
       | CandidateStockfishAnalysis
@@ -578,23 +585,28 @@ async function queryLichessExplorer(
   return await fetcher.enqueue({ fen });
 }
 
+/**
+ * Normalize any {@link FlexibleStockfishEvaluator} result. `evalDropCp` stays `undefined` when the
+ * evaluator did not compute it; the scanner then derives it from `evalCp` (side-to-move score
+ * after the move) relative to the best evaluated candidate.
+ */
 async function evaluateWithStockfish(
   evaluator: FlexibleStockfishEvaluator,
   fenAfterMove: NormalizedFen,
   moveUci?: string,
+  fenBefore?: NormalizedFen,
 ): Promise<CandidateStockfishAnalysis> {
   if (typeof evaluator === 'function') {
-    const res = await evaluator(fenAfterMove, moveUci);
+    const res = await evaluator(fenAfterMove, moveUci, fenBefore ? { fenBefore } : undefined);
     if (Array.isArray(res)) {
-      return { multiPvEvalsCp: res, evalDropCp: 0 };
+      return { multiPvEvalsCp: res };
     }
-    return {
-      multiPvEvalsCp: res.multiPvEvalsCp ?? [0, 0, 0],
-      evalDropCp: res.evalDropCp ?? 0,
-      evalCp: res.evalCp,
-      bestMoveUci: res.bestMoveUci,
-      bestMoveSan: res.bestMoveSan,
-    };
+    const out: CandidateStockfishAnalysis = { multiPvEvalsCp: res.multiPvEvalsCp ?? [0, 0, 0] };
+    if (res.evalDropCp !== undefined) out.evalDropCp = res.evalDropCp;
+    if (res.evalCp !== undefined) out.evalCp = res.evalCp;
+    if (res.bestMoveUci !== undefined) out.bestMoveUci = res.bestMoveUci;
+    if (res.bestMoveSan !== undefined) out.bestMoveSan = res.bestMoveSan;
+    return out;
   }
 
   const uciRes = await evaluator.evaluatePosition(fenAfterMove);
@@ -604,7 +616,6 @@ async function evaluateWithStockfish(
       : [uciRes.scoreCp];
   return {
     multiPvEvalsCp,
-    evalDropCp: 0,
     evalCp: uciRes.scoreCp,
     bestMoveUci: uciRes.bestMoveUci,
   };
@@ -684,7 +695,10 @@ interface EvaluatedCandidate {
   uci: string;
   san: string;
   nextFen: NormalizedFen;
+  /** Raw Lichess win rate (display). */
   lichessWinRate: number;
+  /** Bayesian/Wilson sample-gated win rate (scoring and comparisons). */
+  effectiveWinRate: number;
   drawRate: number;
   pickRate: number;
   evalDropCp: number;
@@ -872,25 +886,56 @@ export async function scanPersonalBookForVenomTasks(
       (explorerRes.white ?? 0) + (explorerRes.draws ?? 0) + (explorerRes.black ?? 0),
     );
 
-    const evaluatedCandidates: EvaluatedCandidate[] = [];
+    // Same sample-size gate as the Auto-Builder, scaled by ply depth from the start position.
+    const minReqGames = computeEffectiveMinGames(
+      config.minCandidateGames ?? DEFAULT_MIN_CANDIDATE_GAMES,
+      moveHistorySan.length,
+    );
+
+    // Pass 1: gather explorer stats + Stockfish data for every sample-qualified candidate.
+    const gathered: Array<{
+      raw: LichessExplorerMove;
+      resolved: { uci: string; san: string; nextFen: NormalizedFen };
+      gameCount: number;
+      wins: number;
+      sf: CandidateStockfishAnalysis;
+    }> = [];
     for (const raw of explorerRes.moves) {
       const gameCount = (raw.white ?? 0) + (raw.draws ?? 0) + (raw.black ?? 0);
-      if (gameCount <= 0) continue;
+      if (gameCount <= 0 || gameCount < minReqGames) continue;
 
       const resolved = resolveMoveOnBoard(fen, raw);
       if (!resolved) continue;
 
       const wins = userColor === 'w' ? raw.white : raw.black;
+      const sf = await evaluateWithStockfish(stockfishEvaluator, resolved.nextFen, resolved.uci, fen);
+      gathered.push({ raw, resolved, gameCount, wins, sf });
+    }
+
+    // Mover's score after each candidate (`evalCp` is from the opponent's side to move).
+    const moverScores = gathered
+      .map((g) => (g.sf.evalCp !== undefined ? -g.sf.evalCp : undefined))
+      .filter((v): v is number => v !== undefined);
+    const bestMoverCp = moverScores.length > 0 ? Math.max(...moverScores) : undefined;
+    const deriveDropCp = (sf: CandidateStockfishAnalysis): number | undefined =>
+      sf.evalDropCp ??
+      (bestMoverCp !== undefined && sf.evalCp !== undefined
+        ? Math.max(0, Math.round(bestMoverCp + sf.evalCp))
+        : undefined);
+
+    // Pass 2: score with real eval drop and the Bayesian/Wilson gated win rate.
+    const evaluatedCandidates: EvaluatedCandidate[] = [];
+    for (const { raw, resolved, gameCount, wins, sf } of gathered) {
       const lichessWinRate = wins / gameCount;
       const drawRate = raw.draws / gameCount;
       const pickRate = gameCount / totalPosGames;
-
-      const sf = await evaluateWithStockfish(
-        stockfishEvaluator,
-        resolved.nextFen,
-        resolved.uci,
-      );
-      const evalDropCp = sf.evalDropCp ?? raw.evalLossCp ?? 0;
+      const evalDropCp = deriveDropCp(sf) ?? raw.evalLossCp ?? 0;
+      const { effectiveWinRate, sampleBonus } = computeGatedWinRate({
+        wins,
+        moveGames: gameCount,
+        parentGames: totalPosGames,
+        minReqGames,
+      });
 
       const { sharpnessIndex, opponentCliffCp, isDry } = computeSharpnessAndCliff(
         sf.multiPvEvalsCp,
@@ -898,8 +943,8 @@ export async function scanPersonalBookForVenomTasks(
         resolved.nextFen,
       );
 
-      const venomScore = computeAntiDryVenomScore({
-        winRate: lichessWinRate,
+      const baseScore = computeAntiDryVenomScore({
+        winRate: effectiveWinRate,
         drawRate,
         pickRate,
         evalDropCp,
@@ -908,12 +953,15 @@ export async function scanPersonalBookForVenomTasks(
         isDry,
         config,
       });
+      const venomScore =
+        baseScore > 0 ? Number((baseScore * (0.8 + 0.2 * sampleBonus)).toFixed(4)) : baseScore;
 
       evaluatedCandidates.push({
         uci: resolved.uci,
         san: resolved.san,
         nextFen: resolved.nextFen,
         lichessWinRate,
+        effectiveWinRate,
         drawRate,
         pickRate,
         evalDropCp,
@@ -953,8 +1001,9 @@ export async function scanPersonalBookForVenomTasks(
         stockfishEvaluator,
         habitMove.nextFen,
         habitMove.uci,
+        fen,
       );
-      habitEvalDropCp = sfHabit.evalDropCp ?? 0;
+      habitEvalDropCp = deriveDropCp(sfHabit) ?? 0;
       const habitSharp = computeSharpnessAndCliff(
         sfHabit.multiPvEvalsCp,
         personalDrawRate,
@@ -1015,7 +1064,7 @@ export async function scanPersonalBookForVenomTasks(
       userWinRate < 0.45 &&
       habitMove &&
       bestUpgrade.uci !== habitMove.uci &&
-      bestUpgrade.lichessWinRate > userWinRate
+      bestUpgrade.effectiveWinRate > userWinRate
     ) {
       const key = `win-rate-leak|${fen}`;
       if (!emittedTaskKeys.has(key)) {

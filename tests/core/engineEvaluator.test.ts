@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   createCachedPositionEvaluator,
+  createPersonalBookStockfishEvaluator,
   createStockfishCandidateEvaluator,
   evaluateMoveWithEngine,
 } from '../../src/core/engineEvaluator';
@@ -101,6 +102,31 @@ describe('engineEvaluator', () => {
     const worse = await evaluateMoveWithEngine(evaluate, SICILIAN, 'd1h5');
     expect(best?.evalLossCp).toBe(0);
     expect(worse?.evalLossCp).toBe(95);
+  });
+
+  it('PersonalBook evaluator returns real evalDropCp and side-to-move evalCp', async () => {
+    const { bridge } = scriptedBridge(
+      {
+        [SICILIAN]: [40, 30, 20],
+        [AFTER_NF3]: [-35, -20, 10],
+        [AFTER_QH5]: [60, 40, 30],
+      },
+      { best: { [SICILIAN]: 'g1f3' } },
+    );
+    const evaluator = createPersonalBookStockfishEvaluator(createCachedPositionEvaluator({ bridge }));
+    const qh5 = await evaluator(AFTER_QH5, 'd1h5', { fenBefore: SICILIAN });
+    // Black to move after 2.Qh5 scores +0.60: White lost 0.95 vs 2.Nf3 (+0.35)
+    expect(qh5).toMatchObject({ evalDropCp: 95, evalCp: 60, multiPvEvalsCp: [60, 40, 30] });
+    const node = await evaluator(SICILIAN);
+    expect(node).toMatchObject({ evalCp: 40, bestMoveUci: 'g1f3', multiPvEvalsCp: [40, 30, 20] });
+  });
+
+  it('serializes evaluators that share one bridge', async () => {
+    const { bridge, maxActive } = scriptedBridge({}, { delayMs: 5 });
+    const a = createCachedPositionEvaluator({ bridge });
+    const b = createCachedPositionEvaluator({ bridge, depth: 8 });
+    await Promise.all([a(SICILIAN), b(SICILIAN), a(AFTER_E4), b(AFTER_E4)]);
+    expect(maxActive()).toBe(1);
   });
 
   it('caches positions and serializes concurrent searches on one bridge', async () => {

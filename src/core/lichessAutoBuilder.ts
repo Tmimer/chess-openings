@@ -512,6 +512,29 @@ export function computeWilsonLowerBound(
 }
 
 /**
+ * Sample-size-aware win rate shared by every Venom scorer (Auto-Builder, PersonalBook scans,
+ * Personal Explorer table):
+ * - `effectiveWinRate = 0.55 * Bayesian(k=500, 0.5) + 0.45 * Wilson 95% lower bound`,
+ *   capped at `0.5` when the parent position itself has fewer than `2 * minReqGames` games.
+ * - `sampleBonus` from {@link computeSampleConfidenceBonus} (callers scale scores by `0.8 + 0.2 * bonus`).
+ */
+export function computeGatedWinRate(params: {
+  wins: number;
+  moveGames: number;
+  parentGames?: number;
+  minReqGames: number;
+}): { effectiveWinRate: number; sampleBonus: number } {
+  const { wins, moveGames, parentGames, minReqGames } = params;
+  const smoothed = computeBayesianSmoothedWinRate(wins, moveGames, 500, 0.5);
+  const wilson = computeWilsonLowerBound(wins, moveGames, 1.96);
+  let effectiveWinRate = 0.55 * smoothed + 0.45 * wilson;
+  if (parentGames !== undefined && minReqGames > 0 && parentGames < minReqGames * 2) {
+    effectiveWinRate = Math.min(effectiveWinRate, 0.5);
+  }
+  return { effectiveWinRate, sampleBonus: computeSampleConfidenceBonus(moveGames) };
+}
+
+/**
  * Sample confidence bonus in `[0, 1]`: `Math.min(1, Math.log10(moveGames) / 4)`.
  * Peaks at 1.0 for 10,000+ games and stays low for small samples.
  */
@@ -590,22 +613,12 @@ export function computeVenomScore(
 
   const evalGames =
     explicitGames ?? Math.max(1000, Math.round((pickRate || 0.05) * 20_000));
-  const wins = moveStats.wins ?? rawWinRate * evalGames;
-  const smoothedWinRate = computeBayesianSmoothedWinRate(wins, evalGames, 500, 0.5);
-  const wilsonLower = computeWilsonLowerBound(wins, evalGames, 1.96);
-
-  let effectiveWinRate = 0.55 * smoothedWinRate + 0.45 * wilsonLower;
-  if (
-    explicitGames !== undefined &&
-    moveStats.parentGames !== undefined &&
-    minReqGames > 0 &&
-    moveStats.parentGames < minReqGames * 2
-  ) {
-    effectiveWinRate = Math.min(effectiveWinRate, 0.5);
-  }
-
-  const sampleBonus = computeSampleConfidenceBonus(evalGames);
-  const winRate = effectiveWinRate;
+  const { effectiveWinRate: winRate, sampleBonus } = computeGatedWinRate({
+    wins: moveStats.wins ?? rawWinRate * evalGames,
+    moveGames: evalGames,
+    parentGames: explicitGames !== undefined ? moveStats.parentGames : undefined,
+    minReqGames,
+  });
 
   // Small soundness friction within the allowed window (0..maxEvalDropCp)
   const maxAllowed = Math.max(1, config.maxEvalDropCp);

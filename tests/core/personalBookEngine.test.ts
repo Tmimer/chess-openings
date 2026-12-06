@@ -357,13 +357,13 @@ describe('Personal-Biased Anti-Dry Venom Recommender (`computeSharpnessAndCliff`
         // After 1.e4 e5 2.Nf3 Nc6:
         //  - Nc3 (habit): drawish (30% W, 50% D, 20% B), 30% pick rate
         //  - d4 (Scotch Gambit / sideline, 6% pick rate): 59% W, 9% D, 32% B, sound (evalLossCp = 8)
-        white: 500,
-        draws: 250,
-        black: 250,
+        white: 10000,
+        draws: 5000,
+        black: 5000,
         moves: [
-          { uci: 'b1c3', san: 'Nc3', white: 90, draws: 150, black: 60 },
-          { uci: 'd2d4', san: 'd4', white: 36, draws: 5, black: 19 },
-          { uci: 'f1b5', san: 'Bb5', white: 280, draws: 200, black: 160 },
+          { uci: 'b1c3', san: 'Nc3', white: 1800, draws: 3000, black: 1200 },
+          { uci: 'd2d4', san: 'd4', white: 720, draws: 100, black: 380 },
+          { uci: 'f1b5', san: 'Bb5', white: 5600, draws: 4000, black: 3200 },
         ],
       },
       [posBFen]: {
@@ -371,24 +371,24 @@ describe('Personal-Biased Anti-Dry Venom Recommender (`computeSharpnessAndCliff`
         //  - Nf3 (habit): high draw rate (42% W, 48% D, 10% B), 35% pick rate
         //  - c4 (Queen's Gambit) or e4 (Blackmar-Diemer / sharp sideline):
         //    Let's include sound sharp sideline `c4` (6% in this club sample, 58% W, 10% D, 32% B)
-        white: 500,
-        draws: 250,
-        black: 250,
+        white: 10000,
+        draws: 5000,
+        black: 5000,
         moves: [
-          { uci: 'g1f3', san: 'Nf3', white: 147, draws: 168, black: 35 },
-          { uci: 'c2c4', san: 'c4', white: 40, draws: 7, black: 23 },
+          { uci: 'g1f3', san: 'Nf3', white: 2940, draws: 3360, black: 700 },
+          { uci: 'c2c4', san: 'c4', white: 800, draws: 140, black: 460 },
         ],
       },
       [posCFen]: {
         // After 1.e4 e5 2.Nf3 f6?!:
         //  - f3e5 (3.Nxe5! refutation): 72% W, 6% D, 22% B, 8% pick rate
         //  - d2d3 (3.d3 timid habit): 48% W, 20% D, 32% B, 40% pick rate
-        white: 500,
-        draws: 150,
-        black: 350,
+        white: 10000,
+        draws: 3000,
+        black: 7000,
         moves: [
-          { uci: 'f3e5', san: 'Nxe5', white: 58, draws: 5, black: 17 },
-          { uci: 'd2d3', san: 'd3', white: 192, draws: 80, black: 128 },
+          { uci: 'f3e5', san: 'Nxe5', white: 1160, draws: 100, black: 340 },
+          { uci: 'd2d3', san: 'd3', white: 3840, draws: 1600, black: 2560 },
         ],
       },
     };
@@ -468,6 +468,88 @@ describe('Personal-Biased Anti-Dry Venom Recommender (`computeSharpnessAndCliff`
       const curImpact = tasks[i]!.gamesReached * tasks[i]!.venomScore;
       expect(prevImpact).toBeGreaterThanOrEqual(curImpact);
     }
+  });
+
+  it('rejects 1-game and 50-game Lichess flukes and prefers battle-tested upgrades', async () => {
+    const book = createEmptyPersonalBook({ username: 'Hero', platform: 'chesscom', color: 'w' });
+    indexGamesBatch(
+      Array.from({ length: 6 }, () => '[White "Hero"][Black "Opp"][Result "0-1"]\n1. e4 c5 2. Nc3 Nc6 0-1'),
+      book,
+    );
+    // After 1.e4 c5 (ply 2 -> minimum 250 games at the default 1,000 gate)
+    const sicilianFen = normalizeFen('rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2');
+
+    const explorer: LichessExplorerResponse = {
+      white: 5200,
+      draws: 1300,
+      black: 3600,
+      moves: [
+        { uci: 'b1c3', san: 'Nc3', white: 1500, draws: 500, black: 2000 }, // habit
+        { uci: 'g1f3', san: 'Nf3', white: 2650, draws: 750, black: 1600 }, // solid 53% over 5,000 games
+        { uci: 'f2f4', san: 'f4', white: 1, draws: 0, black: 0 }, // 1-game 100% fluke
+        { uci: 'b2b4', san: 'b4', white: 40, draws: 2, black: 8 }, // 50-game 80% fluke
+      ],
+    };
+    const fetcher = vi.fn(async (fen: NormalizedFen) =>
+      fen === sicilianFen ? explorer : { white: 0, draws: 0, black: 0, moves: [] },
+    );
+    // Candidate moves: sharp & sound. Node itself (no move): flat, so no "opponent mistake" task.
+    const evaluator = vi.fn(async (_fen: NormalizedFen | string, moveUci?: string) =>
+      moveUci
+        ? { multiPvEvalsCp: [20, -80, -140], evalDropCp: 5 }
+        : { multiPvEvalsCp: [20, 15, 10], evalCp: 20 },
+    );
+
+    const tasks = await scanPersonalBookForVenomTasks(book, fetcher, evaluator, TEST_CONFIG);
+    const leak = tasks.find((t) => t.fen === sicilianFen);
+    expect(leak?.type).toBe('win-rate-leak');
+    expect(leak?.recommendedMoveSan).toBe('Nf3');
+    expect(tasks.some((t) => t.recommendedMoveSan === 'f4' || t.recommendedMoveSan === 'b4')).toBe(false);
+    // Flukes never reach the engine.
+    const evaluatedUcis = evaluator.mock.calls.map((c) => (c as unknown[])[1]);
+    expect(evaluatedUcis).not.toContain('f2f4');
+    expect(evaluatedUcis).not.toContain('b2b4');
+  });
+
+  it('derives evalDropCp from side-to-move evals when the evaluator does not supply it', async () => {
+    const book = createEmptyPersonalBook({ username: 'Hero', platform: 'chesscom', color: 'w' });
+    indexGamesBatch(
+      Array.from({ length: 6 }, () => '[White "Hero"][Black "Opp"][Result "0-1"]\n1. e4 c5 2. Nc3 Nc6 0-1'),
+      book,
+    );
+    const sicilianFen = normalizeFen('rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2');
+    const explorer: LichessExplorerResponse = {
+      white: 6000,
+      draws: 1500,
+      black: 4500,
+      moves: [
+        { uci: 'b1c3', san: 'Nc3', white: 1500, draws: 500, black: 2000 },
+        { uci: 'g1f3', san: 'Nf3', white: 2650, draws: 750, black: 1600 },
+        // Flashy but unsound: great Lichess stats, Stockfish says it loses ~1.2 pawns
+        { uci: 'd1h5', san: 'Qh5', white: 1900, draws: 100, black: 900 },
+      ],
+    };
+    const contexts: Array<{ fenBefore?: NormalizedFen } | undefined> = [];
+    // Scores are from the side to move after the move (Black), like a raw UCI engine.
+    const evalAfter: Record<string, number> = { b1c3: -25, g1f3: -35, d1h5: 85 };
+    const evaluator = vi.fn(
+      async (_fen: NormalizedFen | string, moveUci?: string, context?: { fenBefore?: NormalizedFen }) => {
+        contexts.push(context);
+        return { multiPvEvalsCp: [0, -90, -150], evalCp: evalAfter[moveUci ?? ''] ?? 0 };
+      },
+    );
+
+    const tasks = await scanPersonalBookForVenomTasks(
+      book,
+      async (fen) => (fen === sicilianFen ? explorer : { white: 0, draws: 0, black: 0, moves: [] }),
+      evaluator,
+      TEST_CONFIG,
+    );
+    const task = tasks.find((t) => t.fen === sicilianFen);
+    expect(task?.recommendedMoveSan).toBe('Nf3');
+    expect(task?.evalDropCp).toBe(0);
+    expect(tasks.some((t) => t.recommendedMoveSan === 'Qh5')).toBe(false);
+    expect(contexts.some((c) => c?.fenBefore === sicilianFen)).toBe(true);
   });
 
   it('attaches Bearer token when configured and falls back cleanly to Stockfish + PersonalBook on HTTP 401', async () => {

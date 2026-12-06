@@ -52,6 +52,11 @@ import {
   type DualPersonalBooks,
   type IndexingProgress,
 } from '../../core/personalBookEngine';
+import {
+  createCachedPositionEvaluator,
+  createPersonalBookStockfishEvaluator,
+  getSharedPositionEvaluator,
+} from '../../core/engineEvaluator';
 import { StockfishUciBridge, getDefaultStockfishBridge } from '../../core/stockfishDiffEngine';
 import type {
   Color,
@@ -381,6 +386,16 @@ export function PersonalBookStudio({
     [stockfishBridge],
   );
 
+  // Task scans run on the dedicated, cached analysis evaluator (shared with the Auto-Builder) and
+  // compute real `evalDropCp` per candidate. An injected bridge (tests) gets its own evaluator.
+  const scanStockfishEvaluator = useMemo(
+    () =>
+      createPersonalBookStockfishEvaluator(
+        stockfishBridge ? createCachedPositionEvaluator({ bridge: stockfishBridge }) : getSharedPositionEvaluator(),
+      ),
+    [stockfishBridge],
+  );
+
   useEffect(() => {
     const syncTokenState = () => {
       const configured = Boolean(getLichessToken());
@@ -445,21 +460,7 @@ export function PersonalBookStudio({
               stockfishBridge: effectiveBridge,
             });
           },
-          async (fen: NormalizedFen | string) => {
-            const result = await effectiveBridge.evaluatePosition(toFullFen(String(fen)), {
-              depth: 8,
-              multiPv: 3,
-            });
-            const multiPvScores =
-              result.lines && result.lines.length > 0
-                ? result.lines.map((l) => l.scoreCp)
-                : [result.scoreCp];
-            return {
-              multiPvEvalsCp: multiPvScores,
-              evalCp: result.scoreCp,
-              bestMoveUci: result.bestMoveUci,
-            };
-          },
+          scanStockfishEvaluator,
           venomConfig,
           {
             fallbackOnAuthError: true,
@@ -478,7 +479,7 @@ export function PersonalBookStudio({
         setScanningTasks(false);
       }
     },
-    [effectiveBridge, explorerQueue, scanTasksFn, selectedSpeeds, venomConfig],
+    [effectiveBridge, explorerQueue, scanStockfishEvaluator, scanTasksFn, selectedSpeeds, venomConfig],
   );
 
   // Auto-load persisted PersonalBook(s) from Dexie when account inputs or color change.
@@ -699,14 +700,21 @@ export function PersonalBookStudio({
           lDrawPct = computePct(lStat.draws, lGames);
           lLossPct = computePct(lossesForBookColor, lGames);
           const totalPos = totalPosLichessGames > 0 ? totalPosLichessGames : lGames;
-          vScore = computeVenomScore(
+          // Same Bayesian/Wilson + minimum-sample gate as the Auto-Builder and task scanner
+          // (depth = plies from the start position); gated moves show "—" instead of a score.
+          const score = computeVenomScore(
             {
               winRate: winsForBookColor / lGames,
               drawRate: lStat.draws / lGames,
               pickRate: totalPos > 0 ? lGames / totalPos : 0,
+              moveGames: lGames,
+              wins: winsForBookColor,
+              parentGames: totalPos,
+              depthFromAnchor: history.length,
             },
             venomConfig,
           );
+          vScore = score >= 0 ? score : null;
         }
       }
 
@@ -732,7 +740,7 @@ export function PersonalBookStudio({
     });
 
     return rows;
-  }, [color, currentPersonalNode, explorerFen, explorerResp, venomConfig]);
+  }, [color, currentPersonalNode, explorerFen, explorerResp, history.length, venomConfig]);
 
   const navigateMove = useCallback(
     (uci: string, san: string, explicitNextFen?: NormalizedFen) => {
@@ -1433,7 +1441,16 @@ export function PersonalBookStudio({
                                   {row.venomScore}
                                 </span>
                               ) : (
-                                <span className="text-neutral-600">—</span>
+                                <span
+                                  className="text-neutral-600"
+                                  title={
+                                    row.lichessGames > 0
+                                      ? 'Below the minimum sample size or Stockfish gate: no Venom score'
+                                      : undefined
+                                  }
+                                >
+                                  —
+                                </span>
                               )}
                             </td>
                           </tr>

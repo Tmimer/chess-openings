@@ -47,6 +47,22 @@ function buildMockExplorerResponse(rawFen: string | null): LichessExplorerRespon
     }
   }
 
+  // 1.e4 c5: realistic Sicilian replies so PersonalBook scans (real Stockfish evalDropCp) find a
+  // clearly sound upgrade (2.Nf3) for the user's losing 2.c3 habit.
+  if (fen.startsWith('rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w')) {
+    return {
+      white: 9900,
+      draws: 2300,
+      black: 7800,
+      moves: [
+        { uci: 'g1f3', san: 'Nf3', white: 6200, draws: 1400, black: 4400, averageRating: 1900 },
+        { uci: 'b1c3', san: 'Nc3', white: 1700, draws: 400, black: 1400, averageRating: 1880 },
+        { uci: 'c2c3', san: 'c3', white: 1100, draws: 300, black: 1100, averageRating: 1870 },
+        { uci: 'd2d4', san: 'd4', white: 900, draws: 200, black: 900, averageRating: 1860 },
+      ],
+    }
+  }
+
   let chess: Chess
   try {
     chess = new Chess(fen)
