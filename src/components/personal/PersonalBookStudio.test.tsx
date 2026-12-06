@@ -428,6 +428,98 @@ describe('PersonalBookStudio', () => {
     expect(drillNodes.map((n) => n.fen)).toEqual([e4c5Fen, afterCxd4Fen]);
   });
 
+  describe('1-Click Inject color safety', () => {
+    function makeBlackRepertoire(): Repertoire {
+      const rootFen = normalizeFen(STANDARD_START_FEN);
+      return {
+        id: 'rep-black-najdorf',
+        name: 'Black Najdorf',
+        color: 'b',
+        rootFen,
+        nodes: { [rootFen]: { fen: rootFen, turn: 'w', edges: [] } },
+        updatedAt: 1_700_000_000_000,
+      };
+    }
+
+    const leakTask: RepertoireInsightTask = {
+      id: 'task-white-leak',
+      type: 'win-rate-leak',
+      fen: fenAfterMoves(['e4', 'c5']),
+      moveHistorySan: ['e4', 'c5'],
+      gamesReached: 150,
+      userCurrentMoveSan: 'c3',
+      userWinRate: 0.36,
+      recommendedMoveUci: 'g1f3',
+      recommendedMoveSan: 'Nf3',
+      lichessWinRate: 0.55,
+      venomScore: 70,
+      sharpnessIndex: 60,
+      opponentCliffCp: 90,
+      evalDropCp: 0,
+    };
+
+    const mockBridge = {
+      evaluatePosition: vi.fn(async () => ({ bestMoveUci: 'd7d6', scoreCp: 30, pv: ['d7d6'], lines: [] })),
+    } as unknown as StockfishUciBridge;
+
+    async function scanWhiteTasksWhileBlackActive(repertoires: Repertoire[]) {
+      await savePersonalBook(makeSamplePersonalBook()); // White book
+      const onInject = vi.fn();
+      render(
+        <PersonalBookStudio
+          activeRepertoire={makeBlackRepertoire()}
+          repertoires={repertoires}
+          onInjectAndDrill={onInject}
+          explorerQueue={makeMockExplorerQueue({})}
+          stockfishBridge={mockBridge}
+          scanTasksFn={vi.fn(async () => [leakTask])}
+        />,
+      );
+      // The user switches the Studio to their White games while a Black repertoire is active.
+      fireEvent.click(screen.getByTestId('color-toggle-w'));
+      await waitFor(() => {
+        expect((screen.getByTestId('chesscom-username-input') as HTMLInputElement).value).toBe('Hikaru');
+        expect(screen.getByTestId('rescan-tasks-btn')).toBeDefined();
+      });
+      fireEvent.click(screen.getByTestId('rescan-tasks-btn'));
+      await waitFor(() => expect(screen.getAllByTestId('insight-task-card')).toHaveLength(1));
+      return onInject;
+    }
+
+    it('injects White tasks into a White repertoire, never the active Black one', async () => {
+      const white = makeWhiteRepertoire();
+      const onInject = await scanWhiteTasksWhileBlackActive([makeBlackRepertoire(), white]);
+
+      expect(screen.getByTestId('inject-color-notice').textContent).toContain('Black Najdorf');
+      const select = screen.getByTestId('inject-target-select') as HTMLSelectElement;
+      expect(select.value).toBe(white.id);
+      expect([...select.options].map((o) => o.textContent)).not.toContain('Black Najdorf (active)');
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('inject-drill-btn'));
+      });
+      await waitFor(() => expect(onInject).toHaveBeenCalledTimes(1));
+      const [updatedRep] = onInject.mock.calls[0] as [Repertoire];
+      expect(updatedRep.id).toBe(white.id);
+      expect(updatedRep.color).toBe('w');
+      expect(updatedRep.nodes[leakTask.fen]?.edges.some((e) => e.uci === 'g1f3')).toBe(true);
+    });
+
+    it('creates a new White repertoire when no White repertoire exists', async () => {
+      const onInject = await scanWhiteTasksWhileBlackActive([makeBlackRepertoire()]);
+      expect((screen.getByTestId('inject-target-select') as HTMLSelectElement).value).toBe('__new__');
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('inject-drill-btn'));
+      });
+      await waitFor(() => expect(onInject).toHaveBeenCalledTimes(1));
+      const [updatedRep] = onInject.mock.calls[0] as [Repertoire];
+      expect(updatedRep.color).toBe('w');
+      expect(updatedRep.id).not.toBe('rep-black-najdorf');
+      expect(updatedRep.name).toBe('My White Venom Upgrades');
+    });
+  });
+
   it('wires the "My Games & Leaks" tab inside App.tsx and toggles back cleanly', async () => {
     render(<App />);
 

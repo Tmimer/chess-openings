@@ -26,6 +26,7 @@ import { legalDests, toFullFen, turnOf } from '../board/chessUtils';
 import {
   DEFAULT_VENOM_CONFIG,
   cloneRepertoire,
+  createEmptyRepertoire,
   ensureNodeOnRepertoire,
   finalizeRepertoireCards,
   upsertEdgeOnNode,
@@ -71,6 +72,7 @@ import type {
 } from '../../core/types';
 import { VenomRepDB, db, getAllPersonalBooks, getPersonalBook, savePersonalBook } from '../../db';
 import { LichessTokenConfig } from '../shared/LichessTokenConfig';
+import { NEW_REPERTOIRE_TARGET, newInjectRepertoireName, resolveInjectTarget } from './injectTarget';
 
 export type TimeControlOption = 'bullet' | 'blitz' | 'rapid';
 export type TaskFilter = 'all' | RepertoireInsightTask['type'];
@@ -89,8 +91,10 @@ const TASK_FILTERS: ReadonlyArray<{ id: TaskFilter; label: string }> = [
 ];
 
 export interface PersonalBookStudioProps {
-  /** Active repertoire into which Venom sidelines & continuations are injected. */
+  /** Active repertoire: the default 1-Click Inject target when its color matches the scanned book. */
   activeRepertoire: Repertoire;
+  /** All repertoires, so tasks can be injected into any repertoire of the matching color. */
+  repertoires?: Repertoire[];
   /** Invoked after injecting a recommended branch + Stockfish continuation to start drilling. */
   onInjectAndDrill: (
     updatedRepertoire: Repertoire,
@@ -334,6 +338,7 @@ function makeFilteredFetchFn(
 
 export function PersonalBookStudio({
   activeRepertoire,
+  repertoires,
   onInjectAndDrill,
   database = db,
   explorerQueue = defaultExplorerQueue,
@@ -365,6 +370,8 @@ export function PersonalBookStudio({
   const [tasks, setTasks] = useState<RepertoireInsightTask[]>([]);
   const [taskFilter, setTaskFilter] = useState<TaskFilter>('all');
   const [injectingTaskId, setInjectingTaskId] = useState<string | null>(null);
+  /** User-chosen inject target: a repertoire id, or `NEW_REPERTOIRE_TARGET`. */
+  const [injectTargetChoice, setInjectTargetChoice] = useState<string | null>(null);
 
   const [history, setHistory] = useState<HistoryStep[]>([]);
   const [explorerFen, setExplorerFen] = useState<NormalizedFen>(ROOT_NORMALIZED_FEN);
@@ -806,11 +813,35 @@ export function PersonalBookStudio({
     }
   };
 
+  /** Color the current tasks were scanned for (the PersonalBook's color). */
+  const taskColor: Color = personalBook?.color ?? color;
+  const injectTarget = useMemo(
+    () => resolveInjectTarget(taskColor, activeRepertoire, repertoires ?? [], injectTargetChoice),
+    [taskColor, activeRepertoire, repertoires, injectTargetChoice],
+  );
+
   const handleInjectAndDrill = async (task: RepertoireInsightTask) => {
     setInjectingTaskId(task.id);
     setStreamError(null);
     try {
-      const updated = cloneRepertoire(activeRepertoire);
+      // Tasks belong to the scanned book's color: only ever write into a repertoire of that color.
+      const base =
+        injectTarget.targetId === NEW_REPERTOIRE_TARGET
+          ? createEmptyRepertoire(
+              newInjectRepertoireName(taskColor),
+              taskColor,
+              ROOT_NORMALIZED_FEN,
+              new Date(now()),
+            )
+          : injectTarget.matching.find((r) => r.id === injectTarget.targetId);
+      if (!base || base.color !== taskColor) {
+        throw new Error(
+          `Cannot inject ${taskColor === 'w' ? 'White' : 'Black'} moves into a ${
+            base?.color === 'w' ? 'White' : 'Black'
+          } repertoire. Pick a matching repertoire.`,
+        );
+      }
+      const updated = cloneRepertoire(base);
       const drillCandidateFens: NormalizedFen[] = [];
 
       // 1. Reconstruct steps from ROOT_NORMALIZED_FEN through task.moveHistorySan
@@ -1488,6 +1519,39 @@ export function PersonalBookStudio({
           </div>
 
           {/* Filter Pills */}
+          <label className="flex flex-wrap items-center gap-2 text-xs text-neutral-300">
+            <span className="font-medium">
+              Inject {taskColor === 'w' ? 'White' : 'Black'} upgrades into:
+            </span>
+            <select
+              data-testid="inject-target-select"
+              aria-label="Inject target repertoire"
+              value={injectTarget.targetId}
+              onChange={(e) => setInjectTargetChoice(e.target.value)}
+              className="min-w-0 flex-1 rounded-lg bg-neutral-950 px-2 py-1 text-xs text-neutral-100 ring-1 ring-white/15 focus:outline-none focus:ring-2 focus:ring-emerald-400"
+            >
+              {injectTarget.matching.map((rep) => (
+                <option key={rep.id} value={rep.id}>
+                  {rep.name}
+                  {rep.id === activeRepertoire.id ? ' (active)' : ''}
+                </option>
+              ))}
+              <option value={NEW_REPERTOIRE_TARGET}>
+                + New {taskColor === 'w' ? 'White' : 'Black'} repertoire
+              </option>
+            </select>
+          </label>
+          {activeRepertoire.color !== taskColor && (
+            <p
+              data-testid="inject-color-notice"
+              className="rounded-lg bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-200 ring-1 ring-amber-400/30"
+            >
+              These are {taskColor === 'w' ? 'White' : 'Black'} tasks, but the active repertoire (
+              {activeRepertoire.name}) is {activeRepertoire.color === 'w' ? 'White' : 'Black'}. They will
+              go into the repertoire selected above.
+            </p>
+          )}
+
           <div
             data-testid="task-filter-bar"
             role="tablist"

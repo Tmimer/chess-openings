@@ -682,6 +682,7 @@ export default function App() {
           <div className="min-w-0 flex-1">
             <PersonalBookStudio
               activeRepertoire={activeRepertoire}
+              repertoires={repertoires}
               onInjectAndDrill={handleInjectAndDrill}
             />
           </div>

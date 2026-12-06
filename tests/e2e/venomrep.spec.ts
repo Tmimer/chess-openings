@@ -590,6 +590,8 @@ test.describe('VenomRep E2E Suite', () => {
   test('e) PersonalBookStudio mocks Chess.com archive stream, renders RepertoireInsightTask leak card, and injects into active repertoire', async ({
     page,
   }) => {
+    // The leak scan runs real Stockfish (WASM) per candidate; allow for a cold dev server.
+    test.setTimeout(90_000)
     await mockLichessExplorer(page)
     const syncMock = await mockSyncApi(page)
 
@@ -652,7 +654,7 @@ test.describe('VenomRep E2E Suite', () => {
 
     // Wait for a RepertoireInsightTask leak card to render
     const firstTaskCard = page.getByTestId('insight-task-card').first()
-    await expect(firstTaskCard).toBeVisible({ timeout: 25_000 })
+    await expect(firstTaskCard).toBeVisible({ timeout: 60_000 })
 
     // Click "1-Click Inject into Repertoire & Drill Now"
     const injectBtn = firstTaskCard.getByTestId('inject-drill-btn')
