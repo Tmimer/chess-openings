@@ -600,17 +600,10 @@ export async function compareMoves(
     refutationSan = refMove?.san ?? refutationMoveUci;
   }
 
-  // Normalize UCI scores to the user's perspective.
-  // In standard UCI, `userAfterBoard` has `opponentColor` to move, so opponent's positive score
-  // is negative for `userColor`. If a test mock already supplied scores from `userColor` perspective
-  // (where `userEvalRes.scoreCp < bookEvalRes.scoreCp`), preserve that sign.
-  const isStandardSideToMovePerspective = userEvalRes.scoreCp > bookEvalRes.scoreCp;
-  const userEvalCp = isStandardSideToMovePerspective
-    ? -userEvalRes.scoreCp
-    : userEvalRes.scoreCp;
-  const bookEvalCp = isStandardSideToMovePerspective
-    ? -bookEvalRes.scoreCp
-    : bookEvalRes.scoreCp;
+  // UCI scores are always from the side to move. After either candidate move it is the
+  // opponent's turn, so both scores must be negated to read them from the user's perspective.
+  const userEvalCp = -userEvalRes.scoreCp;
+  const bookEvalCp = -bookEvalRes.scoreCp;
   const evalDeltaCp = bookEvalCp - userEvalCp;
 
   // Step 4 plies forward along PV[0] on both boards

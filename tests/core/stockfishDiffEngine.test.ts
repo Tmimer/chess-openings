@@ -289,6 +289,29 @@ describe('compareMoves — refutation extraction and 4-ply visual board diffing'
     expect(diff.squareDiffs.some((d) => d.status === 'lost-control')).toBe(true);
   });
 
+  it('negates side-to-move scores even when the user move is better than the book move', async () => {
+    // 1.e4 c5 (White to move). User plays 2.Nf3, book is the Smith-Morra 2.d4.
+    // Real Stockfish reports Black-to-move scores: -54 after 2.Nf3 (White +0.54) and +10 after 2.d4.
+    const startFen = 'rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2';
+
+    const { worker } = createMockUciWorker((posCmd, _goCmd, emit) => {
+      if (posCmd.includes('5N2')) {
+        emit('info depth 12 multipv 1 score cp -54 pv b8c6 f1b5 e7e6 b5c6');
+        emit('bestmove b8c6');
+      } else {
+        emit('info depth 12 multipv 1 score cp 10 pv c5d4 c2c3 d4c3 b1c3');
+        emit('bestmove c5d4');
+      }
+    });
+
+    const bridge = new StockfishUciBridge(worker, 3);
+    const diff = await compareMoves(startFen, 'g1f3', 'd2d4', 12, bridge);
+
+    expect(diff.userEvalCp).toBe(54);
+    expect(diff.bookEvalCp).toBe(-10);
+    expect(diff.evalDeltaCp).toBe(-64);
+  });
+
   it('marks captured squares as material-lost when captured piece square is vacated by opponent', async () => {
     // Same position after 1.e4 e5 2.Nf3 Nc6 3.Bc4 Nf6:
     // User mistake: 4.Ng5?! d5 5.exd5 Nxd5 6.Nxf7?? Kxf7 (White loses a Knight on f7 for a pawn = -2p)

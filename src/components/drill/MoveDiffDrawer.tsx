@@ -104,13 +104,26 @@ export function MoveDiffDrawer({ open, onClose, fen, loading, error, diff }: Mov
               </div>
             </section>
 
-            <p data-testid="eval-delta">
-              The book move is{' '}
-              <strong className={diff.evalDeltaCp >= 0 ? 'text-emerald-300' : 'text-amber-300'}>
-                {formatCp(diff.evalDeltaCp)}
-              </strong>{' '}
-              pawns {diff.evalDeltaCp >= 0 ? 'better' : 'worse'} for you.
-            </p>
+            {diff.evalDeltaCp > 0 ? (
+              <p data-testid="eval-delta">
+                The book move is{' '}
+                <strong className="text-emerald-300">{(diff.evalDeltaCp / 100).toFixed(2)}</strong> pawns better
+                for you.
+              </p>
+            ) : (
+              <p data-testid="eval-delta" className="rounded-lg bg-sky-950/50 p-3 text-sky-100 ring-1 ring-sky-400/30">
+                {diff.evalDeltaCp === 0 ? (
+                  <>Stockfish rates both moves the same.</>
+                ) : (
+                  <>
+                    Stockfish rates your move{' '}
+                    <strong className="text-sky-300">{(-diff.evalDeltaCp / 100).toFixed(2)}</strong> pawns better
+                    than the book move.
+                  </>
+                )}{' '}
+                It isn&apos;t a mistake, just not the line in your repertoire.
+              </p>
+            )}
 
             <p>
               <span className="mr-1 inline-block h-2.5 w-2.5 rounded-full bg-red-500" />

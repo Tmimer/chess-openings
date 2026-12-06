@@ -32,6 +32,45 @@ import type {
 } from './types';
 
 /* -------------------------------------------------------------------------- */
+/* Move numbers for normalized positions                                      */
+/* -------------------------------------------------------------------------- */
+
+const pliesFromRootCache = new WeakMap<Repertoire, Map<NormalizedFen, number>>();
+
+/** Shortest ply distance from `repertoire.rootFen` to every reachable node (BFS, cached per repertoire). */
+function pliesFromRoot(repertoire: Repertoire): Map<NormalizedFen, number> {
+  const cached = pliesFromRootCache.get(repertoire);
+  if (cached) return cached;
+  const dist = new Map<NormalizedFen, number>([[repertoire.rootFen, 0]]);
+  const queue: NormalizedFen[] = [repertoire.rootFen];
+  while (queue.length > 0) {
+    const fen = queue.shift()!;
+    const d = dist.get(fen)!;
+    for (const edge of repertoire.nodes[fen]?.edges ?? []) {
+      if (dist.has(edge.nextFen)) continue;
+      dist.set(edge.nextFen, d + 1);
+      queue.push(edge.nextFen);
+    }
+  }
+  pliesFromRootCache.set(repertoire, dist);
+  return dist;
+}
+
+/**
+ * Full 6-field FEN for a repertoire node with a real fullmove number, so PVs and engine lines
+ * are numbered from the actual move (e.g. `2...Nf6`) instead of restarting at `1.`.
+ * Normalized FENs drop the move counters; the shortest path from the root restores them.
+ * Unreachable positions fall back to fullmove `1`.
+ */
+export function drillBoardFen(repertoire: Repertoire, fen: NormalizedFen | string): string {
+  const fields = fen.trim().split(/\s+/).slice(0, 4);
+  const plies = pliesFromRoot(repertoire).get(fields.join(' ') as NormalizedFen);
+  const rootBlackToMove = repertoire.rootFen.split(' ')[1] === 'b';
+  const fullmove = plies === undefined ? 1 : 1 + Math.floor((plies + (rootBlackToMove ? 1 : 0)) / 2);
+  return `${fields.join(' ')} 0 ${fullmove}`;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Constants                                                                  */
 /* -------------------------------------------------------------------------- */
 

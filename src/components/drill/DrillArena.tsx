@@ -5,6 +5,7 @@ import { normalizeFen } from '../../core/pgnCompiler';
 import { analyzePositionMultiPv, diffMoves } from '../../core/stockfishDiffEngine';
 import type { MultiPvLine } from '../../core/stockfishDiffEngine';
 import {
+  drillBoardFen,
   dueNodes,
   findBookEdge,
   gradeAttempt,
@@ -83,7 +84,9 @@ interface Session {
 
 const EMPTY_STATS: DrillSummary = { reviewed: 0, coldPasses: 0, assistedPasses: 0, fullMisses: 0 };
 
-function startNode(base: Session, fen: NormalizedFen | null, queue: NormalizedFen[]): Session {
+type ToBoardFen = (fen: NormalizedFen) => string;
+
+function startNode(base: Session, fen: NormalizedFen | null, queue: NormalizedFen[], toBoardFen: ToBoardFen): Session {
   return {
     ...base,
     queue,
@@ -92,7 +95,7 @@ function startNode(base: Session, fen: NormalizedFen | null, queue: NormalizedFe
     phase: fen ? 'awaiting' : 'complete',
     attempt: 1,
     outcome: null,
-    boardFen: fen ? toFullFen(fen) : base.boardFen,
+    boardFen: fen ? toBoardFen(fen) : base.boardFen,
     lastMove: undefined,
     resolvedUci: null,
     lastWrongUci: null,
@@ -100,17 +103,17 @@ function startNode(base: Session, fen: NormalizedFen | null, queue: NormalizedFe
 }
 
 /** Next node: remaining main pass first, then weak-queue re-drills; complete only when the lock is released. */
-function advance(s: Session): Session {
+function advance(s: Session, toBoardFen: ToBoardFen): Session {
   if (s.queue.length > 0) {
     const [next, ...rest] = s.queue;
-    return startNode(s, next!, rest);
+    return startNode(s, next!, rest, toBoardFen);
   }
   if (!isSessionComplete(s.weak)) {
     // Prefer a different weak node than the one just played, so re-drills are not back-to-back.
     const entry = s.weak.find((e) => e.nodeFen !== s.currentFen) ?? nextWeakEntry(s.weak)!;
-    return startNode(s, entry.nodeFen, []);
+    return startNode(s, entry.nodeFen, [], toBoardFen);
   }
-  return startNode(s, null, []);
+  return startNode(s, null, [], toBoardFen);
 }
 
 const ENGINE_UNAVAILABLE = 'The Stockfish diff engine is not available yet.';
@@ -147,7 +150,7 @@ export function DrillArena({
         phase: 'complete',
         attempt: 1,
         outcome: null,
-        boardFen: toFullFen(repertoire.rootFen),
+        boardFen: drillBoardFen(repertoire, repertoire.rootFen),
         resolvedUci: null,
         lastWrongUci: null,
         bounce: 0,
@@ -155,6 +158,7 @@ export function DrillArena({
       },
       first ?? null,
       rest,
+      (fen) => drillBoardFen(repertoire, fen),
     );
   });
   const [orientation, setOrientation] = useState<Color>(repertoire.color);
@@ -311,7 +315,7 @@ export function DrillArena({
 
   const onNext = () => {
     if (session.phase !== 'resolved') return;
-    setSession((s) => advance(s));
+    setSession((s) => advance(s, (fen) => drillBoardFen(repertoire, fen)));
   };
 
   const onWhy = async () => {
@@ -349,7 +353,7 @@ export function DrillArena({
 
   const outcome = session.outcome;
   const inSandbox = sandboxFen !== null;
-  const displayFen = inSandbox ? sandboxFen : diffOpen && node ? toFullFen(node.fen) : session.boardFen;
+  const displayFen = inSandbox ? sandboxFen : diffOpen && node ? drillBoardFen(repertoire, node.fen) : session.boardFen;
   const normalizedDisplayFen = useMemo(() => normalizeFen(displayFen), [displayFen]);
   const showEnginePanel = inSandbox || engineLinesEnabled;
 
@@ -654,7 +658,7 @@ export function DrillArena({
       <MoveDiffDrawer
         open={showingDiff}
         onClose={() => setDiffOpen(false)}
-        fen={node?.fen ?? repertoire.rootFen}
+        fen={drillBoardFen(repertoire, node?.fen ?? repertoire.rootFen)}
         loading={diffState.loading}
         error={diffState.error}
         diff={diff}

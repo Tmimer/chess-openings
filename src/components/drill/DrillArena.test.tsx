@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { compilePgnToRepertoire, normalizeFen } from '../../core/pgnCompiler';
 import type { MultiPvLine } from '../../core/stockfishDiffEngine';
 import type { MoveDiffResult } from '../../core/types';
+import { drillBoardFen } from '../../core/drillEngine';
 import { DrillArena } from './DrillArena';
 import { MoveDiffDrawer } from './MoveDiffDrawer';
 
@@ -82,11 +83,46 @@ describe('DrillArena & MoveDiffDrawer', () => {
     render(<MoveDiffDrawer open={true} onClose={onClose} fen={rootNode.fen} diff={mockDiff} />);
     expect(screen.getByTestId('user-eval').textContent).toBe('−0.40');
     expect(screen.getByTestId('book-eval').textContent).toBe('+0.35');
+    expect(screen.getByTestId('eval-delta').textContent).toContain('0.75 pawns better for you');
     expect(screen.getByText('Claims central space on e4')).toBeDefined();
 
     cleanup();
     render(<DrillArena repertoire={rep} nodes={[]} now={() => NOW} />);
     expect(screen.getByTestId('session-complete').textContent).toContain('Nothing to drill right now');
+  });
+
+  it('says the user move is not a mistake when Stockfish rates it above the book move', () => {
+    const rep = makeRep();
+    const afterE4E5 = drillBoardFen(rep, normalizeFen('rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2'));
+    const betterDiff: MoveDiffResult = {
+      userMoveUci: 'g1f3',
+      bookMoveUci: 'f1c4',
+      userEvalCp: 54,
+      bookEvalCp: 20,
+      evalDeltaCp: -34,
+      refutationMoveUci: 'b8c6',
+      refutationSan: 'Nc6',
+      userPv: ['b8c6', 'f1b5'],
+      bookPv: ['g8f6', 'd2d3'],
+      squareDiffs: [],
+      summaryDiffs: [],
+    };
+    render(<MoveDiffDrawer open={true} onClose={() => {}} fen={afterE4E5} diff={betterDiff} />);
+    const delta = screen.getByTestId('eval-delta').textContent ?? '';
+    expect(delta).toContain('your move 0.34 pawns better than the book move');
+    expect(delta).not.toContain('−');
+    // Move numbers continue from the real position (2...Nc6), not from 1.
+    expect(screen.getByTestId('user-line').textContent).toBe('2... Nc6 3. Bb5');
+  });
+
+  it('drillBoardFen restores the fullmove number from the repertoire path', () => {
+    const rep = makeRep();
+    const fullmoveOf = (fen: string) => drillBoardFen(rep, normalizeFen(fen)).split(' ')[5];
+    expect(fullmoveOf(rep.rootFen)).toBe('1');
+    // After 1.e4 (Black to move): still move 1
+    expect(fullmoveOf('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1')).toBe('1');
+    // After 1.e4 e5 2.Nf3 (Black to move): move 2
+    expect(fullmoveOf('rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2')).toBe('2');
   });
 
   it('displays live Stockfish MultiPV 3 analysis in Sandbox Mode with clickable PV moves and Reset to Drill Position', async () => {
