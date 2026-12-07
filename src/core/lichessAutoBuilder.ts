@@ -1285,6 +1285,7 @@ export async function scanRepertoireGaps(
           fen,
           ratings: opts.config.ratings,
           speeds: opts.config.speeds,
+          endpoint: opts.config.explorerDb ?? 'lichess',
           signal: opts.signal,
         });
       } catch (err) {
@@ -1564,6 +1565,7 @@ export async function autoBuildRepertoireBranch(
           fen,
           ratings: opts.config.ratings,
           speeds: opts.config.speeds,
+          endpoint: opts.config.explorerDb ?? 'lichess',
           signal: opts.signal,
         });
       } catch (err) {

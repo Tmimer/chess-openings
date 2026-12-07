@@ -132,6 +132,7 @@ describe('AutoBuilderModal', () => {
     expect(callArgs.config).toEqual({
       ratings: [2000, 2200],
       speeds: ['blitz', 'rapid', 'classical'],
+      explorerDb: 'lichess',
       style: 'sharp',
       minOpponentFreq: 0.08,
       minSurpriseFreq: 0.02,
@@ -821,5 +822,29 @@ describe('AutoBuilderModal', () => {
     });
     expect(screen.getByTestId('ready-discovered-gaps').textContent).toContain('e6');
     expect(screen.getByTestId('ready-discovered-gaps').textContent).toContain('Nf3');
+  });
+});
+
+describe('AutoBuilderModal opening database', () => {
+  it('queries the Masters database when selected, without rating/speed filters', async () => {
+    const enqueue = vi.fn().mockResolvedValue({ white: 0, draws: 0, black: 0, moves: [] });
+    const queue = { enqueue, getCache: () => ({ get: async () => undefined, set: async () => undefined }) };
+    const buildBranchFn = vi.fn().mockResolvedValue(
+      compilePgnToRepertoire('1. e4 *', 'Masters Built', 'w', { id: 'masters-built' }),
+    );
+    render(
+      <AutoBuilderModal
+        open
+        onClose={() => {}}
+        onComplete={() => {}}
+        queue={queue as never}
+        buildBranchFn={buildBranchFn}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('explorer-db-masters'));
+    expect(screen.getByTestId('masters-db-note')).toBeDefined();
+    fireEvent.click(screen.getByRole('button', { name: 'Auto-Crawl Repertoire' }));
+    await waitFor(() => expect(buildBranchFn).toHaveBeenCalledTimes(1));
+    expect(buildBranchFn.mock.calls[0]![0].config.explorerDb).toBe('masters');
   });
 });

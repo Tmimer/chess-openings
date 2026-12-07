@@ -362,6 +362,9 @@ export function PersonalBookStudio({
     'blitz',
     'rapid',
   ]);
+  /** Reference database the explorer and the leak scan compare against. */
+  const [compareDb, setCompareDb] = useState<'lichess' | 'masters'>('lichess');
+  const compareLabel = compareDb === 'masters' ? 'Masters' : 'Lichess 2000–2200';
 
   const [personalBook, setPersonalBook] = useState<PersonalBook | null>(null);
   const [streaming, setStreaming] = useState<boolean>(false);
@@ -455,6 +458,7 @@ export function PersonalBookStudio({
                   fen,
                   ratings: [2000, 2200],
                   speeds: selectedSpeeds,
+                  endpoint: compareDb,
                 });
               } catch (err) {
                 if (isLichessAuthError(err)) {
@@ -490,7 +494,7 @@ export function PersonalBookStudio({
         setScanningTasks(false);
       }
     },
-    [effectiveBridge, explorerQueue, scanStockfishEvaluator, scanTasksFn, selectedSpeeds, venomConfig],
+    [effectiveBridge, explorerQueue, scanStockfishEvaluator, scanTasksFn, selectedSpeeds, compareDb, venomConfig],
   );
 
   // Auto-load persisted PersonalBook(s) from Dexie when account inputs or color change.
@@ -530,6 +534,7 @@ export function PersonalBookStudio({
         fen: explorerFen,
         ratings: [2000, 2200],
         speeds: selectedSpeeds,
+        endpoint: compareDb,
       })
       .then((res) => {
         if (!cancelled) {
@@ -561,7 +566,7 @@ export function PersonalBookStudio({
     return () => {
       cancelled = true;
     };
-  }, [effectiveBridge, explorerFen, explorerQueue, personalBook, selectedSpeeds, tokenVersion]);
+  }, [effectiveBridge, explorerFen, explorerQueue, personalBook, selectedSpeeds, compareDb, tokenVersion]);
 
   const toggleSpeed = (speed: TimeControlOption) => {
     setSelectedSpeeds((prev) => {
@@ -1349,16 +1354,45 @@ export function PersonalBookStudio({
                   </h2>
                   <p className="text-xs text-neutral-400">
                     {turnOf(explorerFen) === color
-                      ? 'Your move — compare your actual results vs Lichess 2000–2200 & Venom'
-                      : 'Opponent move — your score vs Lichess 2000–2200 frequencies'}
+                      ? `Your move — compare your actual results vs ${compareLabel} & Venom`
+                      : `Opponent move — your score vs ${compareLabel} frequencies`}
                   </p>
                 </div>
-                {explorerLoading && (
-                  <span className="inline-flex items-center gap-1 text-xs text-violet-300">
-                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                    <span>Lichess 2000–2200...</span>
-                  </span>
-                )}
+                <div className="flex items-center gap-2">
+                  {explorerLoading && (
+                    <span className="inline-flex items-center gap-1 text-xs text-violet-300">
+                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      <span>{compareLabel}...</span>
+                    </span>
+                  )}
+                  <div
+                    role="radiogroup"
+                    aria-label="Compare with"
+                    className="inline-flex rounded-lg bg-neutral-950 p-0.5 text-[11px] ring-1 ring-white/10"
+                  >
+                    {(
+                      [
+                        { id: 'lichess', label: 'Lichess 2000+' },
+                        { id: 'masters', label: 'Masters' },
+                      ] as const
+                    ).map((db) => (
+                      <button
+                        key={db.id}
+                        type="button"
+                        role="radio"
+                        data-testid={`compare-db-${db.id}`}
+                        aria-checked={compareDb === db.id}
+                        onClick={() => setCompareDb(db.id)}
+                        className={clsx(
+                          'rounded-md px-2 py-0.5 font-semibold transition',
+                          compareDb === db.id ? 'bg-violet-600 text-white' : 'text-neutral-400 hover:text-white',
+                        )}
+                      >
+                        {db.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
 
               {/* Position Personal Summary Bar */}
@@ -1398,7 +1432,7 @@ export function PersonalBookStudio({
                       <th className="py-2 pr-2">Your Games</th>
                       <th className="min-w-[120px] py-2 pr-2">Your W / D / L</th>
                       <th className="min-w-[115px] py-2 pr-2">
-                        {explorerAuthFallback ? 'Stockfish + Personal Fallback' : 'Lichess 2000–2200'}
+                        {explorerAuthFallback ? 'Stockfish + Personal Fallback' : compareLabel}
                       </th>
                       <th className="py-2 text-right">Venom</th>
                     </tr>
@@ -1619,7 +1653,7 @@ export function PersonalBookStudio({
               >
                 {personalBook && personalBook.totalGamesIndexed > 0
                   ? scanningTasks
-                    ? 'Scanning your most-reached positions with Lichess 2000–2200 & Stockfish...'
+                    ? `Scanning your most-reached positions with ${compareLabel} & Stockfish...`
                     : 'No matching leaks or dry habits found for this filter.'
                   : 'Stream your game history to uncover win-rate leaks, dry habits, and unpunished opponent mistakes.'}
               </div>

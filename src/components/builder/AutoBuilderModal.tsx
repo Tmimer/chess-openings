@@ -147,6 +147,7 @@ async function resolveCandidatePickRates(
       fen,
       ratings: config.ratings,
       speeds: config.speeds,
+      endpoint: config.explorerDb ?? 'lichess',
     });
     const cached: LichessExplorerResponse | undefined = await explorerQueue.getCache().get(cacheKey);
     if (cached) {
@@ -229,6 +230,7 @@ function AutoBuilderDialog({
   const [discoveredGaps, setDiscoveredGaps] = useState<RepertoireGap[]>([]);
   const [ratings, setRatings] = useState<number[]>(DEFAULT_VENOM_CONFIG.ratings);
   const [speeds, setSpeeds] = useState<LichessSpeed[]>([...DEFAULT_VENOM_CONFIG.speeds]);
+  const [explorerDb, setExplorerDb] = useState<'lichess' | 'masters'>('lichess');
   const [style, setStyle] = useState<StylePreset>(DEFAULT_VENOM_CONFIG.style);
   const [minOpponentFreqPct, setMinOpponentFreqPct] = useState<number>(
     Math.round(DEFAULT_VENOM_CONFIG.minOpponentFreq * 100),
@@ -390,10 +392,12 @@ function AutoBuilderDialog({
       maxEvalDropCp,
       maxDepthPlies,
       minCandidateGames,
+      explorerDb,
     }),
     [
       ratings,
       speeds,
+      explorerDb,
       style,
       minOpponentFreqPct,
       minSurprisePct,
@@ -406,14 +410,14 @@ function AutoBuilderDialog({
 
   const validationError = useMemo(() => {
     if (fenError) return fenError;
-    if (ratings.length === 0) return 'Select at least one target Lichess rating bracket.';
-    if (speeds.length === 0) return 'Select at least one time control speed.';
+    if (explorerDb === 'lichess' && ratings.length === 0) return 'Select at least one target Lichess rating bracket.';
+    if (explorerDb === 'lichess' && speeds.length === 0) return 'Select at least one time control speed.';
     if (!name.trim()) return 'Enter a repertoire name.';
     if (anchorMode === 'fill-gaps' && !existingRepertoire) {
       return 'Fill Repertoire Gaps requires an active repertoire.';
     }
     return null;
-  }, [fenError, ratings.length, speeds.length, name, anchorMode, existingRepertoire]);
+  }, [fenError, explorerDb, ratings.length, speeds.length, name, anchorMode, existingRepertoire]);
 
   const isBusy = phase === 'crawling';
   const inputsLocked = phase !== 'idle';
@@ -466,6 +470,7 @@ function AutoBuilderDialog({
           fen,
           ratings: config.ratings,
           speeds: config.speeds,
+          endpoint: config.explorerDb ?? 'lichess',
           signal,
         });
       } catch (err) {
@@ -1305,7 +1310,50 @@ function AutoBuilderDialog({
               )}
             </div>
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <span className="mb-1.5 block text-xs font-medium uppercase tracking-wide text-neutral-400">
+                Opening Database
+              </span>
+              <div
+                role="radiogroup"
+                aria-label="Opening Database"
+                className="inline-flex rounded-lg bg-neutral-950 p-0.5 ring-1 ring-white/10"
+              >
+                {(
+                  [
+                    { id: 'lichess', label: 'Lichess players' },
+                    { id: 'masters', label: 'Masters (OTB)' },
+                  ] as const
+                ).map((db) => (
+                  <button
+                    key={db.id}
+                    type="button"
+                    role="radio"
+                    data-testid={`explorer-db-${db.id}`}
+                    aria-checked={explorerDb === db.id}
+                    disabled={inputsLocked}
+                    onClick={() => setExplorerDb(db.id)}
+                    className={clsx(
+                      'rounded-md px-3 py-1 text-xs font-semibold transition',
+                      explorerDb === db.id ? 'bg-violet-600 text-white' : 'text-neutral-300 hover:text-white',
+                    )}
+                  >
+                    {db.label}
+                  </button>
+                ))}
+              </div>
+              {explorerDb === 'masters' && (
+                <p className="mt-1.5 text-[11px] text-amber-200/90" data-testid="masters-db-note">
+                  Masters games ignore the rating and speed filters, and there are far fewer of them. If few candidates
+                  appear, lower the minimum candidate games.
+                </p>
+              )}
+            </div>
+
+            <div
+              className={clsx('grid grid-cols-1 gap-4 sm:grid-cols-2', explorerDb === 'masters' && 'opacity-40')}
+              aria-disabled={explorerDb === 'masters'}
+            >
               <div>
                 <span className="mb-1.5 block text-xs font-medium uppercase tracking-wide text-neutral-400">
                   Target Lichess Rating Brackets

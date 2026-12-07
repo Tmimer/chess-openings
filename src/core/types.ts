@@ -209,6 +209,11 @@ export interface VenomConfig {
   maxDepthPlies: number;
   /** Minimum Lichess Explorer games required for a candidate user move at the search anchor (default `1000`). */
   minCandidateGames?: number;
+  /**
+   * Which Lichess opening database to read: `lichess` (online games, filtered by `ratings`/`speeds`) or
+   * `masters` (over-the-board master games; `ratings`/`speeds` are ignored). Default `lichess`.
+   */
+  explorerDb?: 'lichess' | 'masters';
 }
 
 /** Explicit search anchor mode for the Venom Auto-Builder. */
