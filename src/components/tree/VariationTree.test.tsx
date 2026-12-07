@@ -301,3 +301,39 @@ describe('VariationTree', () => {
     expect(merged.nodes[afterE4]!.edges.map((e) => e.uci)).toEqual(['e7e5', 'c7c5']);
   });
 });
+
+describe('VariationTree move editing', () => {
+  it('promotes a sideline to the main line', () => {
+    const rep = compilePgnToRepertoire('1. e4 (1. d4) *', 'Promote', 'w', { id: 'rep-promote', now: NOW });
+    const onRepertoireChange = vi.fn();
+    render(<VariationTree repertoire={rep} onRepertoireChange={onRepertoireChange} now={() => NOW} />);
+
+    expect(screen.queryByRole('button', { name: 'Make e4 the main line' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Make d4 the main line' }));
+    const next = onRepertoireChange.mock.calls[0]![0] as Repertoire;
+    expect(next.nodes[rep.rootFen]!.edges.map((e) => e.san)).toEqual(['d4', 'e4']);
+  });
+
+  it('deletes a branch only after confirmation and says how many moves go with it', () => {
+    const rep = compilePgnToRepertoire('1. e4 e5 2. Nf3 (1. d4 d5 2. c4) *', 'Delete', 'w', {
+      id: 'rep-delete',
+      now: NOW,
+    });
+    const onRepertoireChange = vi.fn();
+    render(<VariationTree repertoire={rep} onRepertoireChange={onRepertoireChange} now={() => NOW} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete d4 and the moves after it' }));
+    const confirm = screen.getByTestId('delete-confirm-d2d4');
+    expect(confirm.textContent).toContain('and 2 later moves');
+
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByTestId('delete-confirm-d2d4')).toBeNull();
+    expect(onRepertoireChange).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete d4 and the moves after it' }));
+    fireEvent.click(within(screen.getByTestId('delete-confirm-d2d4')).getByRole('button', { name: 'Delete' }));
+    const next = onRepertoireChange.mock.calls[0]![0] as Repertoire;
+    expect(next.nodes[rep.rootFen]!.edges.map((e) => e.san)).toEqual(['e4']);
+    expect(Object.keys(next.nodes)).toHaveLength(Object.keys(rep.nodes).length - 3);
+  });
+});

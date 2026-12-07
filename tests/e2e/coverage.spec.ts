@@ -122,6 +122,8 @@ function desktopOnly(testInfo: TestInfo) {
 /* -------------------------------------------------------------------------- */
 
 async function playMove(page: Page, from: string, to: string): Promise<void> {
+  // Drill positions open with the opponent's lead-in move animated; the board accepts input after it lands.
+  await expect(page.getByTestId('board-wrapper').first()).toHaveAttribute('data-interactive', 'true')
   const board = page.locator('cg-board').first()
   await board.scrollIntoViewIfNeeded()
   const box = (await board.boundingBox())!
@@ -386,5 +388,59 @@ test.describe('PersonalBookStudio color safety', () => {
     expect(Object.keys(whiteAfter.nodes).length).toBe(Object.keys(whiteBefore.nodes).length)
     expect(whiteAfter.color).toBe('w')
     expect(blackAfter.color).toBe('b')
+  })
+})
+
+/* -------------------------------------------------------------------------- */
+/* Repertoire management + editing from the board                            */
+/* -------------------------------------------------------------------------- */
+
+test.describe('Repertoire management', () => {
+  test.beforeEach(({}, testInfo) => desktopOnly(testInfo))
+
+  test('create a blank repertoire, add a Sandbox line, drill it, preview from the tree, rename and delete', async ({
+    page,
+  }) => {
+    await page.goto('/')
+    const selector = page.getByTestId('repertoire-selector')
+
+    await page.getByTestId('manage-repertoires-btn').click()
+    await page.getByLabel('New repertoire name').fill('E2E French')
+    await page.getByLabel('New repertoire color').selectOption('b')
+    await page.getByTestId('create-repertoire-btn').click()
+    await expect(selector.locator('option:checked')).toHaveText('E2E French (Black)')
+    await expect(page.getByTestId('session-complete')).toContainText('This repertoire is empty')
+
+    // Play 1.e4 e6 in Sandbox and add it.
+    await page.getByTestId('open-sandbox-btn').click()
+    await playMove(page, 'e2', 'e4')
+    await playMove(page, 'e7', 'e6')
+    await expect(page.getByTestId('add-line-btn')).toContainText('+2')
+    await page.getByTestId('add-line-btn').click()
+    await expect(page.getByTestId('add-line-note')).toContainText('Added 2 moves')
+    await expect(page.getByTestId('due-cards-badge')).toContainText('Due: 1')
+
+    // Leave Sandbox and drill the new position (after the animated 1.e4 lead-in).
+    await page.getByRole('button', { name: 'Sandbox Mode' }).click()
+    await page.getByTestId('start-due-drill-btn').click()
+    await playMove(page, 'e7', 'e6')
+    await expect(page.getByTestId('status-title')).toHaveText(/Correct/)
+
+    // Clicking a position in the tree shows it on the board.
+    await page.getByTestId('tree-root-node').click({ position: { x: 12, y: 12 } })
+    await expect(page.getByTestId('status-title')).toHaveText('Sandbox mode')
+    await expect(page.getByTestId('tree-node-e2e4').first()).toBeVisible()
+    await page.getByTestId('tree-node-e2e4').first().click()
+    await expect(page.getByTestId('sandbox-line')).toContainText('Play moves on the board')
+
+    // Rename, then delete with confirmation.
+    await page.getByTestId('manage-repertoires-btn').click()
+    await page.getByLabel('Repertoire name', { exact: true }).fill('E2E French Defence')
+    await page.getByTestId('rename-repertoire-btn').click()
+    await expect(selector.locator('option:checked')).toHaveText('E2E French Defence (Black)')
+    await page.getByTestId('delete-repertoire-btn').click()
+    await page.getByTestId('confirm-delete-repertoire-btn').click()
+    await expect(selector.locator('option', { hasText: 'E2E French' })).toHaveCount(0)
+    await expect(selector.locator('option:checked')).toHaveText('Smith-Morra Gambit (White)')
   })
 })

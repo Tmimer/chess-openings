@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { clsx } from 'clsx';
 import {
+  ArrowUpToLine,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -44,6 +45,7 @@ import {
   updateRepertoireEdgeAnnotation,
 } from './treeUtils';
 import type { FsrsStatusInfo, StudySidelineBlock, TreeRow } from './treeUtils';
+import { countMovesRemovedByDelete, deleteEdge, promoteEdge } from './repertoireEdits';
 
 /* -------------------------------------------------------------------------- */
 /* Props                                                                      */
@@ -379,6 +381,7 @@ export function VariationTree({
   const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set());
   const [expandedSidelines, setExpandedSidelines] = useState<Set<string>>(() => new Set());
   const [editingEdge, setEditingEdge] = useState<{ repId: string; key: string } | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<{ repId: string; key: string } | null>(null);
 
   const [pgnOpen, setPgnOpen] = useState(false);
   const [importPgn, setImportPgn] = useState('');
@@ -392,6 +395,7 @@ export function VariationTree({
   const importName = importNameDraft?.repId === repertoire.id ? importNameDraft.value : repertoire.name;
   const importColor = importColorDraft?.repId === repertoire.id ? importColorDraft.value : repertoire.color;
   const editingEdgeKey = editingEdge?.repId === repertoire.id ? editingEdge.key : null;
+  const pendingDeleteKey = pendingDelete?.repId === repertoire.id ? pendingDelete.key : null;
 
   const activeFen =
     selectedFen && repertoire.nodes[selectedFen]
@@ -536,6 +540,84 @@ export function VariationTree({
     setImportError(null);
   };
 
+  /* ----------------------- Move editing (promote / delete) ----------------- */
+
+  const renderEditButtons = (parentFen: NormalizedFen, edge: RepertoireEdge, isMainLine: boolean) => {
+    if (!onRepertoireChange) return null;
+    const key = `${parentFen}::${edge.uci}`;
+    return (
+      <>
+        {!isMainLine && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onRepertoireChange(promoteEdge(repertoire, parentFen, edge.uci));
+            }}
+            aria-label={`Make ${edge.san} the main line`}
+            title="Make main line"
+            className="rounded p-1 text-neutral-400 hover:bg-white/10 hover:text-white"
+          >
+            <ArrowUpToLine className="h-3 w-3" />
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setPendingDelete((cur) =>
+              cur?.repId === repertoire.id && cur.key === key ? null : { repId: repertoire.id, key },
+            );
+          }}
+          aria-label={`Delete ${edge.san} and the moves after it`}
+          title="Delete move"
+          className="rounded p-1 text-neutral-400 hover:bg-red-500/20 hover:text-red-200"
+        >
+          <Trash2 className="h-3 w-3" />
+        </button>
+      </>
+    );
+  };
+
+  const renderDeleteConfirm = (parentFen: NormalizedFen, edge: RepertoireEdge) => {
+    if (pendingDeleteKey !== `${parentFen}::${edge.uci}` || !onRepertoireChange) return null;
+    const removed = countMovesRemovedByDelete(repertoire, parentFen, edge.uci);
+    const later = removed - 1;
+    return (
+      <div
+        role="alertdialog"
+        aria-label={`Confirm deleting ${edge.san}`}
+        data-testid={`delete-confirm-${edge.uci}`}
+        onClick={(e) => e.stopPropagation()}
+        className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-red-950/60 px-2.5 py-1.5 text-[11px] text-red-100 ring-1 ring-red-400/40"
+      >
+        <span>
+          Delete <span className="font-mono font-semibold">{edge.san}</span>
+          {later > 0 ? ` and ${later} later move${later === 1 ? '' : 's'}` : ''}? This can&apos;t be undone.
+        </span>
+        <span className="flex gap-1.5">
+          <button
+            type="button"
+            onClick={() => setPendingDelete(null)}
+            className="rounded px-2 py-0.5 text-neutral-200 ring-1 ring-white/20 hover:bg-white/10"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setPendingDelete(null);
+              onRepertoireChange(deleteEdge(repertoire, parentFen, edge.uci).repertoire);
+            }}
+            className="rounded bg-red-600 px-2 py-0.5 font-semibold text-white hover:bg-red-500"
+          >
+            Delete
+          </button>
+        </span>
+      </div>
+    );
+  };
+
   /* --------------------------- Mode A Renderer ---------------------------- */
 
   const renderContextRow = (row: TreeRow, lookaheadDepth: number) => {
@@ -645,6 +727,8 @@ export function VariationTree({
                 {lookaheadDepth === 0 && <span className="hidden sm:inline">Notes</span>}
               </button>
 
+              {renderEditButtons(row.parentFen, row.edge, row.isMainLine)}
+
               {onDrillSubtree && subtreeTrainable.length > 0 && (
                 <button
                   type="button"
@@ -665,6 +749,8 @@ export function VariationTree({
           {row.edge.comment && !isEditing && (
             <p className="mt-1 pl-5 text-[11px] italic text-neutral-300">{row.edge.comment}</p>
           )}
+
+          {renderDeleteConfirm(row.parentFen, row.edge)}
 
           {isEditing && (
             <EdgeAnnotationEditor
@@ -760,6 +846,7 @@ export function VariationTree({
               >
                 <MessageSquarePlus className="h-3 w-3" />
               </button>
+              {isSelected && renderEditButtons(row.parentFen, row.edge, row.isMainLine)}
               {onDrillSubtree && subtreeTrainable.length > 0 && (
                 <button
                   type="button"
@@ -780,6 +867,7 @@ export function VariationTree({
           {row.edge.comment && (
             <p className="line-clamp-2 text-[10px] italic text-neutral-300">{row.edge.comment}</p>
           )}
+          {renderDeleteConfirm(row.parentFen, row.edge)}
           {row.isTranspositionRef && (
             <p className="text-[10px] text-purple-300/80">Merged transposition — expanded in primary branch</p>
           )}
@@ -859,6 +947,7 @@ export function VariationTree({
                   >
                     <MessageSquarePlus className="h-3 w-3" />
                   </button>
+                  {renderEditButtons(m.parentFen, m.edge, m.isMainLine)}
                   {onDrillSubtree && subtreeTrainable.length > 0 && (
                     <button
                       type="button"
@@ -871,6 +960,7 @@ export function VariationTree({
                   )}
                 </span>
               )}
+              {renderDeleteConfirm(m.parentFen, m.edge)}
             </span>
           );
         })}
@@ -1191,7 +1281,9 @@ export function VariationTree({
       >
         {rows.length === 0 ? (
           <p className="rounded-xl bg-neutral-950/50 p-4 text-center text-xs text-neutral-400">
-            No moves in this repertoire yet. Import a PGN or run the Auto-Builder to populate branches.
+            No moves in this repertoire yet. Play a line on the board in Sandbox Mode and press{' '}
+            <span className="font-semibold text-neutral-200">Add line to repertoire</span>, or import a PGN, or run
+            the Venom Builder.
           </p>
         ) : viewMode === 'context' ? (
           <div className="space-y-3" data-testid="context-view">

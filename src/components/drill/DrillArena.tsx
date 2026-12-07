@@ -1,6 +1,6 @@
 ﻿import { useEffect, useMemo, useRef, useState } from 'react';
 import { clsx } from 'clsx';
-import { Cpu, RotateCcw } from 'lucide-react';
+import { Cpu, FlaskConical, ListPlus, RotateCcw, Undo2, Volume2, VolumeX } from 'lucide-react';
 import { normalizeFen } from '../../core/pgnCompiler';
 import { analyzePositionMultiPv, diffMoves } from '../../core/stockfishDiffEngine';
 import type { MultiPvLine } from '../../core/stockfishDiffEngine';
@@ -8,6 +8,7 @@ import {
   drillBoardFen,
   dueNodes,
   findBookEdge,
+  findLeadInMove,
   gradeAttempt,
   isSessionComplete,
   nextWeakEntry,
@@ -23,11 +24,13 @@ import type {
   RepertoireNode,
 } from '../../core/types';
 import { ChessgroundBoard } from '../board/ChessgroundBoard';
-import { applyUci, destsForUci, isPromotionMove, legalDests, toFullFen } from '../board/chessUtils';
+import { applyUci, destsForUci, isPromotionMove, legalDests, pvToSan, toFullFen } from '../board/chessUtils';
 import { buildAutoShapes, diffToHighlights, hintHighlight } from '../board/shapes';
 import type { SquareHighlight } from '../board/shapes';
+import { addLineToRepertoire } from '../tree/repertoireEdits';
 import { ActionBar } from './ActionBar';
 import { MoveDiffDrawer } from './MoveDiffDrawer';
+import { isCapture, playSound, readSoundMuted, writeSoundMuted } from './sounds';
 
 /* -------------------------------------------------------------------------- */
 /* Types                                                                      */
@@ -53,9 +56,53 @@ export interface DrillArenaProps {
   analyzeMultiPvFn?: typeof analyzePositionMultiPv;
   /** Called whenever the displayed board's normalized FEN changes (drill navigation or sandbox exploration). */
   onBoardFenChange?: (fen: NormalizedFen) => void;
+  /**
+   * Show a repertoire position on the board (e.g. a move clicked in the Variation Tree). Each new `token`
+   * opens Sandbox Mode at `fen`; the drill underneath is kept and resumes when Sandbox Mode is closed.
+   */
+  previewRequest?: { fen: NormalizedFen; token: number } | null;
+  /** Called when the user adds a Sandbox line to the repertoire. Omit to hide the "Add line" action. */
+  onRepertoireEdit?: (repertoire: Repertoire) => void;
+  /** How long the opponent's lead-in move is shown before each drill position (ms). `0` disables it. */
+  leadInMs?: number;
   /** Clock for FSRS reviews. */
   now?: () => Date;
 }
+
+interface SandboxState {
+  /** Full FEN the sandbox line starts from. */
+  startFen: string;
+  /** Moves played from `startFen` (UCI). */
+  moves: string[];
+  /** Full FEN currently shown. */
+  fen: string;
+  origin: 'drill' | 'tree';
+}
+
+function sandboxAt(fen: string, origin: SandboxState['origin']): SandboxState {
+  const full = toFullFen(fen);
+  return { startFen: full, moves: [], fen: full, origin };
+}
+
+/** Replay `moves` from `startFen`, keeping only the legal prefix. */
+function replaySandbox(startFen: string, moves: readonly string[]): { fen: string; moves: string[] } {
+  let fen = startFen;
+  const kept: string[] = [];
+  for (const uci of moves) {
+    const next = applyUci(fen, uci);
+    if (!next) break;
+    fen = next;
+    kept.push(uci);
+  }
+  return { fen, moves: kept };
+}
+
+const isTypingTarget = (target: EventTarget | null): boolean => {
+  const el = target as HTMLElement | null;
+  if (!el || typeof el.tagName !== 'string') return false;
+  const tag = el.tagName.toLowerCase();
+  return tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable === true;
+};
 
 type Phase = 'awaiting' | 'hint' | 'forced' | 'resolved' | 'complete';
 
@@ -75,6 +122,8 @@ interface Session {
   outcome: DrillOutcome | null;
   /** Full FEN currently shown. */
   boardFen: string;
+  /** While set, the board shows this position (before the opponent's lead-in move) and input is locked. */
+  leadInFen: string | null;
   lastMove?: [string, string];
   resolvedUci: string | null;
   lastWrongUci: string | null;
@@ -92,9 +141,28 @@ interface DiffViewState {
 
 const EMPTY_DIFF_STATE: DiffViewState = { loading: false, error: null, result: null };
 
-type ToBoardFen = (fen: NormalizedFen) => string;
+interface BoardStart {
+  boardFen: string;
+  leadInFen: string | null;
+  lastMove?: [string, string];
+}
+
+type ToBoardFen = (fen: NormalizedFen) => BoardStart;
+
+/** Board for a drill node, with the opponent's lead-in move (shown animated first) when there is one. */
+function boardStartFor(repertoire: Repertoire, fen: NormalizedFen, leadInMs: number): BoardStart {
+  const boardFen = drillBoardFen(repertoire, fen);
+  const lead = findLeadInMove(repertoire, fen);
+  if (!lead) return { boardFen, leadInFen: null };
+  return {
+    boardFen,
+    leadInFen: leadInMs > 0 ? drillBoardFen(repertoire, lead.fromFen) : null,
+    lastMove: [lead.uci.slice(0, 2), lead.uci.slice(2, 4)],
+  };
+}
 
 function startNode(base: Session, fen: NormalizedFen | null, queue: NormalizedFen[], toBoardFen: ToBoardFen): Session {
+  const start = fen ? toBoardFen(fen) : null;
   return {
     ...base,
     queue,
@@ -103,8 +171,9 @@ function startNode(base: Session, fen: NormalizedFen | null, queue: NormalizedFe
     phase: fen ? 'awaiting' : 'complete',
     attempt: 1,
     outcome: null,
-    boardFen: fen ? toBoardFen(fen) : base.boardFen,
-    lastMove: undefined,
+    boardFen: start ? start.boardFen : base.boardFen,
+    leadInFen: start ? start.leadInFen : null,
+    lastMove: start?.lastMove,
     resolvedUci: null,
     lastWrongUci: null,
   };
@@ -142,8 +211,12 @@ export function DrillArena({
   diffFn = diffMoves,
   analyzeMultiPvFn = analyzePositionMultiPv,
   onBoardFenChange,
+  previewRequest,
+  onRepertoireEdit,
+  leadInMs = 450,
   now = () => new Date(),
 }: DrillArenaProps) {
+  const toBoard: ToBoardFen = (fen) => boardStartFor(repertoire, fen, leadInMs);
   const [session, setSession] = useState<Session>(() => {
     const list = (nodes ?? dueNodes(repertoire, now())).map((n) => n.fen);
     const [first, ...rest] = list;
@@ -159,6 +232,7 @@ export function DrillArena({
         attempt: 1,
         outcome: null,
         boardFen: drillBoardFen(repertoire, repertoire.rootFen),
+        leadInFen: null,
         resolvedUci: null,
         lastWrongUci: null,
         bounce: 0,
@@ -166,12 +240,27 @@ export function DrillArena({
       },
       first ?? null,
       rest,
-      (fen) => drillBoardFen(repertoire, fen),
+      toBoard,
     );
   });
   const [orientation, setOrientation] = useState<Color>(repertoire.color);
-  const [sandboxFen, setSandboxFen] = useState<string | null>(null);
+  const [sandbox, setSandbox] = useState<SandboxState | null>(() =>
+    previewRequest && repertoire.nodes[previewRequest.fen]
+      ? sandboxAt(drillBoardFen(repertoire, previewRequest.fen), 'tree')
+      : null,
+  );
+  const [seenPreviewToken, setSeenPreviewToken] = useState<number | null>(previewRequest?.token ?? null);
+  // A new tree preview opens Sandbox Mode at that position (state adjusted during render, not in an effect).
+  if (previewRequest && previewRequest.token !== seenPreviewToken) {
+    setSeenPreviewToken(previewRequest.token);
+    if (repertoire.nodes[previewRequest.fen]) {
+      setSandbox(sandboxAt(drillBoardFen(repertoire, previewRequest.fen), 'tree'));
+    }
+  }
+  const sandboxFen = sandbox?.fen ?? null;
   const [sandboxBounce, setSandboxBounce] = useState(0);
+  const [addLineNote, setAddLineNote] = useState<{ fen: string; text: string } | null>(null);
+  const [muted, setMuted] = useState<boolean>(() => readSoundMuted());
   const [engineLinesEnabled, setEngineLinesEnabled] = useState(false);
   const [multiPvResult, setMultiPvResult] = useState<{
     fen: NormalizedFen | null;
@@ -209,11 +298,32 @@ export function DrillArena({
   }, [repertoire, session.currentFen, session.cards]);
 
   // New node: restart the answer clock and invalidate in-flight diff requests. (Drawer, diff and
-  // promotion state are keyed by `session.serial`, so they clear themselves.)
+  // promotion state are keyed by `session.serial`, so they clear themselves.) When the node opens with
+  // the opponent's lead-in move, play it after `leadInMs`; the clock restarts once it lands.
+  const leadInPending = session.leadInFen !== null;
   useEffect(() => {
     startedAt.current = Date.now();
     diffRequest.current += 1;
-  }, [session.serial]);
+    if (!leadInPending) return;
+    const serial = session.serial;
+    const timer = setTimeout(() => {
+      setSession((s) => (s.serial === serial && s.leadInFen ? { ...s, leadInFen: null } : s));
+    }, leadInMs);
+    return () => clearTimeout(timer);
+  }, [session.serial, leadInPending, leadInMs]);
+
+  // Sound for the opponent's move landing (lead-in finished) or a node opening without a lead-in.
+  const mutedRef = useRef(muted);
+  useEffect(() => {
+    mutedRef.current = muted;
+  }, [muted]);
+  const prevLeadIn = useRef<string | null>(null);
+  useEffect(() => {
+    if (prevLeadIn.current && !session.leadInFen) {
+      playSound(isCapture(prevLeadIn.current, session.boardFen) ? 'capture' : 'move', mutedRef.current);
+    }
+    prevLeadIn.current = session.leadInFen;
+  }, [session.leadInFen, session.boardFen]);
 
   // Fire completion exactly once.
   useEffect(() => {
@@ -239,6 +349,7 @@ export function DrillArena({
       now: now(),
     });
     if (out.card) onCardUpdate?.(out.card);
+    playSound(out.correct ? 'correct' : 'wrong', muted);
 
     setSession((s) => {
       const cards = out.card && s.currentFen ? { ...s.cards, [s.currentFen]: out.card } : s.cards;
@@ -282,6 +393,7 @@ export function DrillArena({
       const book = session.outcome?.bookMoveUci ?? primaryEdge(node).uci;
       if (uci !== book) return bounceBack();
       const after = applyUci(session.boardFen, uci);
+      if (after) playSound(isCapture(session.boardFen, after) ? 'capture' : 'move', muted);
       setSession((s) => ({
         ...s,
         phase: 'resolved',
@@ -295,7 +407,19 @@ export function DrillArena({
   };
 
   const commitSandbox = (uci: string) => {
-    setSandboxFen((fen) => (fen ? (applyUci(fen, uci) ?? fen) : fen));
+    if (!sandbox) return;
+    const next = applyUci(sandbox.fen, uci);
+    if (next) {
+      playSound(isCapture(sandbox.fen, next) ? 'capture' : 'move', muted);
+      setSandbox({ ...sandbox, fen: next, moves: [...sandbox.moves, uci] });
+    }
+    setSandboxBounce((b) => b + 1);
+  };
+
+  const sandboxUndo = () => {
+    if (!sandbox || sandbox.moves.length === 0) return;
+    const replayed = replaySandbox(sandbox.startFen, sandbox.moves.slice(0, -1));
+    setSandbox({ ...sandbox, ...replayed });
     setSandboxBounce((b) => b + 1);
   };
 
@@ -332,7 +456,7 @@ export function DrillArena({
 
   const onNext = () => {
     if (session.phase !== 'resolved') return;
-    setSession((s) => advance(s, (fen) => drillBoardFen(repertoire, fen)));
+    setSession((s) => advance(s, toBoard));
   };
 
   const onWhy = async () => {
@@ -363,26 +487,74 @@ export function DrillArena({
   const onSandbox = () => {
     setPromo(null);
     setDiffOpen(false);
-    setSandboxFen((cur) => (cur ? null : session.boardFen));
+    if (sandbox) {
+      setSandbox(null);
+      return;
+    }
+    const from = session.phase === 'complete' ? drillBoardFen(repertoire, repertoire.rootFen) : session.boardFen;
+    setSandbox(sandboxAt(from, 'drill'));
+  };
+
+  /** Start a fresh session over everything due now (e.g. after adding lines to a finished or empty session). */
+  const restartWithDue = () => {
+    const list = dueNodes(repertoire, now()).map((n) => n.fen);
+    if (list.length === 0) return;
+    completedRef.current = false;
+    setSandbox(null);
+    const [first, ...rest] = list;
+    setSession((s) =>
+      startNode(
+        { ...s, total: list.length, cards: {}, weak: [], stats: EMPTY_STATS, outcome: null },
+        first!,
+        rest,
+        toBoard,
+      ),
+    );
+  };
+
+  /** Dry run of "Add line to repertoire" for the current sandbox line. */
+  const addLinePreview = useMemo(
+    () =>
+      onRepertoireEdit && sandbox && sandbox.moves.length > 0
+        ? addLineToRepertoire(repertoire, sandbox.startFen, sandbox.moves)
+        : null,
+    [onRepertoireEdit, sandbox, repertoire],
+  );
+
+  const handleAddLine = () => {
+    if (!sandbox || !onRepertoireEdit) return;
+    const res = addLineToRepertoire(repertoire, sandbox.startFen, sandbox.moves, now());
+    if (res.addedMoves === 0) return;
+    onRepertoireEdit(res.repertoire);
+    setAddLineNote({
+      fen: sandbox.fen,
+      text: `Added ${res.addedMoves} move${res.addedMoves === 1 ? '' : 's'} to ${repertoire.name}. Keep playing to extend the line.`,
+    });
+    // Continue from the end of the added line, which is now a repertoire position.
+    setSandbox(sandboxAt(sandbox.fen, sandbox.origin));
   };
 
   /* ------------------------------ derived view ------------------------------ */
 
   const outcome = session.outcome;
-  const inSandbox = sandboxFen !== null;
-  const displayFen = inSandbox ? sandboxFen : diffOpen && node ? drillBoardFen(repertoire, node.fen) : session.boardFen;
+  const inSandbox = sandbox !== null;
+  const sessionComplete = session.phase === 'complete';
+  const displayFen = inSandbox ? sandbox.fen : diffOpen && node ? drillBoardFen(repertoire, node.fen) : session.boardFen;
+  const leadInShown = !inSandbox && !diffOpen && session.leadInFen !== null;
+  const boardFenShown = leadInShown ? session.leadInFen! : displayFen;
   const normalizedDisplayFen = useMemo(() => normalizeFen(displayFen), [displayFen]);
   const showEnginePanel = inSandbox || engineLinesEnabled;
+  const boardActive = inSandbox || !sessionComplete;
 
   // Notify parent (VariationTree) when board FEN changes so tree follows active moves.
   useEffect(() => {
-    if (session.phase === 'complete') return;
+    if (!boardActive) return;
     onBoardFenChange?.(normalizedDisplayFen);
-  }, [normalizedDisplayFen, session.phase, onBoardFenChange]);
+  }, [normalizedDisplayFen, boardActive, onBoardFenChange]);
 
   // Run live Stockfish Multi-PV (3 lines) whenever Sandbox Mode or Engine Lines is active.
   useEffect(() => {
-    if (!showEnginePanel || session.phase === 'complete') return;
+    if (!showEnginePanel || !boardActive) return;
     const cached = multiPvCache.current.get(normalizedDisplayFen);
     let cancelled = false;
     if (cached) {
@@ -417,7 +589,7 @@ export function DrillArena({
       cancelled = true;
       controller.abort();
     };
-  }, [showEnginePanel, session.phase, displayFen, normalizedDisplayFen, analyzeMultiPvFn]);
+  }, [showEnginePanel, boardActive, displayFen, normalizedDisplayFen, analyzeMultiPvFn]);
 
   const activeMultiPvLines = useMemo(() => {
     if (!showEnginePanel || multiPvResult.fen !== normalizedDisplayFen) return [];
@@ -426,19 +598,15 @@ export function DrillArena({
 
   const multiPvLoading =
     showEnginePanel &&
-    session.phase !== 'complete' &&
+    boardActive &&
     multiPvResult.fen !== normalizedDisplayFen;
 
   const handlePlayPvSequence = (pvUci: string[], upToIndex: number) => {
-    let cur = toFullFen(displayFen);
-    for (const uci of pvUci.slice(0, upToIndex + 1)) {
-      const next = applyUci(cur, uci);
-      if (!next) break;
-      cur = next;
-    }
+    const base = sandbox ?? sandboxAt(displayFen, 'drill');
+    const replayed = replaySandbox(base.startFen, [...base.moves, ...pvUci.slice(0, upToIndex + 1)]);
     setPromo(null);
     setDiffOpen(false);
-    setSandboxFen(cur);
+    setSandbox({ ...base, ...replayed });
     setSandboxBounce((b) => b + 1);
   };
 
@@ -446,18 +614,56 @@ export function DrillArena({
     setPromo(null);
     setDiffOpen(false);
     if (inSandbox) {
-      setSandboxFen(session.boardFen);
+      setSandbox(
+        sessionComplete
+          ? sandboxAt(drillBoardFen(repertoire, repertoire.rootFen), 'drill')
+          : sandboxAt(session.boardFen, 'drill'),
+      );
       setSandboxBounce((b) => b + 1);
     }
   };
 
   const dests = useMemo(() => {
     if (sandboxFen) return legalDests(sandboxFen);
-    if (!node || diffOpen) return undefined;
+    if (!node || diffOpen || session.leadInFen) return undefined;
     if (session.phase === 'forced') return destsForUci(session.outcome?.bookMoveUci ?? primaryEdge(node).uci);
     if (session.phase === 'awaiting' || session.phase === 'hint') return legalDests(session.boardFen);
     return undefined;
-  }, [sandboxFen, node, diffOpen, session.phase, session.outcome, session.boardFen]);
+  }, [sandboxFen, node, diffOpen, session.leadInFen, session.phase, session.outcome, session.boardFen]);
+
+  /* ---------------------------- keyboard shortcuts --------------------------- */
+
+  const shortcutRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  useEffect(() => {
+    shortcutRef.current = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || isTypingTarget(e.target)) return;
+      const key = e.key.toLowerCase();
+      const onButton = (e.target as HTMLElement | null)?.tagName?.toLowerCase() === 'button';
+      if ((key === ' ' || key === 'enter') && !onButton && !inSandbox && session.phase === 'resolved') {
+        e.preventDefault();
+        onNext();
+      } else if (key === 'h' && !inSandbox && session.phase === 'awaiting') {
+        onHint();
+      } else if (key === 'f') {
+        setOrientation((o) => (o === 'w' ? 'b' : 'w'));
+      } else if (key === 'w' && !inSandbox && session.lastWrongUci) {
+        void onWhy();
+      } else if (key === 's') {
+        onSandbox();
+      } else if ((key === 'arrowleft' || key === 'backspace') && inSandbox && sandbox.moves.length > 0) {
+        e.preventDefault();
+        sandboxUndo();
+      } else if (key === 'escape') {
+        if (diffOpen) setDiffOpen(false);
+        else if (inSandbox) setSandbox(null);
+      }
+    };
+  });
+  useEffect(() => {
+    const listener = (e: KeyboardEvent) => shortcutRef.current(e);
+    globalThis.addEventListener?.('keydown', listener);
+    return () => globalThis.removeEventListener?.('keydown', listener);
+  }, []);
 
   const diff = diffState.result;
   const showingDiff = diffOpen && !inSandbox;
@@ -509,12 +715,20 @@ export function DrillArena({
 
   /* --------------------------------- render --------------------------------- */
 
-  if (session.phase === 'complete') {
+  if (sessionComplete && !inSandbox) {
+    const hasMoves = Object.values(repertoire.nodes).some((n) => n.edges.length > 0);
+    const dueNow = dueNodes(repertoire, now()).length;
     return (
-      <div className="flex min-h-screen items-center justify-center bg-neutral-950 p-6 text-neutral-100">
+      <div className="flex min-h-[60vh] items-center justify-center bg-neutral-950 p-6 text-neutral-100 lg:min-h-[70vh]">
         <section data-testid="session-complete" className="w-full max-w-md space-y-4 rounded-2xl bg-neutral-900 p-6 ring-1 ring-white/10">
           <h1 className="text-2xl font-bold">
-            {session.stats.reviewed === 0 ? 'Nothing to drill right now' : 'Session complete'}
+            {!hasMoves
+              ? 'This repertoire is empty'
+              : session.stats.reviewed > 0
+                ? 'Session complete'
+                : dueNow > 0
+                  ? 'Ready to drill'
+                  : 'Nothing to drill right now'}
           </h1>
           {session.stats.reviewed > 0 && (
             <dl className="grid grid-cols-2 gap-3 text-sm">
@@ -525,10 +739,35 @@ export function DrillArena({
             </dl>
           )}
           <p className="text-sm text-neutral-300">
-            {session.stats.reviewed === 0
-              ? 'No trainable positions are due in this repertoire.'
-              : 'Every weak position was cleared with cold first-try passes.'}
+            {!hasMoves
+              ? 'Open Sandbox Mode, play the moves of your line on the board, then press "Add line to repertoire".'
+              : dueNow > 0
+                ? `${dueNow} position${dueNow === 1 ? ' is' : 's are'} ready to drill.`
+                : session.stats.reviewed === 0
+                  ? 'No trainable positions are due in this repertoire. Click any move in the tree to look at it on the board.'
+                  : 'Every weak position was cleared with cold first-try passes.'}
           </p>
+          <div className="flex flex-wrap gap-2">
+            {dueNow > 0 && (
+              <button
+                type="button"
+                data-testid="start-due-drill-btn"
+                onClick={restartWithDue}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-sky-500"
+              >
+                Start drilling ({dueNow} due)
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="open-sandbox-btn"
+              onClick={onSandbox}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 px-3 py-1.5 text-sm font-medium text-amber-100 ring-1 ring-amber-400/50 hover:bg-amber-500/30"
+            >
+              <FlaskConical className="h-4 w-4" aria-hidden="true" />
+              {hasMoves ? 'Explore in Sandbox' : 'Open Sandbox'}
+            </button>
+          </div>
         </section>
       </div>
     );
@@ -546,10 +785,10 @@ export function DrillArena({
           aria-label="Board"
         >
           <ChessgroundBoard
-            fen={displayFen}
+            fen={boardFenShown}
             orientation={orientation}
             dests={dests}
-            lastMove={showingDiff || inSandbox ? undefined : session.lastMove}
+            lastMove={showingDiff || inSandbox || leadInShown ? undefined : session.lastMove}
             shapes={shapes}
             highlights={highlights}
             resetToken={inSandbox ? sandboxBounce : session.bounce}
@@ -599,9 +838,25 @@ export function DrillArena({
                 <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Engine Lines (MultiPV 3)</span>
               </button>
-              <span className="text-sm text-neutral-400" data-testid="progress">
-                {position} / {session.total}
-              </span>
+              <button
+                type="button"
+                data-testid="sound-toggle-btn"
+                aria-pressed={!muted}
+                aria-label={muted ? 'Turn sounds on' : 'Mute sounds'}
+                title={muted ? 'Sounds off' : 'Sounds on'}
+                onClick={() => {
+                  writeSoundMuted(!muted);
+                  setMuted(!muted);
+                }}
+                className="rounded-lg bg-white/5 p-1.5 text-neutral-300 ring-1 ring-white/10 hover:bg-white/10"
+              >
+                {muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+              </button>
+              {!sessionComplete && (
+                <span className="text-sm text-neutral-400" data-testid="progress">
+                  {position} / {session.total}
+                </span>
+              )}
             </div>
           </header>
 
@@ -625,11 +880,70 @@ export function DrillArena({
                 </span>
               )}
             </div>
-            {status.detail && <p className="mt-1 text-sm text-neutral-300">{status.detail}</p>}
+            {status.detail && (
+              <p className="mt-1 text-sm text-neutral-300">
+                {inSandbox && sandbox.origin === 'tree'
+                  ? 'Showing the position you picked in the tree. Play moves to explore; press Sandbox Mode again to return to the drill.'
+                  : status.detail}
+              </p>
+            )}
             {bookComment && (
               <p className="mt-2 rounded-lg bg-black/30 p-3 text-sm italic text-neutral-100" data-testid="book-comment">
                 {bookComment}
               </p>
+            )}
+            {inSandbox && (
+              <div className="mt-3 space-y-2" data-testid="sandbox-line">
+                <div className="flex flex-wrap items-center gap-1 font-mono text-xs text-neutral-200">
+                  {sandbox.moves.length === 0 ? (
+                    <span className="font-sans text-neutral-400">
+                      {onRepertoireEdit
+                        ? 'Play moves on the board. You can add the line to your repertoire.'
+                        : 'Play moves on the board.'}
+                    </span>
+                  ) : (
+                    pvToSan(sandbox.startFen, sandbox.moves).map((tok, i) => (
+                      <span key={`${i}-${tok}`} className={/\.$/.test(tok) ? 'text-neutral-500' : ''}>
+                        {tok}
+                      </span>
+                    ))
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="sandbox-undo-btn"
+                    disabled={sandbox.moves.length === 0}
+                    onClick={sandboxUndo}
+                    className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1 text-xs font-medium hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    Undo move
+                  </button>
+                  {addLinePreview && (
+                    <button
+                      type="button"
+                      data-testid="add-line-btn"
+                      disabled={addLinePreview.addedMoves === 0}
+                      onClick={handleAddLine}
+                      title={addLinePreview.error}
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:bg-white/10 disabled:text-neutral-300"
+                    >
+                      <ListPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                      {addLinePreview.error
+                        ? 'Start position not in repertoire'
+                        : addLinePreview.addedMoves === 0
+                          ? 'Line already in repertoire'
+                          : `Add line to repertoire (+${addLinePreview.addedMoves})`}
+                    </button>
+                  )}
+                </div>
+                {addLineNote && addLineNote.fen === sandbox.fen && sandbox.moves.length === 0 && (
+                  <p className="text-xs text-emerald-300" data-testid="add-line-note">
+                    {addLineNote.text}
+                  </p>
+                )}
+              </div>
             )}
           </div>
 
@@ -656,6 +970,13 @@ export function DrillArena({
             nextPrimary={!inSandbox && session.phase === 'resolved'}
             sandboxActive={inSandbox}
           />
+
+          <p className="hidden text-[11px] text-neutral-500 lg:block" data-testid="shortcut-help">
+            Keys: <kbd className="font-mono">Space</kbd> next · <kbd className="font-mono">H</kbd> hint ·{' '}
+            <kbd className="font-mono">W</kbd> why · <kbd className="font-mono">S</kbd> sandbox ·{' '}
+            <kbd className="font-mono">F</kbd> flip · <kbd className="font-mono">←</kbd> undo (sandbox) ·{' '}
+            <kbd className="font-mono">Esc</kbd> close
+          </p>
 
           {showEnginePanel && (
             <StockfishAnalysisPanel

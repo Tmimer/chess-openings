@@ -132,6 +132,7 @@ export function ChessgroundBoard({
       )}
       style={{ touchAction: 'none' }}
       data-testid="board-wrapper"
+      data-interactive={dests !== undefined ? 'true' : 'false'}
     >
       <div ref={hostRef} className="h-full w-full" data-testid="chessground-host" />
       <div className="pointer-events-none absolute inset-0 z-[3]" aria-hidden="true">

@@ -70,6 +70,28 @@ export function drillBoardFen(repertoire: Repertoire, fen: NormalizedFen | strin
   return `${fields.join(' ')} 0 ${fullmove}`;
 }
 
+/**
+ * The opponent move that leads into `fen` along the shortest path from the root, so the drill can show it
+ * animated before asking for the reply. `null` for the root, unreachable positions, or when the move into the
+ * position was the repertoire owner's own move (e.g. two owner positions in a row cannot happen in a
+ * well-formed tree, but imported DAGs may be odd).
+ */
+export function findLeadInMove(
+  repertoire: Repertoire,
+  fen: NormalizedFen,
+): { fromFen: NormalizedFen; uci: string } | null {
+  const dist = pliesFromRoot(repertoire);
+  let best: { fromFen: NormalizedFen; uci: string; d: number } | null = null;
+  for (const node of Object.values(repertoire.nodes)) {
+    if (node.turn === repertoire.color) continue;
+    const d = dist.get(node.fen);
+    if (d === undefined || (best && d >= best.d)) continue;
+    const edge = node.edges.find((e) => e.nextFen === fen);
+    if (edge) best = { fromFen: node.fen, uci: edge.uci, d };
+  }
+  return best ? { fromFen: best.fromFen, uci: best.uci } : null;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Constants                                                                  */
 /* -------------------------------------------------------------------------- */

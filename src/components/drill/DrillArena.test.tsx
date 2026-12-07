@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { compilePgnToRepertoire, normalizeFen } from '../../core/pgnCompiler';
 import type { MultiPvLine } from '../../core/stockfishDiffEngine';
 import type { MoveDiffResult } from '../../core/types';
-import { drillBoardFen } from '../../core/drillEngine';
+import { drillBoardFen, findLeadInMove } from '../../core/drillEngine';
 import { DrillArena } from './DrillArena';
 import { MoveDiffDrawer } from './MoveDiffDrawer';
 
@@ -88,7 +88,11 @@ describe('DrillArena & MoveDiffDrawer', () => {
 
     cleanup();
     render(<DrillArena repertoire={rep} nodes={[]} now={() => NOW} />);
-    expect(screen.getByTestId('session-complete').textContent).toContain('Nothing to drill right now');
+    // An empty custom queue over a repertoire with due cards offers to drill those instead.
+    expect(screen.getByTestId('session-complete').textContent).toContain('Ready to drill');
+    expect(screen.getByTestId('start-due-drill-btn').textContent).toContain('2 due');
+    fireEvent.click(screen.getByTestId('start-due-drill-btn'));
+    expect(screen.getByTestId('status-title').textContent).toBe('Your move');
   });
 
   it('says the user move is not a mistake when Stockfish rates it above the book move', () => {
@@ -184,5 +188,100 @@ describe('DrillArena & MoveDiffDrawer', () => {
     expect(resetBtn.hasAttribute('disabled')).toBe(false);
     fireEvent.click(resetBtn);
     expect(onBoardFenChange).toHaveBeenLastCalledWith(rep.rootFen);
+  });
+});
+
+describe('DrillArena tree preview, sandbox line editing and shortcuts', () => {
+  const lines: MultiPvLine[] = [
+    { rank: 1, evalCp: 30, pvUci: ['e2e4', 'c7c5', 'g1f3'], pvSan: ['e4', 'c5', 'Nf3'] },
+  ];
+
+  it('opens a tree-clicked position in Sandbox Mode and re-opens on each new token', () => {
+    const rep = makeRep();
+    const afterE4 = rep.nodes[rep.rootFen]!.edges[0]!.nextFen;
+    const afterE5 = rep.nodes[afterE4]!.edges[0]!.nextFen;
+    const onBoardFenChange = vi.fn();
+    const { rerender } = render(
+      <DrillArena repertoire={rep} now={() => NOW} leadInMs={0} onBoardFenChange={onBoardFenChange} />,
+    );
+    expect(screen.getByTestId('status-title').textContent).toBe('Your move');
+
+    rerender(
+      <DrillArena
+        repertoire={rep}
+        now={() => NOW}
+        leadInMs={0}
+        onBoardFenChange={onBoardFenChange}
+        previewRequest={{ fen: afterE5, token: 1 }}
+      />,
+    );
+    expect(screen.getByTestId('status-title').textContent).toBe('Sandbox mode');
+    expect(onBoardFenChange).toHaveBeenLastCalledWith(afterE5);
+
+    // Leaving Sandbox returns to the untouched drill position.
+    fireEvent.click(screen.getByRole('button', { name: 'Sandbox Mode' }));
+    expect(screen.getByTestId('status-title').textContent).toBe('Your move');
+    expect(onBoardFenChange).toHaveBeenLastCalledWith(rep.rootFen);
+
+    rerender(
+      <DrillArena
+        repertoire={rep}
+        now={() => NOW}
+        leadInMs={0}
+        onBoardFenChange={onBoardFenChange}
+        previewRequest={{ fen: afterE4, token: 2 }}
+      />,
+    );
+    expect(screen.getByTestId('status-title').textContent).toBe('Sandbox mode');
+    expect(onBoardFenChange).toHaveBeenLastCalledWith(afterE4);
+  });
+
+  it('adds a line played in Sandbox to an empty repertoire', async () => {
+    const rep = compilePgnToRepertoire('*', 'Blank', 'w', { id: 'blank', now: NOW });
+    const onRepertoireEdit = vi.fn();
+    render(
+      <DrillArena
+        repertoire={rep}
+        now={() => NOW}
+        leadInMs={0}
+        analyzeMultiPvFn={vi.fn().mockResolvedValue(lines)}
+        onRepertoireEdit={onRepertoireEdit}
+      />,
+    );
+    expect(screen.getByTestId('session-complete').textContent).toContain('This repertoire is empty');
+    fireEvent.click(screen.getByTestId('open-sandbox-btn'));
+    await waitFor(() => expect(screen.getByTestId('pv-move-1-2')).toBeDefined());
+
+    fireEvent.click(screen.getByTestId('pv-move-1-2')); // 1.e4 c5 2.Nf3
+    expect(screen.getByTestId('sandbox-line').textContent).toContain('Nf3');
+    fireEvent.click(screen.getByTestId('sandbox-undo-btn'));
+    expect(screen.getByTestId('sandbox-line').textContent).not.toContain('Nf3');
+
+    const addBtn = screen.getByTestId('add-line-btn');
+    expect(addBtn.textContent).toContain('+2');
+    fireEvent.click(addBtn);
+    expect(onRepertoireEdit).toHaveBeenCalledTimes(1);
+    const edited = onRepertoireEdit.mock.calls[0]![0] as typeof rep;
+    expect(edited.nodes[rep.rootFen]!.edges.map((e) => e.san)).toEqual(['e4']);
+    expect(edited.nodes[rep.rootFen]!.card).toBeDefined();
+    expect(screen.getByTestId('add-line-note').textContent).toContain('Added 2 moves');
+  });
+
+  it('supports keyboard shortcuts for Sandbox and Hint', () => {
+    const rep = makeRep();
+    render(<DrillArena repertoire={rep} now={() => NOW} leadInMs={0} />);
+    fireEvent.keyDown(window, { key: 'h' });
+    expect(screen.getByTestId('status-title').textContent).toContain('Not quite');
+    fireEvent.keyDown(window, { key: 's' });
+    expect(screen.getByTestId('status-title').textContent).toBe('Sandbox mode');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByTestId('status-title').textContent).toContain('Not quite');
+  });
+
+  it('finds the opponent lead-in move into a Black repertoire position', () => {
+    const rep = compilePgnToRepertoire('1. e4 e5 2. Nf3 Nc6 *', 'Black', 'b', { now: NOW });
+    const afterE4 = rep.nodes[rep.rootFen]!.edges[0]!.nextFen;
+    expect(findLeadInMove(rep, afterE4)).toEqual({ fromFen: rep.rootFen, uci: 'e2e4' });
+    expect(findLeadInMove(rep, rep.rootFen)).toBeNull();
   });
 });

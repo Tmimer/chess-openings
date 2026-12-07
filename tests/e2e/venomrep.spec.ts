@@ -279,6 +279,8 @@ async function playLegalNonHintMove(
   page: Page,
   hintOriginSquare: string | null,
 ): Promise<boolean> {
+  // Wait out the opponent's animated lead-in move: the board only accepts input once it has landed.
+  await expect(page.getByTestId('board-wrapper').first()).toHaveAttribute('data-interactive', 'true')
   const cgBoard = page.locator('cg-board').first()
   await cgBoard.scrollIntoViewIfNeeded()
   const wrapClass = (await page.locator('.cg-wrap').first().getAttribute('class')) ?? ''

@@ -7,6 +7,7 @@ import {
   Download,
   FileText,
   Flame,
+  FolderCog,
   GitBranch,
   Loader2,
   PanelRightClose,
@@ -23,11 +24,13 @@ import { DrillArena } from './components/drill';
 import { AutoBuilderModal } from './components/builder';
 import { PersonalBookStudio } from './components/personal';
 import { LichessTokenConfig } from './components/shared/LichessTokenConfig';
-import { VariationTree } from './components/tree';
+import { RepertoireManager } from './components/shared/RepertoireManager';
+import { createBlankRepertoire, renameRepertoire, VariationTree } from './components/tree';
 import { dueNodes } from './core/drillEngine';
 import { createStockfishCandidateEvaluator, getSharedPositionEvaluator } from './core/engineEvaluator';
 import { findSanPathToFen } from './core/lichessAutoBuilder';
 import type {
+  Color,
   FSRSCardState,
   NormalizedFen,
   PersonalBook,
@@ -36,6 +39,7 @@ import type {
 } from './core/types';
 import {
   db,
+  deleteRepertoire,
   ensureSeedRepertoiresLoaded,
   exportBackupJson,
   getAllPersonalBooks,
@@ -71,6 +75,9 @@ export default function App() {
   const [selectedTreeFen, setSelectedTreeFen] = useState<NormalizedFen | undefined>(undefined);
   const [customDrillNodes, setCustomDrillNodes] = useState<RepertoireNode[] | undefined>(undefined);
   const [drillSessionKey, setDrillSessionKey] = useState<number>(0);
+  /** Position clicked in the tree, shown on the board (each click gets a new token). */
+  const [treePreview, setTreePreview] = useState<{ fen: NormalizedFen; token: number } | null>(null);
+  const [managerOpen, setManagerOpen] = useState<boolean>(false);
 
   // Layout & navigation states
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('drill');
@@ -152,8 +159,61 @@ export default function App() {
     setActiveRepertoireId(nextId);
     setCustomDrillNodes(undefined);
     setSelectedTreeFen(undefined);
+    setTreePreview(null);
     setDrillSessionKey((k) => k + 1);
   }, []);
+
+  const handleTreeSelect = useCallback((fen: NormalizedFen) => {
+    setSelectedTreeFen(fen);
+    setTreePreview((prev) => ({ fen, token: (prev?.token ?? 0) + 1 }));
+  }, []);
+
+  /** Save an edit made on the board (Sandbox "Add line") without restarting the drill session. */
+  const handleRepertoireEdit = useCallback((updatedRep: Repertoire) => {
+    void saveRepertoire(updatedRep, db);
+    setRepertoires((prev) => prev.map((r) => (r.id === updatedRep.id ? updatedRep : r)));
+  }, []);
+
+  const handleCreateRepertoire = useCallback((name: string, color: Color) => {
+    const rep = createBlankRepertoire(name, color);
+    void saveRepertoire(rep, db);
+    setRepertoires((prev) => [...prev, rep]);
+    setActiveRepertoireId(rep.id);
+    setCustomDrillNodes(undefined);
+    setSelectedTreeFen(undefined);
+    setTreePreview(null);
+    setDrillSessionKey((k) => k + 1);
+    setManagerOpen(false);
+    setWorkspaceView('drill');
+    setMobileTab('drill');
+  }, []);
+
+  const handleRenameActive = useCallback(
+    (name: string) => {
+      const current = repertoires.find((r) => r.id === activeRepertoireId);
+      if (!current) return;
+      const renamed = renameRepertoire(current, name);
+      if (renamed === current) return;
+      void saveRepertoire(renamed, db);
+      setRepertoires((prev) => prev.map((r) => (r.id === renamed.id ? renamed : r)));
+    },
+    [repertoires, activeRepertoireId],
+  );
+
+  const handleDeleteActive = useCallback(async () => {
+    if (repertoires.length <= 1) return;
+    const doomedId = activeRepertoireId;
+    await deleteRepertoire(doomedId, db);
+    const remaining = repertoires.filter((r) => r.id !== doomedId);
+    setRepertoires(remaining);
+    const preferred = remaining.find((r) => r.id === DEFAULT_REPERTOIRE_ID) ?? remaining[0]!;
+    setActiveRepertoireId(preferred.id);
+    setCustomDrillNodes(undefined);
+    setSelectedTreeFen(undefined);
+    setTreePreview(null);
+    setDrillSessionKey((k) => k + 1);
+    setManagerOpen(false);
+  }, [repertoires, activeRepertoireId]);
 
   const handleCardUpdate = useCallback(
     (card: FSRSCardState) => {
@@ -206,12 +266,14 @@ export default function App() {
     });
     setActiveRepertoireId(builtRep.id);
     setCustomDrillNodes(undefined);
+    setTreePreview(null);
     setDrillSessionKey((k) => k + 1);
     setBuilderOpen(false);
   }, []);
 
   const handleDrillSubtree = useCallback((nodes: RepertoireNode[], startFen: NormalizedFen) => {
     setSelectedTreeFen(startFen);
+    setTreePreview(null);
     setCustomDrillNodes(nodes);
     setDrillSessionKey((k) => k + 1);
     setWorkspaceView('drill');
@@ -233,6 +295,7 @@ export default function App() {
       });
       setActiveRepertoireId(updatedRep.id);
       setSelectedTreeFen(focusFen);
+      setTreePreview(null);
       setCustomDrillNodes(drillNodes);
       setDrillSessionKey((k) => k + 1);
       setWorkspaceView('drill');
@@ -243,6 +306,7 @@ export default function App() {
 
   const handleResetDrillQueue = useCallback(() => {
     setCustomDrillNodes(undefined);
+    setTreePreview(null);
     setDrillSessionKey((k) => k + 1);
     setWorkspaceView('drill');
   }, []);
@@ -253,6 +317,7 @@ export default function App() {
       setRepertoires(updated);
       setCustomDrillNodes(undefined);
       setSelectedTreeFen(undefined);
+      setTreePreview(null);
       setDrillSessionKey((k) => k + 1);
       setBackupStatus('Reset starter seed repertoires to latest theory.');
     } catch (err) {
@@ -335,6 +400,7 @@ export default function App() {
         setRepertoires(restored);
         setActiveRepertoireId(restored[0]!.id);
         setCustomDrillNodes(undefined);
+        setTreePreview(null);
         setDrillSessionKey((k) => k + 1);
       }
       setBackupStatus(`Restored ${restored.length} repertoire(s) into IndexedDB.`);
@@ -385,6 +451,23 @@ export default function App() {
                   </option>
                 ))}
               </select>
+
+              <button
+                type="button"
+                data-testid="manage-repertoires-btn"
+                aria-label="Manage Repertoires"
+                aria-expanded={managerOpen}
+                title="New, rename, delete"
+                onClick={() => setManagerOpen((v) => !v)}
+                className={clsx(
+                  'inline-flex shrink-0 items-center rounded-lg p-1.5 ring-1 transition',
+                  managerOpen
+                    ? 'bg-violet-600/30 text-violet-100 ring-violet-400/50'
+                    : 'bg-white/5 text-neutral-300 ring-white/10 hover:bg-white/10 hover:text-white',
+                )}
+              >
+                <FolderCog className="h-4 w-4" aria-hidden="true" />
+              </button>
 
               <span
                 data-testid="due-cards-badge"
@@ -557,6 +640,17 @@ export default function App() {
         )}
       </header>
 
+      {managerOpen && (
+        <RepertoireManager
+          active={activeRepertoire}
+          repertoireCount={repertoires.length}
+          onCreate={handleCreateRepertoire}
+          onRename={handleRenameActive}
+          onDelete={() => void handleDeleteActive()}
+          onClose={() => setManagerOpen(false)}
+        />
+      )}
+
       {/* Server Config & JSON Backup Drawer / Panel */}
       {(settingsOpen || mobileTab === 'sync') && (
         <section
@@ -701,6 +795,8 @@ export default function App() {
                 nodes={customDrillNodes}
                 onCardUpdate={handleCardUpdate}
                 onBoardFenChange={setSelectedTreeFen}
+                previewRequest={treePreview}
+                onRepertoireEdit={handleRepertoireEdit}
               />
             </div>
 
@@ -716,7 +812,7 @@ export default function App() {
               <VariationTree
                 repertoire={activeRepertoire}
                 selectedFen={selectedTreeFen}
-                onSelectNode={(fen) => setSelectedTreeFen(fen)}
+                onSelectNode={handleTreeSelect}
                 onDrillSubtree={handleDrillSubtree}
                 onRepertoireChange={handleRepertoireChange}
               />
