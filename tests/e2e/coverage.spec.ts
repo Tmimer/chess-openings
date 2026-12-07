@@ -444,3 +444,26 @@ test.describe('Repertoire management', () => {
     await expect(selector.locator('option:checked')).toHaveText('Smith-Morra Gambit (White)')
   })
 })
+
+/* -------------------------------------------------------------------------- */
+/* Progress view                                                              */
+/* -------------------------------------------------------------------------- */
+
+test.describe('Progress view', () => {
+  test('opens from the workspace tab and shows the schedule for one or all repertoires', async ({ page }, testInfo) => {
+    await page.goto('/')
+    const tab =
+      testInfo.project.name === 'desktop-chromium'
+        ? page.getByTestId('progress-tab')
+        : page.getByTestId('mobile-progress-tab')
+    await tab.click()
+    const view = page.getByTestId('progress-view')
+    await expect(view).toBeVisible()
+    await expect(page.getByTestId('stat-due')).toContainText('of 40 positions')
+    await expect(page.getByTestId('forecast-day-0')).toHaveAttribute('aria-label', /Today: \d+ due/)
+    await page.getByTestId('progress-scope-all').click()
+    await expect(page.getByTestId('progress-repertoire-table')).toContainText('Sicilian Najdorf')
+    // No horizontal page scroll on any layout.
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  })
+})

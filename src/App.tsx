@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { clsx } from 'clsx';
 import {
+  BarChart3,
   CheckCircle2,
   CloudUpload,
   Database,
@@ -21,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { DrillArena } from './components/drill';
+import { ProgressView } from './components/progress';
 import { LichessTokenConfig } from './components/shared/LichessTokenConfig';
 import { RepertoireManager } from './components/shared/RepertoireManager';
 import { createBlankRepertoire, renameRepertoire, VariationTree } from './components/tree';
@@ -64,8 +66,8 @@ const builderCandidateEvaluator = createStockfishCandidateEvaluator(getSharedPos
 const API_URL_STORAGE_KEY = 'venomrep:apiBaseUrl';
 const DEFAULT_REPERTOIRE_ID = 'seed-smith-morra-gambit';
 
-type WorkspaceView = 'drill' | 'personal';
-type MobileTab = 'drill' | 'tree' | 'personal' | 'sync';
+type WorkspaceView = 'drill' | 'personal' | 'progress';
+type MobileTab = 'drill' | 'tree' | 'personal' | 'progress' | 'sync';
 type SyncState = 'idle' | 'syncing' | 'synced' | 'error';
 
 function readStoredApiUrl(): string {
@@ -283,6 +285,38 @@ export default function App() {
     setDrillSessionKey((k) => k + 1);
     setBuilderOpenRaw(false);
   }, []);
+
+  /** Drill one position from the Progress view (switching repertoire if needed). */
+  const handleDrillPosition = useCallback(
+    (repertoireId: string, fen: NormalizedFen) => {
+      const node = repertoires.find((r) => r.id === repertoireId)?.nodes[fen];
+      if (!node) return;
+      setActiveRepertoireId(repertoireId);
+      setSelectedTreeFen(fen);
+      setTreePreview(null);
+      setCustomDrillNodes([node]);
+      setDrillSessionKey((k) => k + 1);
+      setWorkspaceView('drill');
+      setMobileTab('drill');
+    },
+    [repertoires],
+  );
+
+  /** Show a position from the Progress view on the board (Sandbox preview). */
+  const handleShowPosition = useCallback(
+    (repertoireId: string, fen: NormalizedFen) => {
+      if (repertoireId !== activeRepertoireId) {
+        setActiveRepertoireId(repertoireId);
+        setCustomDrillNodes(undefined);
+        setDrillSessionKey((k) => k + 1);
+      }
+      setSelectedTreeFen(fen);
+      setTreePreview((prev) => ({ fen, token: (prev?.token ?? 0) + 1 }));
+      setWorkspaceView('drill');
+      setMobileTab('drill');
+    },
+    [activeRepertoireId],
+  );
 
   const handleDrillSubtree = useCallback((nodes: RepertoireNode[], startFen: NormalizedFen) => {
     setSelectedTreeFen(startFen);
@@ -511,7 +545,7 @@ export default function App() {
                 aria-selected={workspaceView === 'drill'}
                 onClick={() => {
                   setWorkspaceView('drill');
-                  if (mobileTab === 'personal') setMobileTab('drill');
+                  if (mobileTab === 'personal' || mobileTab === 'progress') setMobileTab('drill');
                 }}
                 className={clsx(
                   'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition',
@@ -542,6 +576,26 @@ export default function App() {
               >
                 <Flame className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
                 <span>My Games &amp; Leaks</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                data-testid="progress-tab"
+                aria-selected={workspaceView === 'progress'}
+                onClick={() => {
+                  setWorkspaceView('progress');
+                  setMobileTab('progress');
+                }}
+                className={clsx(
+                  'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition',
+                  workspaceView === 'progress'
+                    ? 'bg-white/10 text-white'
+                    : 'text-neutral-400 hover:text-neutral-200',
+                )}
+              >
+                <BarChart3 className="h-3.5 w-3.5 text-violet-300" aria-hidden="true" />
+                <span>Progress</span>
               </button>
             </div>
 
@@ -785,7 +839,16 @@ export default function App() {
 
       {/* Main Split-Pane Workspace (Desktop: DrillArena | VariationTree or PersonalBookStudio, Mobile: Tabbed) */}
       <main className="mx-auto flex max-w-[1600px] flex-col gap-4 pb-32 lg:flex-row lg:items-start lg:gap-4 lg:px-5 lg:py-4 lg:pb-8">
-        {workspaceView === 'personal' || mobileTab === 'personal' ? (
+        {workspaceView === 'progress' || mobileTab === 'progress' ? (
+          <div className="min-w-0 flex-1 pt-3 lg:pt-0">
+            <ProgressView
+              repertoires={repertoires}
+              activeRepertoireId={activeRepertoire.id}
+              onDrillPosition={handleDrillPosition}
+              onShowPosition={handleShowPosition}
+            />
+          </div>
+        ) : workspaceView === 'personal' || mobileTab === 'personal' ? (
           <div className="min-w-0 flex-1">
             <Suspense
               fallback={
@@ -846,12 +909,12 @@ export default function App() {
         )}
       </main>
 
-      {/* Mobile Bottom Tab Navigation (Drill | Tree | My Games | Builder | Sync) */}
+      {/* Mobile Bottom Tab Navigation (Drill | Tree | Leaks | Progress | Builder | Sync) */}
       <nav
         role="tablist"
         aria-label="Mobile workspace navigation"
         data-testid="mobile-tab-bar"
-        className="fixed inset-x-0 bottom-0 z-30 grid h-14 grid-cols-5 border-t border-white/10 bg-neutral-950/95 px-2 backdrop-blur lg:hidden"
+        className="fixed inset-x-0 bottom-0 z-30 grid h-14 grid-cols-6 border-t border-white/10 bg-neutral-950/95 px-2 backdrop-blur lg:hidden"
       >
         <button
           type="button"
@@ -913,6 +976,27 @@ export default function App() {
         >
           <Flame className="h-4 w-4" aria-hidden="true" />
           <span>Leaks</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          data-testid="mobile-progress-tab"
+          aria-label="Progress"
+          aria-selected={workspaceView === 'progress' || mobileTab === 'progress'}
+          onClick={() => {
+            setWorkspaceView('progress');
+            setMobileTab('progress');
+          }}
+          className={clsx(
+            'flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition',
+            workspaceView === 'progress' || mobileTab === 'progress'
+              ? 'text-violet-300'
+              : 'text-neutral-400 hover:text-neutral-200',
+          )}
+        >
+          <BarChart3 className="h-4 w-4" aria-hidden="true" />
+          <span>Progress</span>
         </button>
 
         <button
