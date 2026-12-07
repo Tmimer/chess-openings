@@ -396,7 +396,7 @@ test.describe('PersonalBookStudio color safety', () => {
 /* -------------------------------------------------------------------------- */
 
 test.describe('Repertoire management', () => {
-  test.beforeEach(({}, testInfo) => desktopOnly(testInfo))
+  test.beforeEach(async ({ page: _page }, testInfo) => desktopOnly(testInfo))
 
   test('create a blank repertoire, add a Sandbox line, drill it, preview from the tree, rename and delete', async ({
     page,

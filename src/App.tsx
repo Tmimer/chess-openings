@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { clsx } from 'clsx';
 import {
   CheckCircle2,
@@ -21,8 +21,6 @@ import {
   X,
 } from 'lucide-react';
 import { DrillArena } from './components/drill';
-import { AutoBuilderModal } from './components/builder';
-import { PersonalBookStudio } from './components/personal';
 import { LichessTokenConfig } from './components/shared/LichessTokenConfig';
 import { RepertoireManager } from './components/shared/RepertoireManager';
 import { createBlankRepertoire, renameRepertoire, VariationTree } from './components/tree';
@@ -50,6 +48,15 @@ import {
   syncWithServer,
 } from './db';
 import { createSeedRepertoires } from './seeds';
+
+// The builder and the personal-games studio are large and only needed on demand: load them lazily so the
+// first paint (board + drill) downloads much less, which matters most on mobile.
+const AutoBuilderModal = lazy(() =>
+  import('./components/builder').then((m) => ({ default: m.AutoBuilderModal })),
+);
+const PersonalBookStudio = lazy(() =>
+  import('./components/personal').then((m) => ({ default: m.PersonalBookStudio })),
+);
 
 /** Real Stockfish soundness gate + MultiPV for Auto-Builder candidates (lazy: no worker until first use). */
 const builderCandidateEvaluator = createStockfishCandidateEvaluator(getSharedPositionEvaluator());
@@ -83,7 +90,13 @@ export default function App() {
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('drill');
   const [treeSidebarOpen, setTreeSidebarOpen] = useState<boolean>(true);
   const [mobileTab, setMobileTab] = useState<MobileTab>('drill');
-  const [builderOpen, setBuilderOpen] = useState<boolean>(false);
+  const [builderOpen, setBuilderOpenRaw] = useState<boolean>(false);
+  // Mount the (lazy) builder on first open and keep it mounted so its state survives close/reopen.
+  const [builderMounted, setBuilderMounted] = useState<boolean>(false);
+  const setBuilderOpen = useCallback((open: boolean) => {
+    if (open) setBuilderMounted(true);
+    setBuilderOpenRaw(open);
+  }, []);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
 
   // Sync & backup states
@@ -268,7 +281,7 @@ export default function App() {
     setCustomDrillNodes(undefined);
     setTreePreview(null);
     setDrillSessionKey((k) => k + 1);
-    setBuilderOpen(false);
+    setBuilderOpenRaw(false);
   }, []);
 
   const handleDrillSubtree = useCallback((nodes: RepertoireNode[], startFen: NormalizedFen) => {
@@ -774,11 +787,23 @@ export default function App() {
       <main className="mx-auto flex max-w-[1600px] flex-col gap-4 pb-32 lg:flex-row lg:items-start lg:gap-4 lg:px-5 lg:py-4 lg:pb-8">
         {workspaceView === 'personal' || mobileTab === 'personal' ? (
           <div className="min-w-0 flex-1">
-            <PersonalBookStudio
-              activeRepertoire={activeRepertoire}
-              repertoires={repertoires}
-              onInjectAndDrill={handleInjectAndDrill}
-            />
+            <Suspense
+              fallback={
+                <div
+                  role="status"
+                  className="flex items-center justify-center gap-2 rounded-2xl bg-neutral-900 p-10 text-sm text-neutral-300 ring-1 ring-white/10"
+                >
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  Loading My Games &amp; Leaks…
+                </div>
+              }
+            >
+              <PersonalBookStudio
+                activeRepertoire={activeRepertoire}
+                repertoires={repertoires}
+                onInjectAndDrill={handleInjectAndDrill}
+              />
+            </Suspense>
           </div>
         ) : (
           <>
@@ -922,17 +947,33 @@ export default function App() {
         </button>
       </nav>
 
-      {/* Lichess Opening Auto-Builder Modal */}
-      <AutoBuilderModal
-        open={builderOpen}
-        onClose={() => setBuilderOpen(false)}
-        onComplete={handleBuilderComplete}
-        existingRepertoire={activeRepertoire}
-        currentBoardFen={currentBoardFen}
-        currentBoardSanPath={currentBoardSanPath}
-        personalBooks={personalBooksByColor}
-        evaluateMoveDropCp={builderCandidateEvaluator}
-      />
+      {/* Lichess Opening Auto-Builder Modal (lazy-loaded on first open) */}
+      {builderMounted && (
+        <Suspense
+          fallback={
+            builderOpen ? (
+              <div
+                role="status"
+                className="fixed inset-0 z-50 flex items-center justify-center gap-2 bg-black/60 text-sm text-neutral-200"
+              >
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                Loading Venom Builder…
+              </div>
+            ) : null
+          }
+        >
+          <AutoBuilderModal
+            open={builderOpen}
+            onClose={() => setBuilderOpen(false)}
+            onComplete={handleBuilderComplete}
+            existingRepertoire={activeRepertoire}
+            currentBoardFen={currentBoardFen}
+            currentBoardSanPath={currentBoardSanPath}
+            personalBooks={personalBooksByColor}
+            evaluateMoveDropCp={builderCandidateEvaluator}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

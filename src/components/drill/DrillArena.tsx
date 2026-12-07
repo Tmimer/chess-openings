@@ -985,7 +985,7 @@ export function DrillArena({
               error={multiPvResult.fen === normalizedDisplayFen ? multiPvResult.error : null}
               lines={activeMultiPvLines}
               inSandbox={inSandbox}
-              canResetToDrill={inSandbox && normalizeFen(sandboxFen) !== normalizeFen(session.boardFen)}
+              canResetToDrill={inSandbox && normalizeFen(sandbox.fen) !== normalizeFen(session.boardFen)}
               onPlayMove={handlePlayPvSequence}
               onResetToDrill={handleResetToDrillPosition}
             />
