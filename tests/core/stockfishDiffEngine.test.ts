@@ -1,6 +1,8 @@
 /// <reference types="node" />
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import vm from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import {
   StockfishUciBridge,
@@ -10,10 +12,7 @@ import {
   diffMoves,
 } from '../../src/core/stockfishDiffEngine';
 import type { UciMessageListener, UciWorkerLike } from '../../src/core/stockfishDiffEngine';
-import {
-  createStockfishWorkerEngine,
-  createWasmLowLevelEngine,
-} from '../../src/workers/stockfish.worker';
+import { selectStockfishEngineConfig } from '../../src/workers/stockfish.worker';
 
 /** Helper to create a controllable mocked UCI worker for deterministic unit tests. */
 function createMockUciWorker(
@@ -172,27 +171,86 @@ describe('StockfishUciBridge — MultiPV 3, cancellation (stop), and WASM fallba
     bridge.terminate();
   });
 
-  it('executes genuine Stockfish WASM from public/stockfish/ with MultiPV 3', async () => {
-    const wasmJsPath = resolve(process.cwd(), 'public/stockfish/stockfish.wasm.js');
-    const wasmBinPath = resolve(process.cwd(), 'public/stockfish/stockfish.wasm');
-    const wasmJsSource = readFileSync(wasmJsPath, 'utf8');
-    const wasmNodeBuf = readFileSync(wasmBinPath);
-    const wasmArrayBuf = wasmNodeBuf.buffer.slice(
-      wasmNodeBuf.byteOffset,
-      wasmNodeBuf.byteOffset + wasmNodeBuf.byteLength,
+  it('selects multi-threaded NNUE on desktop when cross-origin isolated, and single-threaded on mobile or non-isolated hosts', () => {
+    const desktop = selectStockfishEngineConfig(
+      {
+        wasmSupported: true,
+        crossOriginIsolated: true,
+        hasSharedArrayBuffer: true,
+        hardwareConcurrency: 8,
+        isMobile: false,
+      },
+      '/venomrep/stockfish',
     );
+    expect(desktop.flavor).toBe('lite-multi');
+    expect(desktop.scriptUrl).toBe('/venomrep/stockfish/stockfish-19-lite.js');
+    expect(desktop.threads).toBe(4);
 
-    const wasmLowLevel = createWasmLowLevelEngine(wasmJsSource, wasmArrayBuf, 'public/stockfish/');
+    const mobile = selectStockfishEngineConfig({
+      wasmSupported: true,
+      crossOriginIsolated: true,
+      hasSharedArrayBuffer: true,
+      hardwareConcurrency: 8,
+      isMobile: true,
+    });
+    expect(mobile.flavor).toBe('lite-single');
+    expect(mobile.scriptUrl).toMatch(/\/stockfish-19-lite-single\.js$/);
+    expect(mobile.threads).toBe(1);
+
+    const githubPages = selectStockfishEngineConfig({
+      wasmSupported: true,
+      crossOriginIsolated: false,
+      hasSharedArrayBuffer: false,
+      hardwareConcurrency: 8,
+      isMobile: false,
+    });
+    expect(githubPages.flavor).toBe('lite-single');
+    expect(githubPages.threads).toBe(1);
+  });
+
+  it('sends setoption name Threads when initialized with threads > 1', async () => {
+    const { worker, receivedCommands } = createMockUciWorker((_pos, _go, emit) => {
+      emit('info depth 6 multipv 1 score cp 20 pv e2e4');
+      emit('bestmove e2e4');
+    });
+    const bridge = new StockfishUciBridge(worker, 3, 4);
+    await bridge.evaluatePosition('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1', {
+      depth: 6,
+    });
+    expect(receivedCommands).toContain('setoption name Threads value 4');
+    expect(receivedCommands).toContain('setoption name MultiPV value 3');
+  });
+
+  it('executes genuine Stockfish 19 Lite NNUE WASM from public/stockfish/ with MultiPV 3', async () => {
+    const scriptPath = resolve(process.cwd(), 'public/stockfish/stockfish-19-lite-single.js');
+    const source = readFileSync(scriptPath, 'utf8');
+    const cjsRequire = createRequire(scriptPath);
+    const mod: {
+      exports: () => {
+        processCommand(cmd: string): void;
+        listener?: (line: string) => void;
+        terminate?: () => void;
+      };
+    } = { exports: () => { throw new Error('uninitialized'); } };
+
+    vm.runInThisContext(
+      `(function(exports, require, module, __filename, __dirname){${source}\n})`,
+      { filename: scriptPath },
+    )(mod.exports, cjsRequire, mod, scriptPath, dirname(scriptPath));
+
+    const sf = mod.exports();
     const listeners = new Set<UciMessageListener>();
-    const controller = createStockfishWorkerEngine((line) => {
+    const idLines: string[] = [];
+    sf.listener = (line: string) => {
+      if (line.startsWith('id name ')) idLines.push(line);
       for (const l of [...listeners]) {
         l({ data: line });
       }
-    }, wasmLowLevel);
+    };
 
     const realWasmWorker: UciWorkerLike = {
       postMessage(cmd) {
-        controller.handleCommand(cmd);
+        sf.processCommand(cmd);
       },
       addEventListener(_type, listener) {
         listeners.add(listener);
@@ -201,7 +259,12 @@ describe('StockfishUciBridge — MultiPV 3, cancellation (stop), and WASM fallba
         listeners.delete(listener);
       },
       terminate() {
-        controller.terminate();
+        try {
+          sf.processCommand('quit');
+        } catch {
+          // Ignore quit teardown
+        }
+        sf.terminate?.();
       },
     };
 
@@ -211,6 +274,7 @@ describe('StockfishUciBridge — MultiPV 3, cancellation (stop), and WASM fallba
       { depth: 6 },
     );
 
+    expect(idLines.some((l) => l.includes('Stockfish 19'))).toBe(true);
     expect(res.bestMoveUci).toMatch(/^[a-h][1-8][a-h][1-8]/);
     expect(res.lines).toHaveLength(3);
     expect(res.lines.map((l) => l.multipv)).toEqual([1, 2, 3]);

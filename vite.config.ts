@@ -7,11 +7,23 @@ import { serviceWorkerPlugin } from './pwa/serviceWorkerPlugin.ts'
 export default defineConfig({
   plugins: [react(), tailwindcss(), serviceWorkerPlugin()],
   server: {
+    headers: {
+      // Enable SharedArrayBuffer for multi-threaded Stockfish 19 NNUE on desktop while still
+      // permitting cross-origin API fetches (Lichess Explorer, Chess.com).
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'credentialless',
+    },
     proxy: {
       '/api': {
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
       },
+    },
+  },
+  preview: {
+    headers: {
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'credentialless',
     },
   },
   test: {

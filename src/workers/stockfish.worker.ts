@@ -231,9 +231,9 @@ export function createStockfishWorkerEngine(
       if (!cmd) return;
 
       if (cmd === 'uci') {
-        emit('id name Stockfish WASM 16.1');
-        emit('id author T. Romstad, M. Costalba, J. Kiiski, G. Linscott');
-        emit('option name MultiPV type spin default 1 min 1 max 500');
+        emit('id name Stockfish 19 Lite WASM (Fallback)');
+        emit('id author the Stockfish developers');
+        emit('option name MultiPV type spin default 1 min 1 max 256');
         emit('uciok');
         return;
       }
@@ -289,162 +289,113 @@ export function createStockfishWorkerEngine(
 }
 
 /**
- * Instantiate a `LowLevelUciEngine` from Stockfish Emscripten JS source (`stockfish.wasm.js`
- * or `stockfish.js`) and an optional preloaded `stockfish.wasm` binary buffer.
- */
-export function createWasmLowLevelEngine(
-  wasmJsSource: string,
-  wasmBinary?: ArrayBuffer,
-  basePath = `${STOCKFISH_ASSET_BASE}/`,
-): LowLevelUciEngine {
-  const listeners = new Set<(line: string) => void>();
-  const normalizedBase = basePath.endsWith('/') ? basePath : `${basePath}/`;
-
-  const emitLine = (raw: unknown) => {
-    const text = typeof raw === 'string' ? raw : String(raw ?? '');
-    for (const line of text.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      for (const listener of [...listeners]) {
-        listener(trimmed);
-      }
-    }
-  };
-
-  const moduleSeed: {
-    wasmBinary?: ArrayBuffer;
-    locateFile: (file: string) => string;
-    print: (line: string) => void;
-    sendUciCommand?: (cmd: string) => void;
-  } = {
-    wasmBinary,
-    locateFile: (file: string) => `${normalizedBase}${file}`,
-    print: (line: string) => emitLine(line),
-  };
-
-  const runner = new Function(
-    'Module',
-    'postMessage',
-    'close',
-    'process',
-    `${wasmJsSource}\nreturn Module;`,
-  ) as (
-    mod: typeof moduleSeed,
-    postMsg: (line: string) => void,
-    closeFn: () => void,
-    proc: undefined,
-  ) => typeof moduleSeed;
-
-  const initializedModule = runner(
-    moduleSeed,
-    (line: string) => emitLine(line),
-    () => {
-      listeners.clear();
-    },
-    undefined,
-  );
-
-  return {
-    postMessage(command: string) {
-      initializedModule.sendUciCommand?.(command);
-    },
-    addMessageListener(listener: (line: string) => void) {
-      listeners.add(listener);
-    },
-    terminate() {
-      try {
-        initializedModule.sendUciCommand?.('quit');
-      } catch {
-        // Ignore quit errors on teardown
-      }
-      listeners.clear();
-    },
-  };
-}
-
-/**
  * `public/stockfish/` under the app's base path, so the engine also loads when the app is served
  * from a subpath (e.g. GitHub Pages at `/<repo>/`).
  */
 export const STOCKFISH_ASSET_BASE = `${(import.meta.env?.BASE_URL ?? '/').replace(/\/+$/, '')}/stockfish`;
 
-/**
- * Load the real single-threaded Stockfish WASM (or ASM.js fallback) from `public/stockfish/`
- * inside a browser Web Worker.
- */
-export async function loadBrowserStockfishWasmEngine(
-  baseUrl = STOCKFISH_ASSET_BASE,
-): Promise<LowLevelUciEngine> {
-  const cleanBase = baseUrl.replace(/\/+$/, '');
+export type StockfishFlavor = 'lite-multi' | 'lite-single';
+
+export interface StockfishRuntimeCapabilities {
+  crossOriginIsolated: boolean;
+  hasSharedArrayBuffer: boolean;
+  hardwareConcurrency: number;
+  isMobile: boolean;
+  wasmSupported: boolean;
+}
+
+export interface StockfishEngineSelection {
+  flavor: StockfishFlavor;
+  scriptUrl: string;
+  threads: number;
+}
+
+/** Detect browser runtime capabilities for choosing multi-threaded vs single-threaded NNUE WASM. */
+export function detectStockfishCapabilities(): StockfishRuntimeCapabilities {
   const wasmSupported =
     typeof WebAssembly === 'object' &&
     typeof WebAssembly.validate === 'function' &&
     WebAssembly.validate(Uint8Array.of(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00));
 
-  if (wasmSupported) {
-    const [jsRes, wasmRes] = await Promise.all([
-      fetch(`${cleanBase}/stockfish.wasm.js`, { credentials: 'same-origin' }),
-      fetch(`${cleanBase}/stockfish.wasm`, { credentials: 'same-origin' }),
-    ]);
-    if (!jsRes.ok || !wasmRes.ok) {
-      throw new Error(
-        `Failed to fetch Stockfish WASM assets (${jsRes.status}/${wasmRes.status})`,
-      );
-    }
-    const [jsSource, wasmBuffer] = await Promise.all([
-      jsRes.text(),
-      wasmRes.arrayBuffer(),
-    ]);
-    return createWasmLowLevelEngine(jsSource, wasmBuffer, `${cleanBase}/`);
-  }
+  const crossOriginIsolated =
+    typeof globalThis !== 'undefined' && Boolean((globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated);
 
-  const asmRes = await fetch(`${cleanBase}/stockfish.js`, { credentials: 'same-origin' });
-  if (!asmRes.ok) {
-    throw new Error(`Failed to fetch Stockfish ASM.js asset (${asmRes.status})`);
-  }
-  const asmSource = await asmRes.text();
-  return createWasmLowLevelEngine(asmSource, undefined, `${cleanBase}/`);
+  const hasSharedArrayBuffer = typeof SharedArrayBuffer !== 'undefined';
+
+  const nav = typeof navigator !== 'undefined' ? navigator : undefined;
+  const hardwareConcurrency = nav?.hardwareConcurrency ?? 1;
+  const ua = nav?.userAgent ?? '';
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+
+  return {
+    crossOriginIsolated,
+    hasSharedArrayBuffer,
+    hardwareConcurrency,
+    isMobile,
+    wasmSupported,
+  };
 }
 
-// Bind to Web Worker global scope when executed inside a Worker thread.
-const isDedicatedWorkerScope =
-  typeof globalThis !== 'undefined' &&
-  typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope !== 'undefined';
-
-if (isDedicatedWorkerScope) {
-  const workerGlobal = globalThis as unknown as {
-    postMessage: (data: string) => void;
-    addEventListener: (type: 'message', listener: (event: MessageEvent<string>) => void) => void;
+/**
+ * Pick Stockfish 19 Lite multi-threaded NNUE on desktop when cross-origin isolation is active,
+ * falling back to Stockfish 19 Lite single-threaded NNUE on mobile or non-isolated hosts
+ * (such as GitHub Pages).
+ */
+export function selectStockfishEngineConfig(
+  overrides?: Partial<StockfishRuntimeCapabilities>,
+  baseUrl = STOCKFISH_ASSET_BASE,
+): StockfishEngineSelection {
+  const caps: StockfishRuntimeCapabilities = {
+    ...detectStockfishCapabilities(),
+    ...overrides,
   };
+  const cleanBase = baseUrl.replace(/\/+$/, '');
 
-  let activeController: StockfishWorkerController | null = null;
-  const pendingCommands: string[] = [];
+  const canUseMultiThread =
+    caps.wasmSupported &&
+    caps.crossOriginIsolated &&
+    caps.hasSharedArrayBuffer &&
+    !caps.isMobile &&
+    caps.hardwareConcurrency >= 2;
 
-  workerGlobal.addEventListener('message', (event: MessageEvent<string>) => {
-    const cmd = typeof event.data === 'string' ? event.data : String(event.data ?? '');
-    if (activeController) {
-      activeController.handleCommand(cmd);
-    } else {
-      pendingCommands.push(cmd);
-    }
-  });
+  if (canUseMultiThread) {
+    const threads = Math.min(4, Math.max(2, Math.floor(caps.hardwareConcurrency / 2)));
+    return {
+      flavor: 'lite-multi',
+      scriptUrl: `${cleanBase}/stockfish-19-lite.js`,
+      threads,
+    };
+  }
 
-  void loadBrowserStockfishWasmEngine(STOCKFISH_ASSET_BASE)
-    .then((wasmEngine) => {
-      activeController = createStockfishWorkerEngine((line) => {
-        workerGlobal.postMessage(line);
-      }, wasmEngine);
-    })
-    .catch(() => {
-      activeController = createStockfishWorkerEngine((line) => {
-        workerGlobal.postMessage(line);
-      }, null);
-    })
-    .finally(() => {
-      if (activeController) {
-        for (const cmd of pendingCommands.splice(0, pendingCommands.length)) {
-          activeController.handleCommand(cmd);
-        }
-      }
-    });
+  return {
+    flavor: 'lite-single',
+    scriptUrl: `${cleanBase}/stockfish-19-lite-single.js`,
+    threads: 1,
+  };
+}
+
+/**
+ * Spawn a classic Web Worker running the selected Stockfish 19 Lite NNUE WASM build.
+ * Classic workers are required so Emscripten pthreads can spawn helper workers from the same script URL.
+ */
+export function createBrowserStockfishWorker(baseUrl = STOCKFISH_ASSET_BASE): {
+  worker: Worker;
+  flavor: StockfishFlavor;
+  threads: number;
+} {
+  const selection = selectStockfishEngineConfig(undefined, baseUrl);
+  try {
+    return {
+      worker: new Worker(selection.scriptUrl),
+      flavor: selection.flavor,
+      threads: selection.threads,
+    };
+  } catch {
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    return {
+      worker: new Worker(`${cleanBase}/stockfish-19-lite-single.js`),
+      flavor: 'lite-single',
+      threads: 1,
+    };
+  }
 }

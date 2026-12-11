@@ -11,7 +11,10 @@
  */
 import { Chess, SQUARES } from 'chess.js';
 import type { Color, Move, PieceSymbol, Square } from 'chess.js';
-import { createStockfishWorkerEngine } from '../workers/stockfish.worker';
+import {
+  createBrowserStockfishWorker,
+  createStockfishWorkerEngine,
+} from '../workers/stockfish.worker';
 import type { MoveDiffResult, NormalizedFen } from './types';
 
 /* -------------------------------------------------------------------------- */
@@ -125,6 +128,7 @@ interface ActiveEvaluation {
 export class StockfishUciBridge {
   private readonly worker: UciWorkerLike;
   private readonly multiPv: number;
+  private readonly threads: number;
   private readonly sentCommands: string[] = [];
   private readonly boundOnMessage: UciMessageListener;
 
@@ -136,8 +140,15 @@ export class StockfishUciBridge {
   private activeEval: ActiveEvaluation | null = null;
   private pendingNextEval: (() => void) | null = null;
 
-  constructor(worker?: UciWorkerLike, multiPv = 3) {
-    this.worker = worker ?? createDefaultWorkerWithFallback();
+  constructor(worker?: UciWorkerLike, multiPv = 3, threads?: number) {
+    if (worker) {
+      this.worker = worker;
+      this.threads = Math.max(1, threads ?? 1);
+    } else {
+      const created = createDefaultWorkerWithFallback();
+      this.worker = created.worker;
+      this.threads = Math.max(1, threads ?? created.threads);
+    }
     this.multiPv = multiPv;
     this.boundOnMessage = (event: UciMessageEvent) => {
       const raw = typeof event?.data === 'string' ? event.data : String(event?.data ?? '');
@@ -168,10 +179,10 @@ export class StockfishUciBridge {
     this.initPromise = new Promise<void>((resolve) => {
       this.initResolvers.push(resolve);
       this.send('uci');
+      if (this.threads > 1) {
+        this.send(`setoption name Threads value ${this.threads}`);
+      }
       this.send(`setoption name MultiPV value ${this.multiPv}`);
-      // Stockfish 10 defaults to Contempt 24, which biases scores toward the side to move at the
-      // root. Analysis compares positions with different sides to move, so it must be neutral.
-      this.send('setoption name Contempt value 0');
       this.send('isready');
       // Resolve on next microtask if a lightweight mock worker doesn't explicitly emit readyok
       if (!this.initialized) {
@@ -374,7 +385,7 @@ export function parseUciInfoLine(line: string): UciPvLine | null {
   return mate !== undefined ? { multipv, depth, scoreCp, mate, pv } : { multipv, depth, scoreCp, pv };
 }
 
-function createDefaultWorkerWithFallback(): UciWorkerLike {
+function createDefaultWorkerWithFallback(): { worker: UciWorkerLike; threads: number } {
   // In unit test environments (Vitest/jsdom) or when WASM is not loaded, use the in-process fallback worker.
   const maybeProcess = (globalThis as { process?: { env?: Record<string, string | undefined> } })
     .process;
@@ -382,14 +393,13 @@ function createDefaultWorkerWithFallback(): UciWorkerLike {
     import.meta.env?.MODE === 'test' ||
     Boolean(maybeProcess?.env?.['VITEST'] || maybeProcess?.env?.['NODE_ENV'] === 'test');
   if (isTestEnv || typeof Worker === 'undefined') {
-    return createFallbackUciWorker();
+    return { worker: createFallbackUciWorker(), threads: 1 };
   }
   try {
-    return new Worker(new URL('../workers/stockfish.worker.ts', import.meta.url), {
-      type: 'module',
-    });
+    const { worker, threads } = createBrowserStockfishWorker();
+    return { worker, threads };
   } catch {
-    return createFallbackUciWorker();
+    return { worker: createFallbackUciWorker(), threads: 1 };
   }
 }
 
