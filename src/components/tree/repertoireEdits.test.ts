@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { compilePgnToRepertoire } from '../../core/pgnCompiler';
-import { toNormalizedFen } from '../../core/types';
+import { deletedEdgeKey, toNormalizedFen } from '../../core/types';
 import type { NormalizedFen } from '../../core/types';
 import {
   addLineToRepertoire,
@@ -117,6 +117,23 @@ describe('deleteEdge', () => {
     const { repertoire: next } = deleteEdge(rep, START, 'e2e4');
     expect(next.nodes[START]!.card).toBeUndefined();
     expect(Object.keys(next.nodes) as NormalizedFen[]).toEqual([START]);
+  });
+
+  it('records the deleted move and the moves after it, so sync does not bring them back', () => {
+    const rep = compilePgnToRepertoire('1. e4 c5 2. Nf3 (2. c3 d5) *', 'W', 'w', { now: NOW });
+    const afterC5 = rep.nodes[AFTER_E4]!.edges[0]!.nextFen;
+    const afterC3 = rep.nodes[afterC5]!.edges.find((e) => e.uci === 'c2c3')!.nextFen;
+    const before = Date.now();
+    const { repertoire: next } = deleteEdge(rep, afterC5, 'c2c3');
+    expect(Object.keys(next.deletedEdges ?? {}).sort()).toEqual(
+      [deletedEdgeKey(afterC5, 'c2c3'), deletedEdgeKey(afterC3, 'd7d5')].sort(),
+    );
+    expect(Object.values(next.deletedEdges!).every((t) => t >= before && t === next.updatedAt)).toBe(true);
+
+    // A second deletion keeps the first one's record.
+    const { repertoire: again } = deleteEdge(next, afterC5, 'g1f3');
+    expect(again.deletedEdges![deletedEdgeKey(afterC5, 'c2c3')]).toBe(next.deletedEdges![deletedEdgeKey(afterC5, 'c2c3')]);
+    expect(again.deletedEdges![deletedEdgeKey(afterC5, 'g1f3')]).toBeDefined();
   });
 });
 

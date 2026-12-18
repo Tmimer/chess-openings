@@ -16,12 +16,14 @@ import {
   getAllPersonalBooks,
   getAllRepertoires,
   getCachedExplorerEntry,
+  getDeletedRepertoires,
   getLastSyncedAt,
   getPersonalBook,
   getRepertoireById,
   importBackupJson,
   putCachedExplorerEntry,
   resetSeedRepertoires,
+  SEED_UPDATED_AT,
   savePersonalBook,
   saveRepertoire,
   syncWithServer,
@@ -32,6 +34,7 @@ describe('Dexie persistence, seed loading, backup, and syncClient', () => {
     await db.repertoires.clear();
     await db.explorerCache.clear();
     await db.personalBooks.clear();
+    await db.deletedRepertoires.clear();
     localStorage.clear();
     vi.restoreAllMocks();
   });
@@ -384,6 +387,126 @@ describe('Dexie persistence, seed loading, backup, and syncClient', () => {
     const persisted = await getPersonalBook('chesscom:hikaru:w');
     expect(persisted?.totalGamesIndexed).toBe(410);
     expect(persisted?.sealedArchiveMonths).toEqual(['2025/01', '2025/02', '2025/03']);
+  });
+
+  describe('deletions', () => {
+    const jsonResponse = (body: unknown) =>
+      new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+    it('remembers a deleted repertoire and sends the deletion on sync', async () => {
+      const rep = compilePgnToRepertoire('1. e4 *', 'Doomed', 'w', { id: 'doomed' });
+      await saveRepertoire(rep);
+      const before = Date.now();
+      await deleteRepertoire('doomed');
+      const deleted = await getDeletedRepertoires();
+      expect(deleted.doomed).toBeGreaterThanOrEqual(before);
+
+      const fetchFn = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        jsonResponse({ repertoires: [], deletedRepertoires: deleted, syncedAt: 5 }),
+      );
+      const result = await syncWithServer('http://localhost:8000', { fetchFn });
+      const sent = JSON.parse(String(fetchFn.mock.calls[0]![1]?.body)) as SyncPayload;
+      expect(sent.deletedRepertoires).toEqual(deleted);
+      expect(result.deletedRepertoires).toEqual(deleted);
+    });
+
+    it('removes a repertoire that was deleted on another device and remembers that deletion', async () => {
+      const keep = compilePgnToRepertoire('1. e4 *', 'Keep', 'w', { id: 'keep' });
+      const gone = compilePgnToRepertoire('1. d4 *', 'Gone', 'w', { id: 'gone' });
+      await saveRepertoire(keep);
+      await saveRepertoire(gone);
+
+      const fetchFn = vi.fn(async () =>
+        jsonResponse({ repertoires: [keep], deletedRepertoires: { gone: 9_999_999_999_999 }, syncedAt: 5 }),
+      );
+      const result = await syncWithServer('http://localhost:8000', { fetchFn });
+
+      expect(result.repertoires.map((r) => r.id)).toEqual(['keep']);
+      expect((await getAllRepertoires()).map((r) => r.id)).toEqual(['keep']);
+      expect(await getDeletedRepertoires()).toEqual({ gone: 9_999_999_999_999 });
+    });
+
+    it('keeps a local repertoire the server still returned, even if it was once deleted', async () => {
+      const rep = compilePgnToRepertoire('1. e4 *', 'Back again', 'w', { id: 'back' });
+      await saveRepertoire(rep);
+      const fetchFn = vi.fn(async () =>
+        jsonResponse({ repertoires: [rep], deletedRepertoires: { back: 1 }, syncedAt: 5 }),
+      );
+      await syncWithServer('http://localhost:8000', { fetchFn });
+      expect((await getAllRepertoires()).map((r) => r.id)).toEqual(['back']);
+    });
+
+    it('treats a repertoire saved or restored after its deletion as re-created', async () => {
+      const rep = compilePgnToRepertoire('1. e4 *', 'Phoenix', 'w', {
+        id: 'phoenix',
+        now: new Date('2026-01-01T00:00:00.000Z'),
+      });
+      await saveRepertoire(rep);
+      await deleteRepertoire('phoenix');
+      const { phoenix: deletedAt } = await getDeletedRepertoires();
+
+      const saved = await saveRepertoire(rep);
+      expect(saved.updatedAt).toBeGreaterThan(deletedAt!);
+
+      await deleteRepertoire('phoenix');
+      const { phoenix: deletedAgain } = await getDeletedRepertoires();
+      const [restored] = await importBackupJson(JSON.stringify({ repertoires: [rep] }));
+      expect(restored!.updatedAt).toBeGreaterThan(deletedAgain!);
+      expect((await getRepertoireById('phoenix'))!.updatedAt).toBe(restored!.updatedAt);
+    });
+
+    it('stores untouched starter repertoires as older than any deletion', async () => {
+      const seeds = await ensureSeedRepertoiresLoaded();
+      expect(seeds.every((r) => r.updatedAt === SEED_UPDATED_AT)).toBe(true);
+    });
+
+    it('brings deleted starters back on a deliberate reset', async () => {
+      await ensureSeedRepertoiresLoaded();
+      await deleteRepertoire('seed-scotch-gambit');
+      const { 'seed-scotch-gambit': deletedAt } = await getDeletedRepertoires();
+      const after = await resetSeedRepertoires();
+      const scotch = after.find((r) => r.id === 'seed-scotch-gambit');
+      expect(scotch!.updatedAt).toBeGreaterThan(deletedAt!);
+    });
+
+    it('keeps move deletions and addition times when a stale copy is saved over the stored one', async () => {
+      const rep = compilePgnToRepertoire('1. e4 e5 2. Nf3 *', 'Edits', 'w', { id: 'edits' });
+      await saveRepertoire(rep);
+      // The stored copy knows about a deleted move; the app saves an older object that doesn't.
+      const withDeletion: Repertoire = { ...rep, deletedEdges: { 'some-fen|d2d4': 1234 } };
+      await saveRepertoire(withDeletion);
+      const stale = await saveRepertoire({ ...rep, updatedAt: rep.updatedAt + 1 });
+      expect(stale.deletedEdges).toEqual({ 'some-fen|d2d4': 1234 });
+
+      // A move the stored copy didn't have is stamped with the time it was added; existing moves aren't.
+      const root = rep.nodes[rep.rootFen]!;
+      const d4Fen = normalizeFen('rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1');
+      const withD4: Repertoire = {
+        ...rep,
+        nodes: {
+          ...rep.nodes,
+          [rep.rootFen]: {
+            ...root,
+            edges: [
+              ...root.edges,
+              { uci: 'd2d4', san: 'd4', nextFen: d4Fen, nags: [], annotations: { arrows: [], circles: [] } },
+            ],
+          },
+          [d4Fen]: { fen: d4Fen, turn: 'b', edges: [] },
+        },
+      };
+      const before = Date.now();
+      const saved = await saveRepertoire(withD4);
+      const savedRoot = saved.nodes[rep.rootFen]!;
+      expect(savedRoot.edges.find((e) => e.uci === 'd2d4')!.addedAt).toBeGreaterThanOrEqual(before);
+      expect(savedRoot.edges.find((e) => e.uci === 'e2e4')!.addedAt).toBeUndefined();
+
+      // Saving the app's copy (without the stamp) again keeps the stamp.
+      const again = await saveRepertoire(withD4);
+      expect(again.nodes[rep.rootFen]!.edges.find((e) => e.uci === 'd2d4')!.addedAt).toBe(
+        savedRoot.edges.find((e) => e.uci === 'd2d4')!.addedAt,
+      );
+    });
   });
 
   it('syncs lichessToken bidirectionally between localStorage and backend', async () => {

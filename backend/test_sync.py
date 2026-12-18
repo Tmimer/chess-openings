@@ -215,6 +215,112 @@ def test_merge_does_not_mutate_inputs():
     assert p1 == s1 and p2 == s2
 
 
+# ------------------------------ deletions ------------------------------ #
+
+# root FEN_A --e7e5--> FEN_B --g1f3--> P_NF3 --b8c6--> P_NC6
+#        \---c7c5--> P_C5 --g1f3--> P_NF3   (transposition: P_NF3 is also reached via c5)
+# FEN_B --d2d4--> P_D4 --e5d4--> P_X (only reachable through d4)
+P_C5, P_NF3, P_NC6, P_D4, P_X = "c5", "nf3", "nc6", "d4", "x"
+
+
+def tree_rep(updated=1000, deleted_edges=None, **edge_kw) -> dict:
+    nodes = {
+        FEN_A: node(FEN_A, [edge("e7e5", nextFen=FEN_B), edge("c7c5", nextFen=P_C5)], turn="b"),
+        FEN_B: node(
+            FEN_B,
+            [edge("g1f3", nextFen=P_NF3), edge("d2d4", nextFen=P_D4, **edge_kw)],
+            card(FEN_B, 10),
+        ),
+        P_C5: node(P_C5, [edge("g1f3", nextFen=P_NF3)], card(P_C5, 10)),
+        P_NF3: node(P_NF3, [edge("b8c6", nextFen=P_NC6)], turn="b"),
+        P_NC6: node(P_NC6),
+        P_D4: node(P_D4, [edge("e5d4", nextFen=P_X)], turn="b"),
+        P_X: node(P_X),
+    }
+    r = rep(nodes=nodes, updated=updated)
+    if deleted_edges is not None:
+        r["deletedEdges"] = deleted_edges
+    return r
+
+
+def test_deleted_repertoire_is_not_resurrected_by_a_stale_copy():
+    stale = payload(rep("gone", updated=1000), rep("kept", updated=1000))
+    deletion = {"repertoires": [], "deletedRepertoires": {"gone": 2000}}
+    for a, b in ((stale, deletion), (deletion, stale)):
+        m = merge_payloads(a, b)
+        assert [r["id"] for r in m["repertoires"]] == ["kept"]
+        assert m["deletedRepertoires"] == {"gone": 2000}
+
+
+def test_repertoire_changed_after_deletion_survives():
+    m = merge_payloads(payload(rep("r1", updated=3000)), {"repertoires": [], "deletedRepertoires": {"r1": 2000}})
+    assert [r["id"] for r in m["repertoires"]] == ["r1"]
+    assert m["deletedRepertoires"] == {"r1": 2000}
+
+
+def test_deletion_maps_keep_latest_time():
+    a = {"repertoires": [], "deletedRepertoires": {"x": 5, "y": 1}}
+    b = {"repertoires": [], "deletedRepertoires": {"x": 3, "z": 2}}
+    assert merge_payloads(a, b)["deletedRepertoires"] == {"x": 5, "y": 1, "z": 2}
+
+
+def test_deleted_move_is_not_resurrected_by_a_stale_copy():
+    stale = tree_rep(updated=1000)
+    edited = tree_rep(updated=2000, deleted_edges={f"{FEN_B}|d2d4": 2000})
+    for a, b in ((stale, edited), (edited, stale)):
+        m = merge_payloads(payload(a), payload(b))["repertoires"][0]
+        assert [e["uci"] for e in m["nodes"][FEN_B]["edges"]] == ["g1f3"]
+        # positions only reachable through the deleted move are gone
+        assert P_D4 not in m["nodes"] and P_X not in m["nodes"]
+        assert m["deletedEdges"] == {f"{FEN_B}|d2d4": 2000}
+
+
+def test_deleting_a_move_keeps_positions_reached_by_transposition():
+    edited = tree_rep(deleted_edges={f"{FEN_B}|g1f3": 2000})
+    m = merge_payloads(payload(tree_rep()), payload(edited))["repertoires"][0]
+    assert [e["uci"] for e in m["nodes"][FEN_B]["edges"]] == ["d2d4"]
+    assert P_NF3 in m["nodes"] and P_NC6 in m["nodes"]  # still reached via 1...c5 2.Nf3
+
+
+def test_position_left_without_moves_loses_its_card():
+    edited = tree_rep(deleted_edges={f"{FEN_B}|g1f3": 2000, f"{FEN_B}|d2d4": 2000})
+    m = merge_payloads(payload(tree_rep()), payload(edited))["repertoires"][0]
+    assert m["nodes"][FEN_B]["edges"] == []
+    assert "card" not in m["nodes"][FEN_B]
+
+
+def test_move_added_again_after_deletion_survives():
+    readded = tree_rep(updated=3000, addedAt=3000)
+    deleted = tree_rep(updated=2000, deleted_edges={f"{FEN_B}|d2d4": 2000})
+    for a, b in ((readded, deleted), (deleted, readded)):
+        m = merge_payloads(payload(a), payload(b))["repertoires"][0]
+        assert [e["uci"] for e in m["nodes"][FEN_B]["edges"]] == ["d2d4", "g1f3"]
+        assert P_X in m["nodes"]
+
+
+def test_already_unreachable_positions_are_left_alone():
+    r = tree_rep(deleted_edges={f"{FEN_B}|d2d4": 2000})
+    r["nodes"]["other-root"] = node("other-root", [edge("a2a3", nextFen="other-next")])
+    r["nodes"]["other-next"] = node("other-next")
+    m = merge_payloads(payload(r), payload(tree_rep()))["repertoires"][0]
+    assert "other-root" in m["nodes"] and "other-next" in m["nodes"]
+
+
+def test_deletions_merge_commutative_idempotent_associative():
+    p1 = payload(tree_rep(updated=1000), rep("solo", updated=1000))
+    p2 = {
+        "repertoires": [tree_rep(updated=2000, deleted_edges={f"{FEN_B}|d2d4": 2000})],
+        "deletedRepertoires": {"solo": 1500},
+    }
+    p3 = payload(tree_rep(updated=2500, deleted_edges={f"{FEN_B}|g1f3": 2500}))
+    for a, b in itertools.permutations([p1, p2, p3], 2):
+        assert merge_payloads(a, b) == merge_payloads(b, a)
+    for a in (p1, p2, p3):
+        assert merge_payloads(merge_payloads(a, a), a) == merge_payloads(a, a)
+    for a, b, c in itertools.permutations([p1, p2, p3], 3):
+        assert canon(merge_payloads(merge_payloads(a, b), c)) == canon(merge_payloads(a, merge_payloads(b, c)))
+
+
 # -------------------------------- API ---------------------------------- #
 
 
@@ -290,6 +396,27 @@ def test_two_clients_merge(client):
     # re-posting is idempotent
     again = client.post("/api/sync", json={**c2, "syncedAt": 3}).json()
     assert again["repertoires"] == merged["repertoires"]
+
+
+def test_deletions_survive_a_stale_device_sync(client):
+    # Phone and desktop both have r1 (with 1.e4 e5 2.d4) and r2.
+    client.post("/api/sync", json={**payload(tree_rep(updated=1000), rep("r2")), "syncedAt": 1})
+    # Desktop deletes r2 and the move 2.d4, then syncs.
+    desktop = {
+        "repertoires": [tree_rep(updated=2000, deleted_edges={f"{FEN_B}|d2d4": 2000})],
+        "deletedRepertoires": {"r2": 2000},
+        "syncedAt": 2,
+    }
+    client.post("/api/sync", json=desktop)
+    # Phone syncs its old copies: nothing comes back.
+    phone = client.post("/api/sync", json={**payload(tree_rep(updated=1000), rep("r2")), "syncedAt": 3}).json()
+    assert [r["id"] for r in phone["repertoires"]] == ["r1"]
+    assert phone["deletedRepertoires"] == {"r2": 2000}
+    r1 = phone["repertoires"][0]
+    assert [e["uci"] for e in r1["nodes"][FEN_B]["edges"]] == ["g1f3"]
+    got = client.get("/api/sync").json()
+    assert got["repertoires"] == phone["repertoires"]
+    assert got["deletedRepertoires"] == {"r2": 2000}
 
 
 def test_cors_preflight_allows_lan_origin(client):

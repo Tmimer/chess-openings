@@ -7,7 +7,7 @@
  */
 import { Chess } from 'chess.js';
 import { createEmptyCard } from 'ts-fsrs';
-import { fromFsrsCard, toNormalizedFen } from '../../core/types';
+import { deletedEdgeKey, fromFsrsCard, toNormalizedFen } from '../../core/types';
 import type { Color, NormalizedFen, Repertoire, RepertoireEdge, RepertoireNode } from '../../core/types';
 
 export const STANDARD_START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
@@ -179,16 +179,20 @@ export function deleteEdge(repertoire: Repertoire, parentFen: NormalizedFen, uci
   if (edges.length === 0) delete nextParent.card;
   nodes[parentFen] = nextParent;
 
+  const deletedAt = Date.now();
+  // Remember every move that goes away, so syncing with another device doesn't bring it back.
+  const deletedEdges = { ...repertoire.deletedEdges, [deletedEdgeKey(parentFen, uci)]: deletedAt };
   const draft: Repertoire = { ...repertoire, nodes };
   const keep = reachableFens(draft);
   let removedPositions = 0;
   for (const fen of Object.keys(nodes) as NormalizedFen[]) {
     if (!keep.has(fen)) {
+      for (const e of nodes[fen]!.edges) deletedEdges[deletedEdgeKey(fen, e.uci)] = deletedAt;
       delete nodes[fen];
       removedPositions += 1;
     }
   }
-  return { repertoire: { ...draft, updatedAt: Date.now() }, removedPositions };
+  return { repertoire: { ...draft, deletedEdges, updatedAt: deletedAt }, removedPositions };
 }
 
 /** Number of moves (edges) that would disappear with `deleteEdge`, including the move itself. */

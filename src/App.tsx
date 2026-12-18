@@ -392,8 +392,18 @@ export default function App() {
         await saveRepertoire(rep, db);
       }
       const merged = await syncWithServer(apiBaseUrl, { database: db });
-      if (merged.repertoires.length > 0) {
-        setRepertoires(merged.repertoires);
+      // Every repertoire was deleted somewhere: start again from the starters rather than an empty app.
+      const synced =
+        merged.repertoires.length > 0 ? merged.repertoires : await resetSeedRepertoires(db);
+      setRepertoires(synced);
+      if (!synced.some((r) => r.id === activeRepertoireId)) {
+        // The open repertoire was deleted on another device.
+        const preferred = synced.find((r) => r.id === DEFAULT_REPERTOIRE_ID) ?? synced[0]!;
+        setActiveRepertoireId(preferred.id);
+        setCustomDrillNodes(undefined);
+        setSelectedTreeFen(undefined);
+        setTreePreview(null);
+        setDrillSessionKey((k) => k + 1);
       }
       if (merged.personalBooks) {
         setPersonalBooks(merged.personalBooks);
@@ -405,7 +415,7 @@ export default function App() {
       setSyncState('error');
       setSyncMessage(err instanceof Error ? err.message : 'Sync failed');
     }
-  }, [apiBaseUrl, repertoires]);
+  }, [apiBaseUrl, repertoires, activeRepertoireId]);
 
   const handleExportBackup = async () => {
     setBackupStatus(null);

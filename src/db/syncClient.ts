@@ -10,7 +10,14 @@ import type {
   RepertoireNode,
   SyncPayload,
 } from '../core/types';
-import { VenomRepDB, db, getAllPersonalBooks, getAllRepertoires } from './dexie';
+import {
+  VenomRepDB,
+  db,
+  getAllPersonalBooks,
+  getAllRepertoires,
+  getDeletedRepertoires,
+  saveRepertoires,
+} from './dexie';
 
 export const LAST_SYNCED_AT_KEY = 'venomrep:lastSyncedAt';
 export const BACKUP_FORMAT_VERSION = 1;
@@ -102,15 +109,17 @@ export async function syncWithServer(
     throw new Error('Fetch API is unavailable in this environment');
   }
 
-  const [localRepertoires, localPersonalBooks] = await Promise.all([
+  const [localRepertoires, localPersonalBooks, localDeleted] = await Promise.all([
     getAllRepertoires(database),
     getAllPersonalBooks(database),
+    getDeletedRepertoires(database),
   ]);
   const localToken = getLichessToken(undefined, storage);
   const outgoing: SyncPayload = {
     repertoires: localRepertoires,
     ...(localPersonalBooks.length > 0 ? { personalBooks: localPersonalBooks } : {}),
     ...(localToken ? { lichessToken: localToken } : {}),
+    ...(Object.keys(localDeleted).length > 0 ? { deletedRepertoires: localDeleted } : {}),
     syncedAt: getLastSyncedAt(storage) ?? 0,
   };
 
@@ -162,14 +171,36 @@ export async function syncWithServer(
     a.id.localeCompare(b.id),
   );
 
-  await database.transaction('rw', database.repertoires, database.personalBooks, async () => {
-    if (validatedRepertoires.length > 0) {
-      await database.repertoires.bulkPut(validatedRepertoires);
-    }
-    if (mergedPersonalBooks.length > 0) {
-      await database.personalBooks.bulkPut(mergedPersonalBooks);
-    }
-  });
+  // Deletions known anywhere: ours plus the server's (latest time per id).
+  const deletedRepertoires: Record<string, number> = { ...localDeleted };
+  for (const [id, at] of Object.entries(validateDeletedMap(merged.deletedRepertoires))) {
+    deletedRepertoires[id] = Math.max(deletedRepertoires[id] ?? 0, at);
+  }
+  // The server got every local repertoire; any it didn't send back was deleted on another device.
+  const keptIds = new Set(validatedRepertoires.map((r) => r.id));
+  const goneIds = localRepertoires
+    .map((r) => r.id)
+    .filter((id) => !keptIds.has(id) && deletedRepertoires[id] !== undefined);
+
+  await database.transaction(
+    'rw',
+    [database.repertoires, database.personalBooks, database.deletedRepertoires],
+    async () => {
+      if (validatedRepertoires.length > 0) {
+        await database.repertoires.bulkPut(validatedRepertoires);
+      }
+      if (goneIds.length > 0) {
+        await database.repertoires.bulkDelete(goneIds);
+      }
+      if (mergedPersonalBooks.length > 0) {
+        await database.personalBooks.bulkPut(mergedPersonalBooks);
+      }
+      const rows = Object.entries(deletedRepertoires).map(([id, deletedAt]) => ({ id, deletedAt }));
+      if (rows.length > 0) {
+        await database.deletedRepertoires.bulkPut(rows);
+      }
+    },
+  );
 
   if (storage) {
     storage.setItem(LAST_SYNCED_AT_KEY, String(merged.syncedAt));
@@ -193,7 +224,22 @@ export async function syncWithServer(
   if (syncedToken) {
     result.lichessToken = syncedToken;
   }
+  if (Object.keys(deletedRepertoires).length > 0) {
+    result.deletedRepertoires = deletedRepertoires;
+  } else {
+    delete result.deletedRepertoires;
+  }
   return result;
+}
+
+/** Keep only well-formed `id → epoch ms` entries of a server deletion map. */
+function validateDeletedMap(raw: unknown): Record<string, number> {
+  if (!isRecord(raw)) return {};
+  const out: Record<string, number> = {};
+  for (const [id, at] of Object.entries(raw)) {
+    if (id.length > 0 && typeof at === 'number' && Number.isFinite(at)) out[id] = at;
+  }
+  return out;
 }
 
 /**
@@ -242,20 +288,24 @@ export async function importBackupJson(
   );
 
   const database = options.database ?? db;
-  await database.transaction('rw', database.repertoires, database.personalBooks, async () => {
-    if (options.replaceExisting) {
-      await database.repertoires.clear();
-      await database.personalBooks.clear();
-    }
-    if (repertoires.length > 0) {
-      await database.repertoires.bulkPut(repertoires);
-    }
-    if (personalBooks.length > 0) {
-      await database.personalBooks.bulkPut(personalBooks);
-    }
-  });
+  let restored = repertoires;
+  await database.transaction(
+    'rw',
+    [database.repertoires, database.personalBooks, database.deletedRepertoires],
+    async () => {
+      if (options.replaceExisting) {
+        await database.repertoires.clear();
+        await database.personalBooks.clear();
+      }
+      // Restoring is deliberate: restored repertoires and moves count as re-created, so sync keeps them.
+      restored = await saveRepertoires(repertoires, database);
+      if (personalBooks.length > 0) {
+        await database.personalBooks.bulkPut(personalBooks);
+      }
+    },
+  );
 
-  return repertoires;
+  return restored;
 }
 
 function extractRepertoireList(parsed: unknown): unknown[] {

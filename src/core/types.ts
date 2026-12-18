@@ -84,6 +84,11 @@ export interface RepertoireEdge {
   venomScore?: number;
   /** Stockfish evaluation in centipawns, White's perspective. */
   evalCp?: number;
+  /**
+   * Epoch ms when this move was (re-)added to an existing repertoire. Sync keeps a deleted move only if it
+   * was added again after the deletion (see {@link Repertoire.deletedEdges}). Missing = added long ago.
+   */
+  addedAt?: number;
 }
 
 /**
@@ -185,6 +190,16 @@ export interface Repertoire {
   nodes: Record<NormalizedFen, RepertoireNode>;
   /** Epoch ms of the last modification. Sync metadata tie-break. */
   updatedAt: number;
+  /**
+   * Deleted moves, so sync doesn't bring them back from another device: key {@link deletedEdgeKey}
+   * (`parentFen|uci`) → epoch ms of the deletion.
+   */
+  deletedEdges?: Record<string, number>;
+}
+
+/** Key of a move in {@link Repertoire.deletedEdges}. */
+export function deletedEdgeKey(parentFen: string, uci: string): string {
+  return `${parentFen}|${uci}`;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -317,6 +332,11 @@ export interface SyncPayload {
   syncedAt: number;
   /** Optional Lichess personal API token synced across devices (`lip_...`). */
   lichessToken?: string;
+  /**
+   * Deleted repertoires: id → epoch ms of the deletion. A repertoire is dropped on sync unless it was
+   * changed after it was deleted (`updatedAt > deletedAt`).
+   */
+  deletedRepertoires?: Record<string, number>;
 }
 
 /* -------------------------------------------------------------------------- */

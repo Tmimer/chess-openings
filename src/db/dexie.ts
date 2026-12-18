@@ -7,7 +7,7 @@
  */
 import Dexie, { type EntityTable } from 'dexie';
 import type { LichessExplorerResponse } from '../core/lichessAutoBuilder';
-import type { Color, PersonalBook, Repertoire } from '../core/types';
+import type { Color, PersonalBook, Repertoire, RepertoireNode } from '../core/types';
 import { createSeedRepertoires } from '../seeds';
 
 export interface ExplorerCacheEntry {
@@ -16,10 +16,20 @@ export interface ExplorerCacheEntry {
   cachedAt: number;
 }
 
+/** A deleted repertoire, kept so sync can delete it on the other devices too. */
+export interface DeletedRepertoire {
+  id: string;
+  deletedAt: number;
+}
+
+/** `updatedAt` of untouched starter repertoires: older than any deletion, so deleting a starter sticks. */
+export const SEED_UPDATED_AT = 1;
+
 export class VenomRepDB extends Dexie {
   repertoires!: EntityTable<Repertoire, 'id'>;
   explorerCache!: EntityTable<ExplorerCacheEntry, 'key'>;
   personalBooks!: EntityTable<PersonalBook, 'id'>;
+  deletedRepertoires!: EntityTable<DeletedRepertoire, 'id'>;
 
   constructor(name = 'VenomRepDB') {
     super(name);
@@ -32,7 +42,72 @@ export class VenomRepDB extends Dexie {
       explorerCache: 'key, cachedAt',
       personalBooks: 'id, username, platform, color, [platform+username+color]',
     });
+    this.version(3).stores({
+      repertoires: 'id, name, color, updatedAt',
+      explorerCache: 'key, cachedAt',
+      personalBooks: 'id, username, platform, color, [platform+username+color]',
+      deletedRepertoires: 'id',
+    });
   }
+}
+
+/**
+ * Carry the deletion history of the stored copy (`prev`) into `next`, so sync can tell deleted moves from
+ * new ones:
+ * - `deletedEdges` from both copies are kept (latest deletion time per move);
+ * - a move that `prev` didn't have gets `addedAt = now`, so a move re-added after a deletion survives sync;
+ * - a move both copies have keeps its `addedAt`.
+ */
+export function withEditHistory(prev: Repertoire | undefined, next: Repertoire, now: number): Repertoire {
+  if (!prev) return next;
+  const deletedEdges: Record<string, number> = { ...prev.deletedEdges };
+  for (const [key, at] of Object.entries(next.deletedEdges ?? {})) {
+    deletedEdges[key] = Math.max(deletedEdges[key] ?? 0, at);
+  }
+  const nodes = { ...next.nodes };
+  for (const [fen, node] of Object.entries(next.nodes) as Array<[keyof typeof nodes, RepertoireNode]>) {
+    const prevEdges = prev.nodes[fen]?.edges ?? [];
+    let changed = false;
+    const edges = node.edges.map((edge) => {
+      const before = prevEdges.find((e) => e.uci === edge.uci);
+      const addedAt = before
+        ? before.addedAt === undefined || edge.addedAt === undefined
+          ? (edge.addedAt ?? before.addedAt)
+          : Math.max(edge.addedAt, before.addedAt)
+        : (edge.addedAt ?? now);
+      if (addedAt === edge.addedAt) return edge;
+      changed = true;
+      return { ...edge, addedAt };
+    });
+    if (changed) nodes[fen] = { ...node, edges };
+  }
+  const result: Repertoire = { ...next, nodes };
+  if (Object.keys(deletedEdges).length > 0) result.deletedEdges = deletedEdges;
+  return result;
+}
+
+/**
+ * Write repertoires, keeping their deletion history (see {@link withEditHistory}). A repertoire saved again
+ * after it was deleted is treated as re-created: its `updatedAt` moves past the deletion so sync keeps it.
+ * Call inside a transaction covering `repertoires` and `deletedRepertoires`.
+ */
+async function putWithHistory(reps: Repertoire[], database: VenomRepDB): Promise<Repertoire[]> {
+  const now = Date.now();
+  const ids = reps.map((r) => r.id);
+  const [prevs, tombs] = await Promise.all([
+    database.repertoires.bulkGet(ids),
+    database.deletedRepertoires.bulkGet(ids),
+  ]);
+  const out = reps.map((rep, i) => {
+    let next = withEditHistory(prevs[i], rep, now);
+    const tomb = tombs[i];
+    if (tomb && next.updatedAt <= tomb.deletedAt) {
+      next = { ...next, updatedAt: Math.max(now, tomb.deletedAt + 1) };
+    }
+    return next;
+  });
+  if (out.length > 0) await database.repertoires.bulkPut(out);
+  return out;
 }
 
 export const db = new VenomRepDB();
@@ -50,18 +125,42 @@ export async function getRepertoireById(
   return database.repertoires.get(id);
 }
 
-/** Create or update a repertoire in IndexedDB, preserving caller timestamps. */
+/**
+ * Create or update a repertoire in IndexedDB, keeping its deletion history for sync
+ * (see {@link withEditHistory}). Returns the stored copy.
+ */
 export async function saveRepertoire(
   repertoire: Repertoire,
   database: VenomRepDB = db,
 ): Promise<Repertoire> {
-  await database.repertoires.put(repertoire);
-  return repertoire;
+  return database.transaction('rw', database.repertoires, database.deletedRepertoires, async () => {
+    const [saved] = await putWithHistory([repertoire], database);
+    return saved!;
+  });
 }
 
-/** Delete a repertoire by id (no-op if it does not exist). */
+/** Write several repertoires at once, keeping their deletion history. */
+export async function saveRepertoires(
+  repertoires: Repertoire[],
+  database: VenomRepDB = db,
+): Promise<Repertoire[]> {
+  return database.transaction('rw', database.repertoires, database.deletedRepertoires, () =>
+    putWithHistory(repertoires, database),
+  );
+}
+
+/** Delete a repertoire by id and remember the deletion so sync removes it on other devices too. */
 export async function deleteRepertoire(id: string, database: VenomRepDB = db): Promise<void> {
-  await database.repertoires.delete(id);
+  await database.transaction('rw', database.repertoires, database.deletedRepertoires, async () => {
+    await database.repertoires.delete(id);
+    await database.deletedRepertoires.put({ id, deletedAt: Date.now() });
+  });
+}
+
+/** All remembered repertoire deletions as `id → deletedAt`. */
+export async function getDeletedRepertoires(database: VenomRepDB = db): Promise<Record<string, number>> {
+  const rows = await database.deletedRepertoires.toArray();
+  return Object.fromEntries(rows.map((r) => [r.id, r.deletedAt]));
 }
 
 function hasEdgeSan(rep: Repertoire, san: string): boolean {
@@ -83,7 +182,8 @@ export async function ensureSeedRepertoiresLoaded(
   return database.transaction('rw', database.repertoires, async () => {
     const existing = await database.repertoires.orderBy('id').toArray();
     if (existing.length === 0) {
-      const seeds = createSeedRepertoires();
+      // Untouched starters are older than any deletion, so a starter deleted on another device stays deleted.
+      const seeds = createSeedRepertoires().map((s) => ({ ...s, updatedAt: SEED_UPDATED_AT }));
       await database.repertoires.bulkPut(seeds);
       return database.repertoires.orderBy('id').toArray();
     }
@@ -118,9 +218,9 @@ export async function ensureSeedRepertoiresLoaded(
 export async function resetSeedRepertoires(
   database: VenomRepDB = db,
 ): Promise<Repertoire[]> {
-  return database.transaction('rw', database.repertoires, async () => {
-    const freshSeeds = createSeedRepertoires();
-    await database.repertoires.bulkPut(freshSeeds);
+  return database.transaction('rw', database.repertoires, database.deletedRepertoires, async () => {
+    // A reset is deliberate: it brings back deleted starters (putWithHistory moves them past the deletion).
+    await putWithHistory(createSeedRepertoires(), database);
     return database.repertoires.orderBy('id').toArray();
   });
 }

@@ -16,6 +16,15 @@ Merge semantics (CRDT-style union; commutative, associative, idempotent):
   * Cards        - ``FSRSCardState`` conflict: newer ``lastReviewMs`` wins.
   Every tie is broken by canonical JSON comparison, so the result never depends
   on argument order. Output is sorted (repertoires by id, node keys, edges by uci).
+
+Deletions (so a union merge doesn't bring deleted things back):
+  * ``deletedRepertoires`` (payload, id -> deletedAt ms) - latest time per id is kept.
+    A repertoire is dropped unless it changed after the deletion (``updatedAt > deletedAt``).
+  * ``deletedEdges`` (repertoire, "parentFen|uci" -> deletedAt ms) - latest time per key.
+    A move is dropped unless it was added again after the deletion (edge ``addedAt > deletedAt``).
+    Positions only reachable through dropped moves are removed too, and a position left
+    without moves loses its card.
+  Deletion records are kept forever (they are small).
 """
 
 from __future__ import annotations
@@ -137,6 +146,7 @@ class SyncPayload(_Open):
     personalBooks: list[PersonalBook] = []
     syncedAt: float = 0
     lichessToken: str | None = None
+    deletedRepertoires: dict[str, float] = {}
 
 
 # --------------------------------------------------------------------------- #
@@ -181,7 +191,7 @@ def merge_annotations(a: JSON | None, b: JSON | None) -> JSON:
 
 
 _STATS = ("gameCount", "winRate", "drawRate", "venomScore", "evalCp")
-_SET_FIELDS = ("nags", "annotations")
+_SET_FIELDS = ("nags", "annotations", "addedAt")
 
 
 def merge_edges(a: JSON, b: JSON) -> JSON:
@@ -216,7 +226,11 @@ def merge_edges(a: JSON, b: JSON) -> JSON:
     merged.update(stats(a if rank(a) >= rank(b) else b))
     merged["nags"] = sorted(set(a.get("nags", [])) | set(b.get("nags", [])))
     merged["annotations"] = merge_annotations(a.get("annotations"), b.get("annotations"))
+    added = [t for t in (a.get("addedAt"), b.get("addedAt")) if t is not None]
+    if added:
+        merged["addedAt"] = max(added)
     return merged
+
 
 def merge_edge_lists(xs: list[JSON], ys: list[JSON]) -> list[JSON]:
     by_uci: dict[str, JSON] = {}
@@ -247,10 +261,61 @@ def merge_node_maps(a: dict[str, JSON], b: dict[str, JSON]) -> dict[str, JSON]:
     return out
 
 
+def merge_deletions(a: dict[str, float] | None, b: dict[str, float] | None) -> dict[str, float]:
+    """Union of two ``key -> deletedAt`` maps, keeping the latest time per key (sorted keys)."""
+    out: dict[str, float] = {}
+    for m in (a or {}, b or {}):
+        for k, t in m.items():
+            out[k] = max(out.get(k, t), t)
+    return {k: out[k] for k in sorted(out)}
+
+
+def _reachable(nodes: dict[str, JSON], root: str) -> set[str]:
+    seen, stack = {root}, [root]
+    while stack:
+        for e in nodes.get(stack.pop(), {}).get("edges", []):
+            nxt = e.get("nextFen")
+            if nxt is not None and nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return seen
+
+
+def apply_edge_deletions(rep: JSON) -> JSON:
+    """Drop moves deleted after they were (last) added, then the positions only they led to."""
+    deleted = rep.get("deletedEdges") or {}
+    if not deleted:
+        return rep
+    nodes: dict[str, JSON] = rep.get("nodes", {})
+    root = rep.get("rootFen", "")
+    out_nodes: dict[str, JSON] = {}
+    for fen, n in nodes.items():
+        edges = n.get("edges", [])
+        kept = [
+            e
+            for e in edges
+            if f"{fen}|{e['uci']}" not in deleted
+            or (e.get("addedAt") or 0) > deleted[f"{fen}|{e['uci']}"]
+        ]
+        if len(kept) == len(edges):
+            out_nodes[fen] = n
+            continue
+        nn = {**n, "edges": kept}
+        if not kept:
+            nn.pop("card", None)  # no move left to train here
+        out_nodes[fen] = nn
+    # Remove positions that only the dropped moves reached. Positions that were already
+    # unreachable (e.g. extra start positions from a multi-game PGN) are left alone.
+    lost = _reachable(nodes, root) - _reachable(out_nodes, root)
+    for fen in lost:
+        del out_nodes[fen]
+    return {**rep, "nodes": {k: out_nodes[k] for k in sorted(out_nodes)}}
+
+
 def merge_repertoires(a: JSON, b: JSON) -> JSON:
     # Metadata from the side with the larger updatedAt (tie -> canon of metadata).
     def meta(r: JSON) -> JSON:
-        return {k: v for k, v in r.items() if k != "nodes"}
+        return {k: v for k, v in r.items() if k not in ("nodes", "deletedEdges")}
 
     ma, mb = meta(a), meta(b)
     ua, ub = ma.get("updatedAt", 0), mb.get("updatedAt", 0)
@@ -258,7 +323,10 @@ def merge_repertoires(a: JSON, b: JSON) -> JSON:
     merged = {**ma, **mb, **winner}
     merged["updatedAt"] = max(ua, ub)
     merged["nodes"] = merge_node_maps(a.get("nodes", {}), b.get("nodes", {}))
-    return merged
+    deleted = merge_deletions(a.get("deletedEdges"), b.get("deletedEdges"))
+    if deleted:
+        merged["deletedEdges"] = deleted
+    return apply_edge_deletions(merged)
 
 
 def merge_personal_books(a: JSON, b: JSON) -> JSON:
@@ -307,10 +375,19 @@ def merge_payloads(a: JSON, b: JSON) -> JSON:
             else merge_personal_books(pb, pb)
         )
 
+    deleted = merge_deletions(a.get("deletedRepertoires"), b.get("deletedRepertoires"))
+    kept = [
+        by_id[k]
+        for k in sorted(by_id)
+        if k not in deleted or by_id[k].get("updatedAt", 0) > deleted[k]
+    ]
+
     out: JSON = {
-        "repertoires": [by_id[k] for k in sorted(by_id)],
+        "repertoires": kept,
         "personalBooks": [pb_by_id[k] for k in sorted(pb_by_id)],
     }
+    if deleted:
+        out["deletedRepertoires"] = deleted
     tok_a = a.get("lichessToken").strip() if isinstance(a.get("lichessToken"), str) else ""
     tok_b = b.get("lichessToken").strip() if isinstance(b.get("lichessToken"), str) else ""
     if tok_a or tok_b:
@@ -364,7 +441,16 @@ def _connect() -> sqlite3.Connection:
         "CREATE TABLE IF NOT EXISTS app_settings ("
         "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
     )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS deleted_repertoires ("
+        "id TEXT PRIMARY KEY, deleted_at REAL NOT NULL)"
+    )
     return conn
+
+
+def _load_deleted(conn: sqlite3.Connection) -> dict[str, float]:
+    rows = conn.execute("SELECT id, deleted_at FROM deleted_repertoires ORDER BY id").fetchall()
+    return {r[0]: r[1] for r in rows}
 
 
 def load_state() -> JSON:
@@ -374,10 +460,13 @@ def load_state() -> JSON:
         tok_row = conn.execute(
             "SELECT value FROM app_settings WHERE key = 'lichess_token'"
         ).fetchone()
+        deleted = _load_deleted(conn)
     state: JSON = {
         "repertoires": [json.loads(r[0]) for r in rows],
         "personalBooks": [json.loads(r[0]) for r in pb_rows],
     }
+    if deleted:
+        state["deletedRepertoires"] = deleted
     stored_token = tok_row[0].strip() if tok_row and isinstance(tok_row[0], str) else ""
     effective_token = stored_token or get_env_lichess_token()
     if effective_token:
@@ -403,6 +492,9 @@ def merge_into_db(incoming: JSON) -> JSON:
             }
             if stored_token:
                 stored["lichessToken"] = stored_token
+            stored_deleted = _load_deleted(conn)
+            if stored_deleted:
+                stored["deletedRepertoires"] = stored_deleted
             merged = merge_payloads(stored, incoming)
             incoming_token = (
                 incoming.get("lichessToken").strip()
@@ -422,6 +514,11 @@ def merge_into_db(incoming: JSON) -> JSON:
                     (pb["id"], canon(pb), pb.get("lastSyncedTimestampMs", 0))
                     for pb in merged.get("personalBooks", [])
                 ],
+            )
+            conn.execute("DELETE FROM deleted_repertoires")
+            conn.executemany(
+                "INSERT INTO deleted_repertoires (id, deleted_at) VALUES (?, ?)",
+                list(merged.get("deletedRepertoires", {}).items()),
             )
             if incoming_token:
                 conn.execute(
