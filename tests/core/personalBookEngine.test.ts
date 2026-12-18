@@ -605,5 +605,6 @@ describe('Personal-Biased Anti-Dry Venom Recommender (`computeSharpnessAndCliff`
     expect(onAuthFallback).toHaveBeenCalledTimes(1);
     expect(Array.isArray(tasks)).toBe(true);
     expect(tasks.length).toBeGreaterThan(0);
-  });
+    // The fallback runs the in-process JS engine for real (~2 s here, more than 5 s on CI runners).
+  }, 30_000);
 });
