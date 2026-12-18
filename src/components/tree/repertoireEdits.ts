@@ -135,10 +135,12 @@ export function promoteEdge(repertoire: Repertoire, parentFen: NormalizedFen, uc
   const edges = [...parent.edges];
   const [edge] = edges.splice(idx, 1);
   edges.unshift(edge!);
+  const now = Date.now();
   return {
     ...repertoire,
-    nodes: { ...repertoire.nodes, [parentFen]: { ...parent, edges } },
-    updatedAt: Date.now(),
+    // edgeOrderAt lets sync keep this order over an older copy's order.
+    nodes: { ...repertoire.nodes, [parentFen]: { ...parent, edges, edgeOrderAt: now } },
+    updatedAt: now,
   };
 }
 

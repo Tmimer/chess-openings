@@ -12,10 +12,12 @@ Merge semantics (CRDT-style union; commutative, associative, idempotent):
   * Repertoires  - union by ``id``; metadata (name/color/rootFen) from the side
                    with the larger ``updatedAt``; ``updatedAt`` = max.
   * Nodes        - union by NormalizedFen key.
-  * Edges        - union by ``uci``; same-uci edges merged field-wise.
+  * Edges        - union by ``uci``; same-uci edges merged field-wise. Order is kept (the first
+                   move is the main line): it comes from the copy whose node has the larger
+                   ``edgeOrderAt`` (last "make main line"), moves only the other copy has follow.
   * Cards        - ``FSRSCardState`` conflict: newer ``lastReviewMs`` wins.
   Every tie is broken by canonical JSON comparison, so the result never depends
-  on argument order. Output is sorted (repertoires by id, node keys, edges by uci).
+  on argument order. Output is sorted (repertoires by id, node keys); edges keep their order.
 
 Deletions (so a union merge doesn't bring deleted things back):
   * ``deletedRepertoires`` (payload, id -> deletedAt ms) - latest time per id is kept.
@@ -232,17 +234,43 @@ def merge_edges(a: JSON, b: JSON) -> JSON:
     return merged
 
 
-def merge_edge_lists(xs: list[JSON], ys: list[JSON]) -> list[JSON]:
+def _order_key(order_at: float, edges: list[JSON]) -> tuple[float, str]:
+    # Latest explicit reorder wins. On a tie, the smaller canonical uci list wins: when one list
+    # extends the other, that is the longer one, which knows the order of more moves.
+    ucis = [e["uci"] for e in edges]
+    return (-order_at, canon(ucis))
+
+
+def merge_edge_lists(
+    xs: list[JSON], ys: list[JSON], x_order_at: float = 0, y_order_at: float = 0
+) -> list[JSON]:
+    """Union by ``uci``, keeping move order (the first move is the main line).
+
+    The order comes from the copy reordered last (``edgeOrderAt``); moves only the other copy
+    has follow, in that copy's order.
+    """
     by_uci: dict[str, JSON] = {}
     for e in [*xs, *ys]:
         uci = e["uci"]
         by_uci[uci] = merge_edges(by_uci[uci], e) if uci in by_uci else e
-    return [by_uci[k] for k in sorted(by_uci)]
+    first, second = (
+        (xs, ys) if _order_key(x_order_at, xs) <= _order_key(y_order_at, ys) else (ys, xs)
+    )
+    order: list[str] = []
+    for e in [*first, *second]:
+        if e["uci"] not in order:
+            order.append(e["uci"])
+    return [by_uci[k] for k in order]
 
 
 def merge_nodes(a: JSON, b: JSON) -> JSON:
     merged = {**b, **a} if canon(a) >= canon(b) else {**a, **b}
-    merged["edges"] = merge_edge_lists(a.get("edges", []), b.get("edges", []))
+    at_a, at_b = a.get("edgeOrderAt") or 0, b.get("edgeOrderAt") or 0
+    merged["edges"] = merge_edge_lists(a.get("edges", []), b.get("edges", []), at_a, at_b)
+    if at_a or at_b:
+        merged["edgeOrderAt"] = max(at_a, at_b)
+    else:
+        merged.pop("edgeOrderAt", None)
     card = merge_cards(a.get("card"), b.get("card"))
     if card is None:
         merged.pop("card", None)

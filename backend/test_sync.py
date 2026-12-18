@@ -120,6 +120,61 @@ def test_edges_merge_by_uci_union_and_conflicting_stats():
     assert merge_edges(eb, ea) == m
 
 
+def ucis(r: dict, fen: str = FEN_A) -> list[str]:
+    return [e["uci"] for e in r["nodes"][fen]["edges"]]
+
+
+def order_node(ucis_, at=None) -> dict:
+    n = node(FEN_A, [edge(u) for u in ucis_], turn="b")
+    if at is not None:
+        n["edgeOrderAt"] = at
+    return n
+
+
+def test_move_order_is_kept_not_alphabetical():
+    r = rep(nodes={FEN_A: order_node(["e7e5", "c7c5", "a7a6"])})
+    m = merge_payloads(payload(r), payload(copy.deepcopy(r)))["repertoires"][0]
+    assert ucis(m) == ["e7e5", "c7c5", "a7a6"]
+
+
+def test_latest_main_line_choice_wins_over_a_stale_copy():
+    stale = rep(nodes={FEN_A: order_node(["e7e5", "c7c5"])})
+    promoted = rep(nodes={FEN_A: order_node(["c7c5", "e7e5"], at=5000)})
+    for a, b in ((stale, promoted), (promoted, stale)):
+        m = merge_payloads(payload(a), payload(b))["repertoires"][0]
+        assert ucis(m) == ["c7c5", "e7e5"]
+        assert m["nodes"][FEN_A]["edgeOrderAt"] == 5000
+    newer = rep(nodes={FEN_A: order_node(["e7e5", "c7c5"], at=6000)})
+    m = merge_payloads(payload(promoted), payload(newer))["repertoires"][0]
+    assert ucis(m) == ["e7e5", "c7c5"]
+
+
+def test_moves_added_elsewhere_follow_the_chosen_order():
+    promoted = rep(nodes={FEN_A: order_node(["c7c5", "e7e5"], at=5000)})
+    other = rep(nodes={FEN_A: order_node(["e7e5", "c7c5", "g7g6"])})  # added 1...g6, never reordered
+    for a, b in ((promoted, other), (other, promoted)):
+        assert ucis(merge_payloads(payload(a), payload(b))["repertoires"][0]) == ["c7c5", "e7e5", "g7g6"]
+
+
+def test_added_sideline_keeps_existing_order_without_any_reordering():
+    old = rep(nodes={FEN_A: order_node(["e7e5", "c7c5"])})
+    extended = rep(nodes={FEN_A: order_node(["e7e5", "c7c5", "a7a6"])})
+    for a, b in ((old, extended), (extended, old)):
+        assert ucis(merge_payloads(payload(a), payload(b))["repertoires"][0]) == ["e7e5", "c7c5", "a7a6"]
+
+
+def test_move_order_merge_commutative_idempotent_associative():
+    p1 = payload(rep(nodes={FEN_A: order_node(["e7e5", "c7c5"])}))
+    p2 = payload(rep(nodes={FEN_A: order_node(["c7c5", "e7e5"], at=5000)}))
+    p3 = payload(rep(nodes={FEN_A: order_node(["e7e5", "c7c5", "g7g6"])}))
+    for a, b in itertools.permutations([p1, p2, p3], 2):
+        assert merge_payloads(a, b) == merge_payloads(b, a)
+    for a in (p1, p2, p3):
+        assert merge_payloads(merge_payloads(a, a), a) == merge_payloads(a, a)
+    for a, b, c in itertools.permutations([p1, p2, p3], 3):
+        assert canon(merge_payloads(merge_payloads(a, b), c)) == canon(merge_payloads(a, merge_payloads(b, c)))
+
+
 def test_stats_move_together_as_a_unit():
     ea = edge("x", gameCount=10, winRate=0.9)
     eb = edge("x", gameCount=5, winRate=0.1, evalCp=30)
@@ -294,7 +349,7 @@ def test_move_added_again_after_deletion_survives():
     deleted = tree_rep(updated=2000, deleted_edges={f"{FEN_B}|d2d4": 2000})
     for a, b in ((readded, deleted), (deleted, readded)):
         m = merge_payloads(payload(a), payload(b))["repertoires"][0]
-        assert [e["uci"] for e in m["nodes"][FEN_B]["edges"]] == ["d2d4", "g1f3"]
+        assert [e["uci"] for e in m["nodes"][FEN_B]["edges"]] == ["g1f3", "d2d4"]
         assert P_X in m["nodes"]
 
 

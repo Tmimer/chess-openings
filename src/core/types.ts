@@ -172,10 +172,15 @@ export interface RepertoireNode {
   fen: NormalizedFen;
   /** Side to move in `fen`. */
   turn: Color;
-  /** Outgoing moves; unique by `uci`. */
+  /** Outgoing moves; unique by `uci`. The first one is the main line. */
   edges: RepertoireEdge[];
   /** FSRS schedule for this node (present on nodes the user must play). */
   card?: FSRSCardState;
+  /**
+   * Epoch ms when the user last changed the order of `edges` (e.g. made a move the main line). Sync keeps the
+   * order from the copy with the latest change. Missing = never reordered.
+   */
+  edgeOrderAt?: number;
 }
 
 /** A complete opening repertoire for one color. */

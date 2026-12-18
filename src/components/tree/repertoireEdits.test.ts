@@ -83,6 +83,15 @@ describe('promoteEdge', () => {
     expect(rep.nodes[START]!.edges.map((e) => e.san)).toEqual(['e4', 'd4', 'c4']);
   });
 
+  it('records when the order changed, so sync keeps it over older copies', () => {
+    const rep = compilePgnToRepertoire('1. e4 (1. d4) *', 'W', 'w', { now: NOW });
+    expect(rep.nodes[START]!.edgeOrderAt).toBeUndefined();
+    const before = Date.now();
+    const next = promoteEdge(rep, START, 'd2d4');
+    expect(next.nodes[START]!.edgeOrderAt).toBeGreaterThanOrEqual(before);
+    expect(next.nodes[START]!.edgeOrderAt).toBe(next.updatedAt);
+  });
+
   it('is a no-op for the main line or unknown moves', () => {
     const rep = compilePgnToRepertoire('1. e4 (1. d4) *', 'W', 'w', { now: NOW });
     expect(promoteEdge(rep, START, 'e2e4')).toBe(rep);
