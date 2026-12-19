@@ -143,6 +143,18 @@ describe('Tier 1 — attempt 1 correct (cold-pass)', () => {
     expect(findBookEdge(nodeBb5, null)).toBeUndefined();
   });
 
+  it('does not accept a side variation marked as a mistake, but does accept a dubious main move', () => {
+    const marked = (nags: number[][]): RepertoireNode => ({
+      ...nodeBb5,
+      edges: nodeBb5.edges.map((e, i) => ({ ...e, nags: nags[i]! })),
+    });
+    for (const nag of [2, 4, 6]) {
+      expect(grade({ node: marked([[], [nag]]), playedUci: 'f1c4' }).status).toBe('second-chance-hint');
+      expect(grade({ node: marked([[nag], []]), playedUci: 'f1b5' }).status).toBe('cold-pass');
+    }
+    expect(grade({ node: marked([[], [5]]), playedUci: 'f1c4' }).status).toBe('cold-pass');
+  });
+
   it('works for a node that has no card yet', () => {
     const bare: RepertoireNode = { ...nodeE4, card: undefined };
     const out = gradeAttempt({
@@ -325,6 +337,31 @@ describe('sessionWeakQueue lock', () => {
     expect(a.sessionWeakQueue).toHaveLength(1);
     const b = grade({ node: applied(node, a), queue: a.sessionWeakQueue });
     expect(b.sessionWeakQueue).toHaveLength(0);
+  });
+
+  it('a missed first try resets the streak even if the second try never happens', () => {
+    const miss = grade({ attemptNumber: 2, playedUci: 'a2a3' });
+    let node = applied(nodeE4, miss);
+    const first = grade({ node, queue: miss.sessionWeakQueue });
+    node = applied(node, first);
+
+    const hint = grade({ node, queue: first.sessionWeakQueue, playedUci: null });
+    expect(hint.card).toBeUndefined();
+    const again = grade({ node, queue: hint.sessionWeakQueue });
+    expect(again.card!.consecutiveColdHits).toBe(1);
+    expect(isSessionComplete(again.sessionWeakQueue)).toBe(false);
+    expect(again.sessionWeakQueue[0]).not.toHaveProperty('streakBroken');
+    const last = grade({ node: applied(node, again), queue: again.sessionWeakQueue });
+    expect(isSessionComplete(last.sessionWeakQueue)).toBe(true);
+  });
+
+  it('keeps the same position in two repertoires apart', () => {
+    const other: RepertoireNode = { ...nodeE4, card: { ...nodeE4.card!, repertoireId: 'rep-2' } };
+    const q1 = grade({ node: nodeE4, attemptNumber: 2 });
+    const q2 = grade({ node: other, attemptNumber: 2, playedUci: 'a2a3', queue: q1.sessionWeakQueue });
+    expect(q2.sessionWeakQueue.map((e) => [e.repertoireId, e.requiredColdHits])).toEqual([['rep-1', 1], ['rep-2', 2]]);
+    const cleared = grade({ node: applied(nodeE4, q1), queue: q2.sessionWeakQueue });
+    expect(cleared.sessionWeakQueue.map((e) => e.repertoireId)).toEqual(['rep-2']);
   });
 
   it('never grants Easy during a re-drill, even when fast and stable', () => {

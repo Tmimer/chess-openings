@@ -22,6 +22,7 @@ import {
   LICHESS_TOKEN_STORAGE_KEY,
   setLichessToken,
 } from './lichessToken';
+import { LichessRateLimitError, LichessRequestGate, LICHESS_COOLDOWN_MS, sharedLichessGate } from './lichessGate';
 import { computeSharpnessAndCliff } from './personalBookEngine';
 import { normalizeFen, STANDARD_START_FEN } from './pgnCompiler';
 import { fromFsrsCard, toNormalizedFen } from './types';
@@ -57,10 +58,13 @@ export {
 
 export const LICHESS_EXPLORER_URL = 'https://explorer.lichess.ovh/lichess';
 export const MASTERS_EXPLORER_URL = 'https://explorer.lichess.ovh/masters';
-export const DEFAULT_RATE_LIMIT_BACKOFF_MS = 60_000;
+export const DEFAULT_RATE_LIMIT_BACKOFF_MS = LICHESS_COOLDOWN_MS;
 export const OPPONENT_CUMULATIVE_COVERAGE_CAP = 0.9;
+/** Sample floor used when a config doesn't set `minCandidateGames` (CONTRACTS.md Section 2.4). */
+export const FALLBACK_MIN_CANDIDATE_GAMES = 500;
+/** Value the builder UI starts with. */
 export const DEFAULT_MIN_CANDIDATE_GAMES = 1000;
-export const MIN_CANDIDATE_GAMES_PRESETS = [250, 500, 1000, 2500, 5000] as const;
+export const MIN_CANDIDATE_GAMES_PRESETS = [500, 1000, 2000, 5000] as const;
 
 /** Raw move entry returned by `https://explorer.lichess.ovh/lichess` or `/masters`. */
 export interface LichessExplorerMove {
@@ -214,6 +218,11 @@ export interface LichessExplorerQueueOptions {
   token?: string | (() => string | undefined);
   /** Optional Storage override for reading `venomrep_lichess_token`. */
   storage?: Pick<Storage, 'getItem'> | null;
+  /**
+   * Gate that keeps Lichess calls one at a time. Pass {@link sharedLichessGate} to take turns with study
+   * downloads and the game export, as {@link defaultExplorerQueue} does. Default: a private one.
+   */
+  gate?: LichessRequestGate;
 }
 
 export interface ExplorerQueryParams {
@@ -227,24 +236,6 @@ export interface ExplorerQueryParams {
   signal?: AbortSignal;
   /** Optional per-request Lichess API token override. */
   token?: string;
-}
-
-function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
 }
 
 /** Build a deterministic cache key and URL for a Lichess Explorer query. */
@@ -276,7 +267,9 @@ export function buildExplorerRequestUrl(
   }
 
   const url = `${endpointUrl}?${search.toString()}`;
-  const cacheKey = `${endpointUrl}|${normFen}|r:${ratings.join(',')}|s:${speeds.join(',')}`;
+  // An answer limited to a few moves must not be served to a caller that asked for more.
+  const movesKey = params.moves !== undefined ? `|m:${params.moves}` : '';
+  const cacheKey = `${endpointUrl}|${normFen}|r:${ratings.join(',')}|s:${speeds.join(',')}${movesKey}`;
   return { url, cacheKey };
 }
 
@@ -285,30 +278,30 @@ export function buildExplorerRequestUrl(
  * and `/masters`.
  *
  * Guarantees:
- *  1. At most 1 request is in flight at any moment (FIFO serialization).
- *  2. Local memory + IndexedDB cache is checked prior to network fetch.
+ *  1. At most 1 request is in flight at any moment (FIFO serialization), across everything that shares
+ *     the same {@link LichessRequestGate}.
+ *  2. Local memory + IndexedDB cache is checked prior to network fetch. Cached answers don't wait in line.
  *  3. HTTP 429 triggers an automatic 60-second backoff while holding the queue lock
- *     before retrying the request.
+ *     before retrying the request. The cooldown also applies to whoever is next if this request gives up.
  */
 export class LichessExplorerQueue {
   private readonly fetchFn: typeof fetch;
-  private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly cache: ExplorerCacheAdapter;
-  private readonly backoffMs: number;
+  private readonly gate: LichessRequestGate;
   private readonly baseUrl: string;
   private readonly maxRetries: number;
   private readonly tokenOrGetter?: string | (() => string | undefined);
   private readonly storage?: Pick<Storage, 'getItem'> | null;
 
-  private tail: Promise<unknown> = Promise.resolve();
-  private activeCount = 0;
-  private maxObservedConcurrency = 0;
-
   constructor(options: LichessExplorerQueueOptions = {}) {
     this.fetchFn = options.fetchFn ?? ((...args) => globalThis.fetch(...args));
-    this.sleepFn = options.sleepFn ?? defaultSleep;
     this.cache = options.cache ?? new DexieExplorerCache();
-    this.backoffMs = options.backoffMs ?? DEFAULT_RATE_LIMIT_BACKOFF_MS;
+    this.gate =
+      options.gate ??
+      new LichessRequestGate({
+        cooldownMs: options.backoffMs ?? DEFAULT_RATE_LIMIT_BACKOFF_MS,
+        ...(options.sleepFn ? { sleepFn: options.sleepFn } : {}),
+      });
     this.baseUrl = options.baseUrl ?? LICHESS_EXPLORER_URL;
     this.maxRetries = options.maxRetries ?? 3;
     this.tokenOrGetter = options.token;
@@ -317,12 +310,12 @@ export class LichessExplorerQueue {
 
   /** Number of currently active in-flight network tasks (0 or 1). */
   get inFlightCount(): number {
-    return this.activeCount;
+    return this.gate.inFlightCount;
   }
 
   /** Peak concurrency observed over the lifetime of this queue (always <= 1). */
   get peakConcurrency(): number {
-    return this.maxObservedConcurrency;
+    return this.gate.peakConcurrency;
   }
 
   /** Access the underlying cache adapter. */
@@ -332,90 +325,61 @@ export class LichessExplorerQueue {
 
   /** Enqueue a Lichess Explorer query through the single-concurrency pipeline. */
   enqueue(params: ExplorerQueryParams): Promise<LichessExplorerResponse> {
-    const run = async (): Promise<LichessExplorerResponse> => {
+    const { url, cacheKey } = buildExplorerRequestUrl(params, this.baseUrl);
+    const cached = Promise.resolve(this.cache.get(cacheKey)).catch(() => undefined);
+
+    // Take the place in line now, so requests go out in call order however long each cache lookup takes.
+    const queued = this.gate.run(async (): Promise<LichessExplorerResponse> => {
       if (params.signal?.aborted) {
         throw params.signal.reason ?? new DOMException('Aborted', 'AbortError');
       }
+      // Look again: an identical request may have filled the cache while this one waited.
+      const hit = (await cached) ?? (await this.cache.get(cacheKey));
+      if (hit !== undefined) return hit;
 
-      const { url, cacheKey } = buildExplorerRequestUrl(params, this.baseUrl);
-      const cached = await this.cache.get(cacheKey);
-      if (cached !== undefined) {
-        return cached;
-      }
-
-      this.activeCount += 1;
-      if (this.activeCount > this.maxObservedConcurrency) {
-        this.maxObservedConcurrency = this.activeCount;
-      }
-
+      const explicitToken =
+        params.token ??
+        (typeof this.tokenOrGetter === 'function' ? this.tokenOrGetter() : this.tokenOrGetter);
+      const headers = buildLichessAuthHeaders(explicitToken, this.storage, { Accept: 'application/json' });
+      let response: Response;
       try {
-        let attempt = 0;
-        for (;;) {
-          if (params.signal?.aborted) {
-            throw params.signal.reason ?? new DOMException('Aborted', 'AbortError');
-          }
-
-          const explicitToken =
-            params.token ??
-            (typeof this.tokenOrGetter === 'function'
-              ? this.tokenOrGetter()
-              : this.tokenOrGetter);
-          const headers = buildLichessAuthHeaders(explicitToken, this.storage, {
-            Accept: 'application/json',
-          });
-
-          const response = await this.fetchFn(url, {
-            method: 'GET',
-            headers,
-            signal: params.signal,
-          });
-
-          if (response.status === 429) {
-            attempt += 1;
-            if (attempt > this.maxRetries) {
-              throw new Error(`Lichess Explorer HTTP 429 rate limit exceeded after ${this.maxRetries} retries`);
-            }
-            await this.sleepFn(this.backoffMs, params.signal);
-            continue;
-          }
-
-          if (response.status === 401) {
-            throw new LichessAuthError(
-              'Lichess Explorer HTTP 401: personal API token is missing or invalid.',
-            );
-          }
-
-          if (!response.ok) {
-            throw new Error(`Lichess Explorer request failed with status ${response.status}`);
-          }
-
-          const data = (await response.json()) as LichessExplorerResponse;
-          const normalizedData: LichessExplorerResponse = {
-            white: data.white ?? 0,
-            draws: data.draws ?? 0,
-            black: data.black ?? 0,
-            moves: Array.isArray(data.moves) ? data.moves : [],
-          };
-          await this.cache.set(cacheKey, normalizedData);
-          return normalizedData;
-        }
-      } finally {
-        this.activeCount -= 1;
+        response = await this.gate.fetchNow(
+          url,
+          { method: 'GET', headers },
+          { fetchFn: this.fetchFn, signal: params.signal, maxRetries: this.maxRetries },
+        );
+      } catch (err) {
+        if (!(err instanceof LichessRateLimitError)) throw err;
+        throw new LichessRateLimitError(
+          err.retryAfterMs,
+          `Lichess Explorer HTTP 429 rate limit exceeded after ${this.maxRetries} retries`,
+        );
       }
-    };
+      if (response.status === 401) {
+        throw new LichessAuthError('Lichess Explorer HTTP 401: personal API token is missing or invalid.');
+      }
+      if (!response.ok) {
+        throw new Error(`Lichess Explorer request failed with status ${response.status}`);
+      }
 
-    const taskPromise = this.tail.then(run, run);
-    // Keep the tail alive even if an individual task rejects.
-    this.tail = taskPromise.then(
-      () => undefined,
-      () => undefined,
-    );
-    return taskPromise;
+      const data = (await response.json()) as LichessExplorerResponse;
+      const normalizedData: LichessExplorerResponse = {
+        white: data.white ?? 0,
+        draws: data.draws ?? 0,
+        black: data.black ?? 0,
+        moves: Array.isArray(data.moves) ? data.moves : [],
+      };
+      await this.cache.set(cacheKey, normalizedData);
+      return normalizedData;
+    });
+    queued.catch(() => undefined); // reported through the returned promise, unless the cache answers first
+
+    return cached.then((hit) => (hit !== undefined && !params.signal?.aborted ? hit : queued));
   }
 }
 
 /** Shared singleton queue used when no custom queue is passed. */
-export const defaultExplorerQueue = new LichessExplorerQueue();
+export const defaultExplorerQueue = new LichessExplorerQueue({ gate: sharedLichessGate });
 
 /* -------------------------------------------------------------------------- */
 /* Part 1.2: Venom Score Calculation                                          */
@@ -464,16 +428,15 @@ function clamp01(value: number): number {
 }
 
 /**
- * Compute the effective minimum candidate games floor scaled gracefully by depth from anchor:
- * `Math.max(100, minCandidateGames * Math.pow(0.5, depthFromAnchor))`.
+ * Games a candidate move needs before it is considered at all. This is a hard floor (CONTRACTS.md Section 2.4):
+ * it does not get lower with depth. Rare lines simply end earlier instead of being decided by 100 games.
+ * The depth parameter is only kept for existing callers.
  */
 export function computeEffectiveMinGames(
-  minCandidateGames = DEFAULT_MIN_CANDIDATE_GAMES,
-  depthFromAnchor = 0,
+  minCandidateGames = FALLBACK_MIN_CANDIDATE_GAMES,
+  _depthFromAnchor = 0,
 ): number {
-  if (minCandidateGames <= 0) return 0;
-  const scaled = minCandidateGames * Math.pow(0.5, Math.max(0, depthFromAnchor));
-  return Math.round(Math.min(minCandidateGames, Math.max(100, scaled)));
+  return Math.max(0, Math.round(minCandidateGames));
 }
 
 /**
@@ -603,7 +566,7 @@ export function computeVenomScore(
 
   const explicitGames = moveStats.moveGames ?? moveStats.gameCount;
   const minReqGames = computeEffectiveMinGames(
-    config.minCandidateGames ?? DEFAULT_MIN_CANDIDATE_GAMES,
+    config.minCandidateGames ?? FALLBACK_MIN_CANDIDATE_GAMES,
     moveStats.depthFromAnchor ?? 0,
   );
 
@@ -723,11 +686,12 @@ export function rankCandidates(
 ): RepertoireEdge[] {
   const totalGames = candidates.reduce((acc, c) => acc + (c.gameCount ?? 0), 0);
 
-  // Best known eval among candidates to derive relative evalDropCp if needed
-  const evals = candidates
-    .map((c) => c.evalCp)
-    .filter((v): v is number => typeof v === 'number');
-  const bestAbsEval = evals.length > 0 ? Math.max(...evals) : undefined;
+  // Best known eval among candidates to derive relative evalDropCp if needed. `evalCp` is White's view; the
+  // side to move after the candidate is the opponent of the player choosing it.
+  const moverEval = (c: RepertoireEdge) =>
+    c.evalCp === undefined ? undefined : c.nextFen.split(' ')[1] === 'w' ? -c.evalCp : c.evalCp;
+  const evals = candidates.map(moverEval).filter((v): v is number => v !== undefined);
+  const bestMoverEval = evals.length > 0 ? Math.max(...evals) : undefined;
 
   const scored = candidates.map((edge) => {
     const winRate = edge.winRate ?? 0.5;
@@ -736,14 +700,17 @@ export function rankCandidates(
       totalGames > 0 && edge.gameCount !== undefined
         ? edge.gameCount / totalGames
         : 0.05;
+    const evalAfter = moverEval(edge);
     const evalDrop =
-      bestAbsEval !== undefined && edge.evalCp !== undefined
-        ? Math.max(0, bestAbsEval - edge.evalCp)
-        : 0;
+      bestMoverEval !== undefined && evalAfter !== undefined ? Math.max(0, bestMoverEval - evalAfter) : 0;
     const score =
       edge.venomScore !== undefined
         ? edge.venomScore
-        : computeVenomScore({ winRate, drawRate, pickRate, evalLossCp: evalDrop }, config, evalDrop);
+        : computeVenomScore(
+            { winRate, drawRate, pickRate, evalLossCp: evalDrop, moveGames: edge.gameCount },
+            config,
+            evalDrop,
+          );
     return {
       edge: { ...edge, venomScore: score },
       score,
@@ -929,8 +896,9 @@ export function selectOpponentReplies(
 
 /**
  * Score and rank candidate user moves at a user node:
- * - Strictly discards candidate moves below `computeEffectiveMinGames(minCandidateGames, depthFromAnchor)`.
- * - Filters out moves exceeding `config.maxEvalDropCp` (Stockfish soundness gate).
+ * - Strictly discards candidate moves with fewer than `config.minCandidateGames` games.
+ * - Filters out moves exceeding `config.maxEvalDropCp` (Stockfish soundness gate). If an evaluator is given but
+ *   has no answer for a move, the move is unverified and left out as well.
  * - Ranks remaining moves by Bayesian/Wilson Venom Score (`'venomous'` / `'sharp'`) or `'solid'` weight.
  */
 export async function rankUserNodeCandidates(
@@ -954,7 +922,7 @@ export async function rankUserNodeCandidates(
   if (totalPositionGames <= 0) return [];
 
   const minReqGames = computeEffectiveMinGames(
-    config.minCandidateGames ?? DEFAULT_MIN_CANDIDATE_GAMES,
+    config.minCandidateGames ?? FALLBACK_MIN_CANDIDATE_GAMES,
     depthFromAnchor,
   );
 
@@ -983,7 +951,9 @@ export async function rankUserNodeCandidates(
     if (engine?.multiPvEvalsCp && engine.multiPvEvalsCp.length > 0) {
       raw.multiPvEvalsCp = engine.multiPvEvalsCp;
     }
-    const evalLossCp = engine?.evalLossCp ?? raw.evalLossCp ?? 0;
+    const knownLossCp = engine?.evalLossCp ?? raw.evalLossCp;
+    if (evaluateMoveDropCp !== undefined && knownLossCp === undefined) continue;
+    const evalLossCp = knownLossCp ?? 0;
     const personalMoveStat = personalNode?.playerMoves[resolved.uci];
 
     const venomScore = computeVenomScore(
@@ -1062,6 +1032,10 @@ const CANONICAL_OPENING_TABIYAS: readonly CanonicalTabiyaSpec[] = [
     pattern: /king['’]?s indian|\bkid\b/i,
     moves: ['d4', 'Nf6', 'c4', 'g6', 'Nc3', 'Bg7', 'e4', 'd6'],
   },
+  {
+    pattern: /\bschlechter\b/i,
+    moves: ['e4', 'e6', 'd4', 'd5', 'Bd3'],
+  },
 ];
 
 const MAX_STEM_TRAIL_PLIES = 16;
@@ -1120,10 +1094,28 @@ function buildStemFromSanMoves(startFen: NormalizedFen, moves: string[]): Openin
 }
 
 /**
+ * The canonical stem from the repertoire's root, or `null` if the repertoire plays something else: an
+ * "Anti-Najdorf" repertoire must not get the Najdorf moves forced into it.
+ * A repertoire that stops somewhere along the stem (or is still empty) does match.
+ */
+function canonicalStemFor(repertoire: Repertoire, moves: string[]): OpeningStemPly[] | null {
+  const trail = buildStemFromSanMoves(normalizeFen(STANDARD_START_FEN), moves);
+  const start = trail.findIndex((step) => step.fenBefore === repertoire.rootFen);
+  if (start < 0) return null;
+  const fromRoot = start === 0 ? trail : buildStemFromSanMoves(repertoire.rootFen, moves.slice(start));
+  for (const step of fromRoot) {
+    const edges = repertoire.nodes[step.fenBefore]?.edges ?? [];
+    if (edges.length === 0) break;
+    if (!edges.some((e) => e.uci === step.uci)) return null;
+  }
+  return fromRoot;
+}
+
+/**
  * Detect the defining opening stem / tabiya for a repertoire.
- * Matches canonical tabiyas (Smith-Morra, Scotch Gambit, Najdorf, KID) or walks
- * the repertoire's trunk from `rootFen`, returning both the full walkable trail
- * (so the user can `+`/`-` locked plies) and the default locked ply count.
+ * Matches canonical tabiyas (Smith-Morra, Scotch Gambit, Najdorf, KID, French Schlechter) by name, as long as
+ * the repertoire really follows them, or walks the repertoire's trunk from `rootFen`, returning both the full
+ * walkable trail (so the user can `+`/`-` locked plies) and the default locked ply count.
  */
 export function detectOpeningStem(
   repertoire?: Repertoire | null,
@@ -1132,17 +1124,22 @@ export function detectOpeningStem(
 ): DetectedOpeningStem {
   const rootFen = repertoire?.rootFen ?? normalizeFen(fallbackRootFen ?? STANDARD_START_FEN);
   const labelToMatch = `${repertoire?.id ?? ''} ${repertoire?.name ?? ''} ${nameHint ?? ''}`.trim();
-  const canonical = CANONICAL_OPENING_TABIYAS.find(
-    (spec) => (spec.id && repertoire?.id === spec.id) || spec.pattern.test(labelToMatch),
+  const spec = CANONICAL_OPENING_TABIYAS.find(
+    (s) => (s.id && repertoire?.id === s.id) || s.pattern.test(labelToMatch),
   );
+  const canonicalTrail = !spec
+    ? null
+    : repertoire
+      ? canonicalStemFor(repertoire, spec.moves)
+      : buildStemFromSanMoves(normalizeFen(STANDARD_START_FEN), spec.moves);
+  const canonical = canonicalTrail !== null;
 
   const fullTrail: OpeningStemPly[] = [];
   const seenFens = new Set<NormalizedFen>();
   let cursorFen: NormalizedFen = rootFen;
   let defaultLockedPlyCount = 0;
 
-  if (canonical) {
-    const canonicalTrail = buildStemFromSanMoves(normalizeFen(STANDARD_START_FEN), canonical.moves);
+  if (canonicalTrail) {
     for (const step of canonicalTrail) {
       seenFens.add(step.fenBefore);
       fullTrail.push(step);
@@ -1347,7 +1344,7 @@ export async function scanRepertoireGaps(
     if (totalPositionGames <= 0) continue;
 
     const minOppGames = computeEffectiveMinGames(
-      opts.config.minCandidateGames ?? DEFAULT_MIN_CANDIDATE_GAMES,
+      opts.config.minCandidateGames ?? FALLBACK_MIN_CANDIDATE_GAMES,
       current.depth,
     );
 
@@ -1361,6 +1358,23 @@ export async function scanRepertoireGaps(
       const childUserNode = rep.nodes[reply.nextFen];
       const hasUserReply = Boolean(recordedOppEdge && childUserNode && childUserNode.edges.length > 0);
       if (hasUserReply) continue;
+
+      if (childUserNode && childUserNode.edges.length > 0) {
+        // Already answered through another move order: only the link is missing, not a new reply.
+        gaps.push({
+          opponentNodeFen: node.fen,
+          depthFromAnchor: current.depth,
+          moveHistorySan: [...current.lineSan, reply.san],
+          opponentMoveUci: reply.uci,
+          opponentMoveSan: reply.san,
+          userTargetFen: reply.nextFen,
+          opponentMoveGames: oppGames,
+          opponentPickRate: oppGames / totalPositionGames,
+          recommendedReply: childUserNode.edges[0],
+          topCandidates: childUserNode.edges.slice(0, 3),
+        });
+        continue;
+      }
 
       const userResponse = await fetchPositionExplorer(reply.nextFen);
       const rankedReplies = await rankUserNodeCandidates(
@@ -1403,6 +1417,10 @@ export async function scanRepertoireGaps(
  * - In `'auto'` mode (default), commits the best candidate at each user node and crawls to
  *   `config.maxDepthPlies`. In `'cyborg'` mode, returns the top 3 candidates at the first user node
  *   for interactive selection.
+ *
+ * Extending an existing repertoire never changes what is there: recorded moves keep their place, comments,
+ * marks and cards; everything before the anchor is locked; and a root position that already has your move
+ * gets no second one. Without any anchor, building starts at the repertoire's tabiya.
  */
 export async function autoBuildRepertoireBranch(
   opts: AutoBuildBranchOptions,
@@ -1455,7 +1473,8 @@ export async function autoBuildRepertoireBranch(
 
   // Resolve locked stem and search anchor FEN so pre-anchor moves are never altered
   let effectiveStem: OpeningStemPly[] = opts.lockedStem ?? [];
-  if (!opts.lockedStem && opts.anchorMode === 'tabiya' && opts.repertoire) {
+  const hasExplicitAnchor = (opts.anchorFen ?? opts.fen ?? opts.rootFen) !== undefined;
+  if (!opts.lockedStem && opts.repertoire && (opts.anchorMode === 'tabiya' || !hasExplicitAnchor)) {
     const detected = detectOpeningStem(opts.repertoire, fallbackStartFen);
     effectiveStem = detected.fullTrail.slice(0, detected.defaultLockedPlyCount);
   }
@@ -1480,6 +1499,7 @@ export async function autoBuildRepertoireBranch(
       (effectiveStem.length > 0 ? effectiveStem[effectiveStem.length - 1]!.fenAfter : fallbackStartFen),
   );
   ensureNode(startFen);
+  for (const step of findSanPathToFen(opts.repertoire, startFen)) lockedPreAnchorFens.add(step.fenBefore);
 
   let topCandidates: RepertoireEdge[] = [];
   let capturedTopCandidates = false;
@@ -1522,12 +1542,7 @@ export async function autoBuildRepertoireBranch(
         });
       }
       ensureNode(gap.recommendedReply.nextFen);
-      const existingIdx = userNode.edges.findIndex((e) => e.uci === gap.recommendedReply!.uci);
-      if (existingIdx >= 0) {
-        userNode.edges[existingIdx] = gap.recommendedReply;
-      } else {
-        userNode.edges.push(gap.recommendedReply);
-      }
+      upsertBuiltEdge(userNode, gap.recommendedReply);
     }
 
     for (const node of Object.values(nodes)) {
@@ -1540,6 +1555,7 @@ export async function autoBuildRepertoireBranch(
     }
 
     const repertoire: Repertoire = {
+      ...opts.repertoire,
       id,
       name,
       color,
@@ -1635,16 +1651,18 @@ export async function autoBuildRepertoireBranch(
         return;
       }
 
+      // The first move of an existing repertoire is the user's choice: build behind it, not next to it.
+      const ownRootMoves = fen === rootFen ? (opts.repertoire?.nodes[rootFen]?.edges ?? []) : [];
+      if (ownRootMoves.length > 0) {
+        for (const move of ownRootMoves) await crawl(move.nextFen, ply + 1);
+        return;
+      }
+
       const best = ranked[0];
       if (!best) return;
 
       ensureNode(best.nextFen);
-      const existingIdx = node.edges.findIndex((e) => e.uci === best.uci);
-      if (existingIdx >= 0) {
-        node.edges[existingIdx] = best;
-      } else {
-        node.edges.push(best);
-      }
+      upsertBuiltEdge(node, best);
 
       await crawl(best.nextFen, ply + 1);
     } else {
@@ -1674,6 +1692,7 @@ export async function autoBuildRepertoireBranch(
   }
 
   const repertoire: Repertoire = {
+    ...opts.repertoire,
     id,
     name,
     color,
@@ -1690,6 +1709,21 @@ export async function autoBuildRepertoireBranch(
     ...(gapsFound ? { gapsFound } : {}),
     ...(usedFallback ? { usedFallback: true } : {}),
   };
+}
+
+/** Add a built move. If it is already recorded, only its statistics are refreshed. */
+function upsertBuiltEdge(node: RepertoireNode, built: RepertoireEdge): void {
+  const index = node.edges.findIndex((e) => e.uci === built.uci);
+  const existing = node.edges[index];
+  if (!existing) {
+    node.edges.push(built);
+    return;
+  }
+  const { gameCount, winRate, drawRate, venomScore, evalCp } = built;
+  const stats = Object.fromEntries(
+    Object.entries({ gameCount, winRate, drawRate, venomScore, evalCp }).filter(([, v]) => v !== undefined),
+  );
+  node.edges[index] = { ...existing, ...stats };
 }
 
 /** Build a complete repertoire (Phase 0 contract wrapper around `autoBuildRepertoireBranch`). */

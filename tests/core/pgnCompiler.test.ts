@@ -48,8 +48,8 @@ describe('normalizeFen', () => {
     expect(normalizeFen('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1')).toBe(
       'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -',
     );
-    // Plain 4-field normalization (types.ts) would have kept the pseudo square:
-    expect(toNormalizedFen('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1')).toContain('e3');
+    // toNormalizedFen (types.ts) follows the same rule.
+    expect(toNormalizedFen('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1')).not.toContain('e3');
   });
 
   it('keeps the en-passant square when a legal capture exists', () => {

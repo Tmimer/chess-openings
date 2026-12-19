@@ -1,3 +1,4 @@
+import { Chess } from 'chess.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_RATE_LIMIT_BACKOFF_MS,
@@ -6,6 +7,7 @@ import {
   LichessAuthError,
   LichessExplorerQueue,
   autoBuildRepertoireBranch,
+  buildExplorerRequestUrl,
   buildRepertoire,
   computeBayesianSmoothedWinRate,
   computeEffectiveMinGames,
@@ -19,6 +21,8 @@ import {
   scanRepertoireGaps,
   setLichessToken,
 } from '../../src/core/lichessAutoBuilder';
+import { synthesizeFallbackExplorerResponse } from '../../src/core/explorerFallback';
+import { LichessRequestGate } from '../../src/core/lichessGate';
 import { createEmptyPersonalBook, indexGamesBatch } from '../../src/core/personalBookEngine';
 import type { LichessExplorerResponse } from '../../src/core/lichessAutoBuilder';
 import { compilePgnToRepertoire, normalizeFen, STANDARD_START_FEN } from '../../src/core/pgnCompiler';
@@ -181,6 +185,94 @@ describe('LichessExplorerQueue — rate-limit serialization, caching, and 429 ba
       'fetch-200:pos1',
       'fetch-200:pos2',
     ]);
+  });
+});
+
+describe('LichessExplorerQueue — cooldown and cache edge cases', () => {
+  const POSITION: LichessExplorerResponse = {
+    white: 1,
+    draws: 0,
+    black: 0,
+    moves: [{ uci: 'e2e4', san: 'e4', white: 1, draws: 0, black: 0 }],
+  };
+  const AFTER_E4 = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1';
+  const cache = (name: string) => new DexieExplorerCache(`cache-${name}-${Date.now()}`);
+
+  it('remembers the cooldown after giving up, so the next request waits too', async () => {
+    const log: string[] = [];
+    let answers = 0;
+    const queue = new LichessExplorerQueue({
+      fetchFn: (async () => {
+        log.push('fetch');
+        answers += 1;
+        return answers <= 2 ? new Response('', { status: 429 }) : makeJsonResponse(POSITION);
+      }) as unknown as typeof fetch,
+      sleepFn: async (ms) => void log.push(ms > 59_000 ? 'cooldown' : `sleep ${ms}`),
+      maxRetries: 1,
+      cache: cache('giveup'),
+    });
+    const first = queue.enqueue({ fen: STANDARD_START_FEN });
+    const second = queue.enqueue({ fen: AFTER_E4 });
+    await expect(first).rejects.toThrow(/429/);
+    await second;
+    expect(log).toEqual(['fetch', 'cooldown', 'fetch', 'cooldown', 'fetch']);
+  });
+
+  it('answers cached positions at once while another request sits out the cooldown', async () => {
+    let release = () => {};
+    const shared = cache('during');
+    let limited = false;
+    const queue = new LichessExplorerQueue({
+      fetchFn: (async () => (limited ? new Response('', { status: 429 }) : makeJsonResponse(POSITION))) as unknown as typeof fetch,
+      sleepFn: () => new Promise<void>((resolve) => (release = resolve)),
+      cache: shared,
+    });
+    await queue.enqueue({ fen: STANDARD_START_FEN });
+    limited = true;
+    const blocked = queue.enqueue({ fen: AFTER_E4 });
+    await new Promise((r) => setTimeout(r, 20));
+    await expect(queue.enqueue({ fen: STANDARD_START_FEN })).resolves.toEqual(POSITION);
+    limited = false;
+    release();
+    await expect(blocked).resolves.toEqual(POSITION);
+  });
+
+  it('sends identical simultaneous requests once', async () => {
+    const fetchFn = vi.fn(async () => makeJsonResponse(POSITION));
+    const queue = new LichessExplorerQueue({ fetchFn: fetchFn as unknown as typeof fetch, cache: cache('same') });
+    await Promise.all([1, 2, 3].map(() => queue.enqueue({ fen: STANDARD_START_FEN })));
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not reuse an answer that was limited to fewer moves', () => {
+    const key = (moves?: number) => buildExplorerRequestUrl({ fen: STANDARD_START_FEN, moves }).cacheKey;
+    expect(new Set([key(), key(5), key(12)]).size).toBe(3);
+  });
+
+  it('gives a position one cache key with or without a useless en-passant square', () => {
+    const key = (fen: string) => buildExplorerRequestUrl({ fen }).cacheKey;
+    expect(key(AFTER_E4.replace('KQkq -', 'KQkq e3'))).toBe(key(AFTER_E4));
+  });
+
+  it('takes turns with everything else on the same gate', async () => {
+    const gate = new LichessRequestGate();
+    let active = 0;
+    let peak = 0;
+    const fetchFn = (async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((r) => setTimeout(r, 5));
+      active -= 1;
+      return makeJsonResponse(POSITION);
+    }) as unknown as typeof fetch;
+    const queue = new LichessExplorerQueue({ fetchFn, gate, cache: cache('gate') });
+    await Promise.all([
+      queue.enqueue({ fen: STANDARD_START_FEN }),
+      gate.fetch('https://lichess.org/api/study/x.pgn', {}, { fetchFn }),
+      queue.enqueue({ fen: AFTER_E4 }),
+    ]);
+    expect(peak).toBe(1);
+    expect(gate.peakConcurrency).toBe(1);
   });
 });
 
@@ -518,9 +610,10 @@ describe('Minimum Sample Size Gate, Bayesian/Wilson Win Rate & Opening Tabiya An
     expect(computeBayesianSmoothedWinRate(1, 1)).toBeCloseTo(251 / 501, 4);
     expect(computeWilsonLowerBound(1, 1)).toBeLessThan(0.25);
     expect(computeSampleConfidenceBonus(10)).toBeLessThan(computeSampleConfidenceBonus(2500));
-    expect(computeEffectiveMinGames(1000, 0)).toBe(1000);
-    expect(computeEffectiveMinGames(1000, 1)).toBe(500);
-    expect(computeEffectiveMinGames(1000, 4)).toBe(100);
+    // A hard floor: the same at every depth, 500 if not configured.
+    expect([0, 1, 4, 20].map((depth) => computeEffectiveMinGames(1000, depth))).toEqual([1000, 1000, 1000, 1000]);
+    expect(computeEffectiveMinGames()).toBe(500);
+    expect(computeEffectiveMinGames(-5)).toBe(0);
 
     const response: LichessExplorerResponse = {
       white: 25_000,
@@ -624,6 +717,175 @@ describe('Minimum Sample Size Gate, Bayesian/Wilson Win Rate & Opening Tabiya An
     // Continuation after 4.Nxc3 ...Nc6 includes the venomous continuation
     const postStemUserNode = result.repertoire.nodes[after4Nxc3Nc6]!;
     expect(postStemUserNode.edges.some((e) => e.san === 'Bc4')).toBe(true);
+  });
+
+  describe('extending an existing repertoire', () => {
+    const fenAfter = (...moves: string[]) => {
+      const board = new Chess();
+      moves.forEach((m) => board.move(m));
+      return normalizeFen(board.fen());
+    };
+    const START = normalizeFen(STANDARD_START_FEN);
+    const popular = (uci: string, san: string, score = 0.5) => ({
+      uci,
+      san,
+      white: Math.round(10_000 * score),
+      draws: 500,
+      black: Math.round(10_000 * (1 - score)),
+      evalLossCp: 0,
+    });
+    /** Explorer with the given moves per position; records which positions were asked for. */
+    const explorer = (positions: Record<string, LichessExplorerResponse['moves']>) => {
+      const asked: string[] = [];
+      const queue = new LichessExplorerQueue({
+        cache: new DexieExplorerCache(`cache-ext-${Math.random()}`),
+        fetchFn: (async (input: RequestInfo | URL) => {
+          const fen = normalizeFen(new URL(String(input)).searchParams.get('fen')!);
+          asked.push(fen);
+          return makeJsonResponse({ white: 0, draws: 0, black: 0, moves: positions[fen] ?? [] });
+        }) as unknown as typeof fetch,
+      });
+      return { queue, asked };
+    };
+    const rep = (pgn: string, name = 'Mine', color: 'w' | 'b' = 'w') =>
+      compilePgnToRepertoire(`${pgn} *`, name, color, { id: 'mine' });
+    const sansAt = (r: { nodes: Record<string, { edges: Array<{ san: string }> }> }, fen: string) =>
+      r.nodes[fen]?.edges.map((e) => e.san);
+
+    it('only refreshes statistics of a move that is already recorded', async () => {
+      const mine = rep('1. e4 e5 2. Nf3! { my plan [%cal Gf3e5] } Nc6');
+      mine.deletedEdges = { 'x|y': 5 };
+      const at = fenAfter('e4', 'e5');
+      const { queue } = explorer({ [at]: [popular('g1f3', 'Nf3', 0.6)] });
+      const { repertoire } = await autoBuildRepertoireBranch({
+        color: 'w', repertoire: mine, anchorMode: 'current-board', anchorFen: at, config: { ...BASE_CONFIG, maxDepthPlies: 1 }, queue,
+      });
+      const [before] = mine.nodes[at]!.edges;
+      const [after] = repertoire.nodes[at]!.edges;
+      expect(after).toMatchObject({ comment: 'my plan', nags: [1], annotations: before!.annotations, gameCount: 10_500 });
+      expect(after!.venomScore).toBeGreaterThan(0);
+      expect(repertoire.nodes[at]!.card).toEqual(mine.nodes[at]!.card);
+      expect(repertoire.deletedEdges).toEqual({ 'x|y': 5 });
+    });
+
+    it('never adds a second first move: without an anchor it starts behind the trunk', async () => {
+      const mine = rep('1. e4 e5 2. Nf3 (2. Bc4) Nc6');
+      const { queue, asked } = explorer({
+        [START]: [popular('d2d4', 'd4', 0.9)],
+        [fenAfter('e4', 'e5')]: [popular('b1c3', 'Nc3', 0.6)],
+      });
+      const { repertoire } = await autoBuildRepertoireBranch({ color: 'w', repertoire: mine, config: BASE_CONFIG, queue });
+      expect(sansAt(repertoire, START)).toEqual(['e4']);
+      expect(asked).not.toContain(START);
+    });
+
+    it('builds behind the existing first move even when asked to start at the root', async () => {
+      const mine = rep('1. e4 e5');
+      const { queue } = explorer({
+        [START]: [popular('d2d4', 'd4', 0.9)],
+        [fenAfter('e4')]: [popular('c7c5', 'c5')],
+        [fenAfter('e4', 'c5')]: [popular('g1f3', 'Nf3')],
+      });
+      const { repertoire } = await autoBuildRepertoireBranch({
+        color: 'w', repertoire: mine, anchorMode: 'current-board', anchorFen: START, config: BASE_CONFIG, queue,
+      });
+      expect(sansAt(repertoire, START)).toEqual(['e4']);
+      expect(sansAt(repertoire, fenAfter('e4', 'c5'))).toEqual(['Nf3']);
+    });
+
+    it('locks the moves before an anchor, even if a line transposes back into them', async () => {
+      const mine = rep('1. Nf3 Nf6 2. Ng1 Ng8');
+      const anchor = fenAfter('Nf3', 'Nf6');
+      const { queue, asked } = explorer({
+        [anchor]: [popular('f3g1', 'Ng1')],
+        [fenAfter('Nf3', 'Nf6', 'Ng1')]: [popular('f6g8', 'Ng8')],
+        [START]: [popular('d2d4', 'd4', 0.9)],
+      });
+      const { repertoire } = await autoBuildRepertoireBranch({
+        color: 'w', repertoire: mine, anchorMode: 'current-board', anchorFen: anchor, config: { ...BASE_CONFIG, maxDepthPlies: 6 }, queue,
+      });
+      expect(sansAt(repertoire, START)).toEqual(['Nf3']);
+      expect(asked).not.toContain(START);
+    });
+
+    it('does not force an opening into a repertoire that only has its name', () => {
+      const anti = rep('1. e4 c5 2. Nf3 d6 3. Bb5+ Bd7', 'Anti-Najdorf');
+      expect(detectOpeningStem(anti).fullTrail.map((s) => s.san)).toEqual(['e4', 'c5', 'Nf3', 'd6', 'Bb5+', 'Bd7']);
+      const short = rep('1. e4 c5 2. Nf3 d6', 'Najdorf', 'b');
+      expect(detectOpeningStem(short).defaultLockedPlyCount).toBe(10);
+      const fromSicilian = compilePgnToRepertoire(
+        '[FEN "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"]\n\n2. d4 cxd4 3. c3 *', 'Smith-Morra', 'w',
+      );
+      expect(detectOpeningStem(fromSicilian).fullTrail.map((s) => s.san)).toEqual(['d4', 'cxd4', 'c3', 'dxc3', 'Nxc3']);
+      expect(detectOpeningStem(null, undefined, 'French Schlechter').tabiyaFen).toBe(fenAfter('e4', 'e6', 'd4', 'd5', 'Bd3'));
+    });
+
+    it('fill-gaps starts at the tabiya and links replies that transpose into known positions', async () => {
+      const mine = rep('1. e4 e5 2. Nf3 Nc6 (2... d6 3. d4 Nc6 4. h3) (2... a6 3. d4 d6)');
+      const tabiya = fenAfter('e4', 'e5', 'Nf3');
+      const viaA6 = fenAfter('e4', 'e5', 'Nf3', 'a6', 'd4');
+      const known = fenAfter('e4', 'e5', 'Nf3', 'd6', 'd4');
+      const { queue, asked } = explorer({
+        [tabiya]: [popular('b8c6', 'Nc6'), popular('d7d6', 'd6'), popular('a7a6', 'a6')],
+        [fenAfter('e4', 'e5', 'Nf3', 'Nc6')]: [popular('f1b5', 'Bb5')],
+      });
+      const { repertoire, gapsFound } = await autoBuildRepertoireBranch({
+        color: 'w', repertoire: mine, anchorMode: 'fill-gaps', config: { ...BASE_CONFIG, maxDepthPlies: 4 }, queue,
+      });
+      expect(asked).not.toContain(fenAfter('e4'));
+      expect(gapsFound!.map((g) => g.opponentMoveSan)).toEqual(['Nc6']);
+      expect(sansAt(repertoire, fenAfter('e4', 'e5', 'Nf3', 'Nc6'))).toEqual(['Bb5']);
+      expect([viaA6, known].every((f) => repertoire.nodes[f])).toBe(true);
+
+      // 1. d4 d5 2. c4 and 1. c4: ...d5 leads to a position that already has an answer (2. d4 transposes).
+      const english = rep('1. c4 c5 (1... e6 2. d4 d5 3. Nc3) (1... d5 2. d4) 2. Nf3');
+      const afterC4D5D4 = fenAfter('c4', 'd5', 'd4');
+      const { queue: q2 } = explorer({ [afterC4D5D4]: [popular('e7e6', 'e6')] });
+      const gaps = await scanRepertoireGaps({ repertoire: english, config: BASE_CONFIG, anchorFen: afterC4D5D4, queue: q2 });
+      expect(gaps).toHaveLength(1);
+      expect(gaps[0]!.recommendedReply!.san).toBe('Nc3');
+    });
+  });
+
+  describe('soundness and color', () => {
+    const fen = normalizeFen('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1');
+    const response = (): LichessExplorerResponse => ({
+      white: 0,
+      draws: 0,
+      black: 0,
+      moves: [
+        { uci: 'c7c5', san: 'c5', white: 4000, draws: 1000, black: 5000 },
+        { uci: 'f7f5', san: 'f5', white: 1000, draws: 100, black: 3000 },
+      ],
+    });
+
+    it('leaves out moves the engine could not verify', async () => {
+      const ranked = await rankUserNodeCandidates(fen, 'b', response(), BASE_CONFIG, (_f, uci) => (uci === 'c7c5' ? 0 : undefined));
+      expect(ranked.map((e) => e.san)).toEqual(['c5']);
+      const withoutEngine = await rankUserNodeCandidates(fen, 'b', response(), BASE_CONFIG);
+      expect(withoutEngine).toHaveLength(2);
+    });
+
+    it('rankCandidates reads evaluations from the mover\'s side and applies the sample gate', () => {
+      const edge = (uci: string, san: string, nextFen: string, evalCp: number, gameCount: number) => ({
+        uci, san, nextFen: normalizeFen(nextFen), nags: [], annotations: { arrows: [], circles: [] }, evalCp, gameCount, winRate: 0.5, drawRate: 0.1,
+      });
+      const c5 = edge('c7c5', 'c5', 'rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2', 30, 5000);
+      const f5 = edge('f7f5', 'f5', 'rnbqkbnr/ppppp1pp/8/5p2/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2', 130, 5000);
+      const e5 = edge('e7e5', 'e5', 'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2', 30, 20);
+      expect(rankCandidates([f5, c5, e5], BASE_CONFIG).map((e) => e.san)).toEqual(['c5']);
+    });
+
+    it('does not build on a single personal game when Lichess is unavailable', async () => {
+      const personal = createEmptyPersonalBook({ username: 'Hero', platform: 'chesscom', color: 'w' });
+      indexGamesBatch(['[White "Hero"][Black "V"][Result "1-0"]\n1. h4 d5 1-0'], personal);
+      const fallback = await synthesizeFallbackExplorerResponse({
+        fen: STANDARD_START_FEN, personalBook: personal, evaluateMultiPv: async () => [],
+      });
+      expect(fallback.moves.map((m) => m.san)).toEqual(['h4']);
+      const ranked = await rankUserNodeCandidates(normalizeFen(STANDARD_START_FEN), 'w', fallback, BASE_CONFIG, undefined, personal, 4);
+      expect(ranked).toEqual([]);
+    });
   });
 
   it('scans uncovered opponent replies after the tabiya in scanRepertoireGaps (Mode C)', async () => {

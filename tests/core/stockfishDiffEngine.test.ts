@@ -156,6 +156,140 @@ describe('StockfishUciBridge — MultiPV 3, cancellation (stop), and WASM fallba
     expect(secondResult.scoreCp).toBe(42);
   });
 
+  describe('rapid navigation', () => {
+    const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+    const AFTER_E4 = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1';
+    const AFTER_E5 = 'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2';
+    const searches = (commands: string[]) => commands.filter((c) => c.startsWith('position'));
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+
+    /** Engine that searches until `stop`, and then answers (a moment later, like a real worker). */
+    const slowWorker = () => {
+      const mock = createMockUciWorker(() => {}, { autoEmitBestMoveOnStop: false });
+      const post = mock.worker.postMessage.bind(mock.worker);
+      mock.worker.postMessage = (cmd) => {
+        post(cmd);
+        if (cmd === 'stop') setTimeout(() => mock.emit('bestmove e2e4'), 1);
+      };
+      return mock;
+    };
+
+    it('settles every superseded request and searches only the first and the newest position', async () => {
+      const { worker, receivedCommands, emit } = slowWorker();
+      const bridge = new StockfishUciBridge(worker);
+      const first = bridge.evaluatePosition(START);
+      await settle();
+      const second = bridge.evaluatePosition(AFTER_E4);
+      const third = bridge.evaluatePosition(AFTER_E5);
+      expect((await second).cancelled).toBe(true); // used to hang forever
+      expect((await first).cancelled).toBe(true);
+      await settle();
+      emit('info depth 12 multipv 1 score cp 20 pv g1f3 b8c6');
+      emit('bestmove g1f3');
+      expect(await third).toMatchObject({ bestMoveUci: 'g1f3', cancelled: false });
+      expect(searches(receivedCommands)).toEqual([`position fen ${START}`, `position fen ${AFTER_E5}`]);
+    });
+
+    it('drops late output of the previous position', async () => {
+      const { worker, emit } = createMockUciWorker(() => {});
+      const bridge = new StockfishUciBridge(worker);
+      const first = bridge.evaluatePosition(START);
+      await settle();
+      const second = bridge.evaluatePosition(AFTER_E4);
+      await first;
+      emit('info depth 20 multipv 1 score cp 999 pv e2e4 e7e5');
+      emit('info depth 20 multipv 2 score cp 998 pv d2d4 d7d5');
+      emit('bestmove e2e4');
+      emit('info depth 3 multipv 1 score cp -30 pv e7e5 g1f3');
+      emit('bestmove e2e4');
+      emit('bestmove e7e5');
+      expect(await second).toMatchObject({ bestMoveUci: 'e7e5', scoreCp: -30, pv: ['e7e5', 'g1f3'], cancelled: false });
+      expect((await second).lines).toHaveLength(1);
+    });
+
+    it('aborting stops a running search, rejects at once and leaves the bridge usable', async () => {
+      const { worker, receivedCommands, emit } = slowWorker();
+      const bridge = new StockfishUciBridge(worker);
+      const controller = new AbortController();
+      const running = bridge.evaluatePosition(START, { signal: controller.signal });
+      await settle();
+      controller.abort();
+      await expect(running).rejects.toMatchObject({ name: 'AbortError' });
+      expect(receivedCommands.at(-1)).toBe('stop');
+
+      const next = bridge.evaluatePosition(AFTER_E4);
+      await new Promise((r) => setTimeout(r, 5));
+      emit('info depth 5 multipv 1 score cp 1 pv e7e5');
+      emit('bestmove e7e5');
+      expect((await next).bestMoveUci).toBe('e7e5');
+    });
+
+    it('aborting a waiting request only removes that request', async () => {
+      const { worker, receivedCommands } = slowWorker();
+      const bridge = new StockfishUciBridge(worker);
+      const first = bridge.evaluatePosition(START);
+      await settle();
+      const controller = new AbortController();
+      const waiting = bridge.evaluatePosition(AFTER_E4, { signal: controller.signal });
+      controller.abort();
+      await expect(waiting).rejects.toMatchObject({ name: 'AbortError' });
+      await first;
+      await settle();
+      expect(searches(receivedCommands)).toHaveLength(1);
+      await expect(bridge.evaluatePosition(START, { signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    });
+
+    it('a superseded comparison rejects and starts no second search', async () => {
+      const { worker, receivedCommands } = slowWorker();
+      const bridge = new StockfishUciBridge(worker);
+      const comparison = compareMoves(START, 'a2a3', 'e2e4', { bridge });
+      await settle();
+      const newer = bridge.evaluatePosition(AFTER_E5);
+      await expect(comparison).rejects.toMatchObject({ name: 'AbortError' });
+      await settle();
+      expect(searches(receivedCommands)).toHaveLength(2);
+      bridge.terminate();
+      expect((await newer).cancelled).toBe(true);
+    });
+  });
+
+  it('goes back to its own MultiPV after a search with a different one', async () => {
+    const { worker, receivedCommands } = createMockUciWorker((_pos, _go, emit) => {
+      emit('info depth 1 multipv 1 score cp 0 pv e2e4');
+      emit('bestmove e2e4');
+    });
+    const bridge = new StockfishUciBridge(worker, 3);
+    const fen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+    await bridge.evaluatePosition(fen, { multiPv: 1 });
+    await bridge.evaluatePosition(fen);
+    await bridge.evaluatePosition(fen);
+    expect(receivedCommands.filter((c) => c.includes('MultiPV'))).toEqual([
+      'setoption name MultiPV value 3',
+      'setoption name MultiPV value 1',
+      'setoption name MultiPV value 3',
+    ]);
+  });
+
+  it('keeps an exact score over a later bound', async () => {
+    const { worker } = createMockUciWorker((_pos, _go, emit) => {
+      emit('info depth 10 multipv 1 score cp 25 pv e2e4');
+      emit('info depth 11 multipv 1 score cp 90 lowerbound pv e2e4');
+      emit('bestmove e2e4');
+    });
+    const res = await new StockfishUciBridge(worker).evaluatePosition('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1');
+    expect(res.scoreCp).toBe(25);
+  });
+
+  it('rejects instead of hanging when the engine script cannot be loaded', async () => {
+    const { worker } = createMockUciWorker(() => {});
+    const bridge = new StockfishUciBridge(worker);
+    const fen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+    const running = bridge.evaluatePosition(fen);
+    worker.onerror!({ message: '404' } as ErrorEvent);
+    await expect(running).rejects.toThrow('The chess engine could not be loaded: 404');
+    await expect(bridge.evaluatePosition(fen)).rejects.toThrow('could not be loaded');
+  });
+
   it('falls back cleanly when WASM binary is not loaded in unit test environments', async () => {
     const fallbackWorker = createFallbackUciWorker();
     const bridge = new StockfishUciBridge(fallbackWorker, 3);
@@ -390,6 +524,13 @@ describe('compareMoves — refutation extraction and 4-ply visual board diffing'
       ),
     ).toBe(true);
     expect(diff.squareDiffs.some((d) => d.status === 'lost-control')).toBe(true);
+  });
+
+  it('reports no refutation after a checkmating move', async () => {
+    const beforeMate = 'rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2';
+    const bridge = new StockfishUciBridge(createFallbackUciWorker(), 3);
+    const diff = await compareMoves(beforeMate, 'd8h4', 'd7d5', 4, bridge);
+    expect(diff).toMatchObject({ refutationMoveUci: '', refutationSan: '', userPv: [] });
   });
 
   it('negates side-to-move scores even when the user move is better than the book move', async () => {

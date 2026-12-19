@@ -56,7 +56,8 @@ export class VenomRepDB extends Dexie {
  * new ones:
  * - `deletedEdges` from both copies are kept (latest deletion time per move);
  * - a move that `prev` didn't have gets `addedAt = now`, so a move re-added after a deletion survives sync;
- * - a move both copies have keeps its `addedAt`.
+ * - a move both copies have keeps its `addedAt`;
+ * - a comment that changed gets `commentAt = now`, so the edit wins over older copies.
  */
 export function withEditHistory(prev: Repertoire | undefined, next: Repertoire, now: number): Repertoire {
   if (!prev) return next;
@@ -75,9 +76,17 @@ export function withEditHistory(prev: Repertoire | undefined, next: Repertoire, 
           ? (edge.addedAt ?? before.addedAt)
           : Math.max(edge.addedAt, before.addedAt)
         : (edge.addedAt ?? now);
-      if (addedAt === edge.addedAt) return edge;
+      const commentEdited =
+        before !== undefined &&
+        (before.comment ?? '') !== (edge.comment ?? '') &&
+        (edge.commentAt ?? 0) <= (before.commentAt ?? 0);
+      if (addedAt === edge.addedAt && !commentEdited) return edge;
       changed = true;
-      return { ...edge, addedAt };
+      return {
+        ...edge,
+        ...(addedAt === undefined ? {} : { addedAt }),
+        ...(commentEdited ? { commentAt: now } : {}),
+      };
     });
     if (changed) nodes[fen] = { ...node, edges };
   }
@@ -173,7 +182,8 @@ function hasEdgeSan(rep: Repertoire, san: string): boolean {
 /**
  * Populate the 4 starter seed repertoires on first boot when the `repertoires`
  * table is empty, and upgrade an outdated unmodified/legacy `seed-smith-morra-gambit`
- * to the corrected Esserman theory (preserving existing FSRS cards on shared FENs).
+ * to the corrected Esserman theory (preserving existing FSRS cards on shared FENs). A copy with deleted moves
+ * isn't outdated, just edited: the user may have removed the very line the check looks for.
  * Runs inside a read-write transaction to prevent concurrent duplicate seeding.
  */
 export async function ensureSeedRepertoiresLoaded(
@@ -189,7 +199,7 @@ export async function ensureSeedRepertoiresLoaded(
     }
 
     const oldSmithMorra = existing.find((r) => r.id === 'seed-smith-morra-gambit');
-    if (oldSmithMorra && !hasEdgeSan(oldSmithMorra, 'Qh2#')) {
+    if (oldSmithMorra && !oldSmithMorra.deletedEdges && !hasEdgeSan(oldSmithMorra, 'Qh2#')) {
       const freshSm = createSeedRepertoires().find((r) => r.id === 'seed-smith-morra-gambit');
       if (freshSm) {
         const mergedNodes = { ...freshSm.nodes };

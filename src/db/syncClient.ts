@@ -62,15 +62,11 @@ export function getLastSyncedAt(
 }
 
 /**
- * Merge two `PersonalBook` instances sharing the same `id`:
- * - Unions `sealedArchiveMonths` (sorted & deduped).
- * - Takes the copy with the higher `(totalGamesIndexed, lastSyncedTimestampMs)`.
+ * Merge two `PersonalBook` instances sharing the same `id`: the whole copy with the higher
+ * `(totalGamesIndexed, lastSyncedTimestampMs)` wins, including its `sealedArchiveMonths`. Months sealed only in
+ * the other copy stay open: their games are not in the winning one, and sealed months are never fetched again.
  */
 export function mergePersonalBooks(a: PersonalBook, b: PersonalBook): PersonalBook {
-  const sealed = Array.from(
-    new Set([...(a.sealedArchiveMonths ?? []), ...(b.sealedArchiveMonths ?? [])]),
-  ).sort();
-
   const aGames = Number(a.totalGamesIndexed ?? 0);
   const bGames = Number(b.totalGamesIndexed ?? 0);
   const aTs = Number(a.lastSyncedTimestampMs ?? 0);
@@ -87,7 +83,7 @@ export function mergePersonalBooks(a: PersonalBook, b: PersonalBook): PersonalBo
 
   return {
     ...winner,
-    sealedArchiveMonths: sealed,
+    sealedArchiveMonths: [...new Set(winner.sealedArchiveMonths ?? [])].sort(),
     nodes: { ...winner.nodes },
   };
 }
@@ -96,6 +92,9 @@ export function mergePersonalBooks(a: PersonalBook, b: PersonalBook): PersonalBo
  * Push all local repertoires and personalBooks to `POST /api/sync`, persist the
  * server-merged repertoires and personalBooks back into Dexie, save `lastSyncedAt`
  * in `localStorage`, and return the merged `SyncPayload`.
+ *
+ * Anything changed on this device while the request was running (a graded card, an edit, a deletion) is newer
+ * than the server's answer: it stays as it is and goes out with the next sync.
  */
 export async function syncWithServer(
   apiBaseUrl = '',
@@ -182,23 +181,27 @@ export async function syncWithServer(
     .map((r) => r.id)
     .filter((id) => !keptIds.has(id) && deletedRepertoires[id] !== undefined);
 
+  const finalRepertoires: Repertoire[] = [];
+  const finalBooks: PersonalBook[] = [];
   await database.transaction(
     'rw',
     [database.repertoires, database.personalBooks, database.deletedRepertoires],
     async () => {
-      if (validatedRepertoires.length > 0) {
-        await database.repertoires.bulkPut(validatedRepertoires);
+      const repertoires = changesDuringSync(localRepertoires, await getAllRepertoires(database));
+      const books = changesDuringSync(localPersonalBooks, await getAllPersonalBooks(database));
+
+      finalRepertoires.push(...repertoires.resolve(validatedRepertoires));
+      finalBooks.push(...books.resolve(mergedPersonalBooks));
+      await database.repertoires.bulkPut(finalRepertoires);
+      await database.repertoires.bulkDelete(goneIds.filter((id) => !repertoires.touched(id)));
+      await database.personalBooks.bulkPut(finalBooks);
+
+      for (const [id, at] of Object.entries(await getDeletedRepertoires(database))) {
+        deletedRepertoires[id] = Math.max(deletedRepertoires[id] ?? 0, at);
       }
-      if (goneIds.length > 0) {
-        await database.repertoires.bulkDelete(goneIds);
-      }
-      if (mergedPersonalBooks.length > 0) {
-        await database.personalBooks.bulkPut(mergedPersonalBooks);
-      }
-      const rows = Object.entries(deletedRepertoires).map(([id, deletedAt]) => ({ id, deletedAt }));
-      if (rows.length > 0) {
-        await database.deletedRepertoires.bulkPut(rows);
-      }
+      await database.deletedRepertoires.bulkPut(
+        Object.entries(deletedRepertoires).map(([id, deletedAt]) => ({ id, deletedAt })),
+      );
     },
   );
 
@@ -216,10 +219,10 @@ export async function syncWithServer(
 
   const result: SyncPayload = {
     ...merged,
-    repertoires: validatedRepertoires,
+    repertoires: finalRepertoires,
   };
   if (merged.personalBooks !== undefined || mergedPersonalBooks.length > 0) {
-    result.personalBooks = mergedPersonalBooks;
+    result.personalBooks = finalBooks;
   }
   if (syncedToken) {
     result.lichessToken = syncedToken;
@@ -230,6 +233,22 @@ export async function syncWithServer(
     delete result.deletedRepertoires;
   }
   return result;
+}
+
+/** Compare the rows sent to the server with the rows stored now. */
+function changesDuringSync<T extends { id: string }>(sent: T[], stored: T[]) {
+  const before = new Map(sent.map((row) => [row.id, JSON.stringify(row)]));
+  const now = new Map(stored.map((row) => [row.id, row]));
+  const touched = (id: string): boolean => {
+    const row = now.get(id);
+    return (row ? JSON.stringify(row) : undefined) !== before.get(id);
+  };
+  return {
+    touched,
+    /** The server's rows, except that rows touched meanwhile keep their stored version (or stay deleted). */
+    resolve: (fromServer: T[]): T[] =>
+      fromServer.flatMap((row) => (touched(row.id) ? (now.get(row.id) ?? []) : [row])),
+  };
 }
 
 /** Keep only well-formed `id → epoch ms` entries of a server deletion map. */

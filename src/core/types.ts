@@ -11,6 +11,7 @@
  * are stored as ISO strings and hydrated by `toFsrsCard` (see below).
  */
 
+import { Chess } from 'chess.js';
 import type { Card } from 'ts-fsrs';
 
 /* -------------------------------------------------------------------------- */
@@ -29,15 +30,27 @@ import type { Card } from 'ts-fsrs';
 export type NormalizedFen = string & { readonly __brand: 'NormalizedFen' };
 
 /**
- * Strip the halfmove and fullmove counters from a FEN.
- * `fen.split(' ').slice(0, 4).join(' ')`.
+ * The one place that turns a FEN into a node key: drops the move counters, and the en-passant square unless
+ * the side to move can legally capture there. Many tools set that square after every double pawn push,
+ * which would give one position two keys.
  *
- * NOTE: Phase 1 may refine the en-passant field (keep it only when a legal
- * en-passant capture exists). That change belongs here; `normalizeFen` in
- * `pgnCompiler.ts` is an alias, so there is a single place to edit.
+ * Never throws; `normalizeFen` in `pgnCompiler.ts` is the same plus validation.
  */
 export function toNormalizedFen(fen: string): NormalizedFen {
-  return fen.split(' ').slice(0, 4).join(' ') as NormalizedFen;
+  const fields = fen.trim().split(/\s+/).slice(0, 4);
+  const enPassant = fields[3];
+  if (enPassant !== undefined && enPassant !== '-' && !hasLegalEnPassant(fields.join(' '), enPassant)) {
+    fields[3] = '-';
+  }
+  return fields.join(' ') as NormalizedFen;
+}
+
+function hasLegalEnPassant(fourFieldFen: string, square: string): boolean {
+  try {
+    return new Chess(`${fourFieldFen} 0 1`).moves({ verbose: true }).some((m) => m.isEnPassant() && m.to === square);
+  } catch {
+    return false; // impossible en-passant square (wrong rank or side, no pawn behind it, ...)
+  }
 }
 
 /** Side to move / repertoire owner: white or black. */
@@ -229,7 +242,7 @@ export interface VenomConfig {
   maxEvalDropCp: number;
   /** Maximum tree depth in plies. */
   maxDepthPlies: number;
-  /** Minimum Lichess Explorer games required for a candidate user move at the search anchor (default `1000`). */
+  /** Hard minimum of Lichess Explorer games for a candidate user move, at every depth (default `500`). */
   minCandidateGames?: number;
   /**
    * Which Lichess opening database to read: `lichess` (online games, filtered by `ratings`/`speeds`) or
@@ -383,8 +396,27 @@ export interface PersonalBook {
   color: 'w' | 'b';
   totalGamesIndexed: number;
   sealedArchiveMonths: string[];
+  /** Lichess: start time of the newest indexed game (the next `since`). Chess.com: time of the last sync. */
   lastSyncedTimestampMs: number;
   nodes: Record<NormalizedFen, PersonalNode>;
+  /**
+   * Chess.com games already counted, per month (`YYYY/MM`), for months that may be fetched again (the current
+   * month, or months un-sealed later). Missing for books from older versions.
+   */
+  archiveGameIds?: Record<string, string[]>;
+  /**
+   * Filters the book was built with. Sealed months are never fetched again, so loosening a filter needs a
+   * fresh book: compare with `sameIndexFilters`.
+   */
+  indexFilters?: GameFilters;
+}
+
+/** Optional limits on which games are indexed. */
+export interface GameFilters {
+  /** Skip games played before this time (epoch ms). Games without a known date are skipped too. */
+  minDateMs?: number;
+  /** Skip games against opponents rated below this. Games without a known rating are kept. */
+  minRating?: number;
 }
 
 /** Actionable repertoire upgrade recommendation surfaced from scanning a {@link PersonalBook}. */

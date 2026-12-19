@@ -21,7 +21,7 @@
  */
 import { Rating, createEmptyCard, fsrs } from 'ts-fsrs';
 import type { FSRS } from 'ts-fsrs';
-import { fromFsrsCard, toFsrsCard } from './types';
+import { fromFsrsCard, toFsrsCard, toNormalizedFen } from './types';
 import type {
   DrillAttemptResult,
   FSRSCardState,
@@ -63,11 +63,11 @@ function pliesFromRoot(repertoire: Repertoire): Map<NormalizedFen, number> {
  * Unreachable positions fall back to fullmove `1`.
  */
 export function drillBoardFen(repertoire: Repertoire, fen: NormalizedFen | string): string {
-  const fields = fen.trim().split(/\s+/).slice(0, 4);
-  const plies = pliesFromRoot(repertoire).get(fields.join(' ') as NormalizedFen);
+  const key = toNormalizedFen(fen);
+  const plies = pliesFromRoot(repertoire).get(key);
   const rootBlackToMove = repertoire.rootFen.split(' ')[1] === 'b';
   const fullmove = plies === undefined ? 1 : 1 + Math.floor((plies + (rootBlackToMove ? 1 : 0)) / 2);
-  return `${fields.join(' ')} 0 ${fullmove}`;
+  return `${key} 0 ${fullmove}`;
 }
 
 /**
@@ -118,6 +118,8 @@ export interface WeakQueueEntry {
   reason: WeakReason;
   /** Consecutive cold first-try passes required (1 for assisted-recall, 2 for full-miss). */
   requiredColdHits: number;
+  /** A first try was missed since the last cold pass: the next cold pass counts as the first again. */
+  streakBroken?: boolean;
 }
 
 export type SessionWeakQueue = readonly WeakQueueEntry[];
@@ -180,9 +182,16 @@ export function primaryEdge(node: RepertoireNode): RepertoireEdge {
   return edge;
 }
 
-/** The edge matching `uci`, if it is a book move. Any edge of the node counts as correct. */
+/** `?`, `??`, `?!` */
+const MISTAKE_NAGS = [2, 4, 6];
+
+/**
+ * The edge matching `uci`, if it is a book move. Every edge of the node counts as correct, except side
+ * variations marked as mistakes: repertoires keep those to show the refutation (`8. Qe2?! Ng4!`).
+ */
 export function findBookEdge(node: RepertoireNode, uci: string | null): RepertoireEdge | undefined {
-  return uci === null ? undefined : node.edges.find((e) => e.uci === uci);
+  if (uci === null) return undefined;
+  return node.edges.find((e, i) => e.uci === uci && (i === 0 || !e.nags.some((n) => MISTAKE_NAGS.includes(n))));
 }
 
 /** Starting square of the primary book move (the square to highlight as a hint). */
@@ -229,8 +238,7 @@ function upsertWeak(
   reason: WeakReason,
   required: number,
 ): WeakQueueEntry[] {
-  const existing = queue.find((e) => e.nodeFen === node.fen);
-  const rest = queue.filter((e) => e.nodeFen !== node.fen);
+  const existing = queue.find((e) => isEntryFor(e, node, repertoireId));
   const entry: WeakQueueEntry = {
     nodeFen: node.fen,
     repertoireId,
@@ -245,7 +253,12 @@ function upsertWeak(
     copy[idx] = entry;
     return copy;
   }
-  return [...rest, entry];
+  return [...queue, entry];
+}
+
+/** The same position can be weak in two repertoires at once, each with its own card and requirement. */
+function isEntryFor(entry: WeakQueueEntry, node: RepertoireNode, repertoireId: string): boolean {
+  return entry.nodeFen === node.fen && entry.repertoireId === repertoireId;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -264,7 +277,8 @@ export function gradeAttempt(input: GradeAttemptInput): DrillOutcome {
   const primary = primaryEdge(node);
   const repertoireId = input.repertoireId ?? node.card?.repertoireId ?? '';
   const correct = findBookEdge(node, playedUci) !== undefined;
-  const weakEntry = sessionWeakQueue.find((e) => e.nodeFen === node.fen);
+  const isOwnEntry = (e: WeakQueueEntry) => isEntryFor(e, node, repertoireId);
+  const weakEntry = sessionWeakQueue.find(isOwnEntry);
 
   const base = {
     attemptNumber,
@@ -296,11 +310,15 @@ export function gradeAttempt(input: GradeAttemptInput): DrillOutcome {
       const grade = weakEntry
         ? Rating.Good // re-drills never earn Easy
         : ratingForFirstTry(true, elapsedMs, stability);
-      const hits = (node.card?.consecutiveColdHits ?? 0) + 1;
+      const hits = (weakEntry?.streakBroken ? 0 : (node.card?.consecutiveColdHits ?? 0)) + 1;
       const card = review(grade, hits);
       const queue = weakEntry && hits >= weakEntry.requiredColdHits
-        ? sessionWeakQueue.filter((e) => e.nodeFen !== node.fen)
-        : [...sessionWeakQueue];
+        ? sessionWeakQueue.filter((e) => !isOwnEntry(e))
+        : sessionWeakQueue.map((e) => {
+            if (!isOwnEntry(e) || !e.streakBroken) return e;
+            const { streakBroken: _cleared, ...entry } = e;
+            return entry;
+          });
       return {
         ...base,
         status: 'cold-pass',
@@ -311,13 +329,14 @@ export function gradeAttempt(input: GradeAttemptInput): DrillOutcome {
         advanceBoard: true,
       };
     }
-    // Tier 2: bounce back and hint; no grade yet, board does not advance.
+    // Tier 2: bounce back and hint; no grade yet, board does not advance. The streak is gone right away,
+    // even if the second try never happens.
     return {
       ...base,
       correct: false,
       status: 'second-chance-hint',
       hintOriginSquare: hintOriginSquare(node),
-      sessionWeakQueue: [...sessionWeakQueue],
+      sessionWeakQueue: sessionWeakQueue.map((e) => (isOwnEntry(e) ? { ...e, streakBroken: true } : e)),
       sessionRemainingWeakCount: sessionWeakQueue.length,
     };
   }

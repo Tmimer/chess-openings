@@ -10,7 +10,7 @@
 import { Chess } from 'chess.js';
 import type { Move } from 'chess.js';
 import { createEmptyCard } from 'ts-fsrs';
-import { fromFsrsCard } from './types';
+import { fromFsrsCard, toNormalizedFen } from './types';
 import type {
   ArrowBrush,
   BoardAnnotation,
@@ -38,31 +38,12 @@ export const STANDARD_START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w
  * @throws Error if the FEN has fewer than 4 fields or is not a valid position.
  */
 export function normalizeFen(fen: string): NormalizedFen {
-  const fields = fen.trim().split(/\s+/);
-  if (fields.length < 4) {
+  if (fen.trim().split(/\s+/).length < 4) {
     throw new Error(`Invalid FEN (expected at least 4 fields): "${fen}"`);
   }
-  const [placement, active, castling, ep] = fields as [string, string, string, string];
-
-  let enPassant = '-';
-  if (ep !== '-') {
-    let chess: Chess | null;
-    try {
-      chess = new Chess(`${placement} ${active} ${castling} ${ep} 0 1`);
-    } catch {
-      // Inconsistent en-passant square (wrong rank/side, no pawn behind it, ...): treat as
-      // absent. The rest of the position is still validated below.
-      chess = null;
-    }
-    if (chess) {
-      const legal = chess.moves({ verbose: true }).some((m) => m.flags.includes('e') && m.to === ep);
-      if (legal) enPassant = ep;
-    }
-  }
-
-  const normalized = `${placement} ${active} ${castling} ${enPassant}`;
+  const normalized = toNormalizedFen(fen);
   new Chess(`${normalized} 0 1`); // throws on an invalid position
-  return normalized as NormalizedFen;
+  return normalized;
 }
 
 /* -------------------------------------------------------------------------- */

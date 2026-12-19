@@ -11,6 +11,7 @@ import type { Move, Square } from 'chess.js';
 import { normalizeFen, STANDARD_START_FEN } from '../core/pgnCompiler';
 import type {
   Color,
+  GameFilters,
   NormalizedFen,
   PersonalBook,
   PersonalMoveStat,
@@ -113,10 +114,12 @@ export function createEmptyPersonalBook(params: {
 interface ExtractedGameData {
   whiteUsername: string;
   blackUsername: string;
-  whiteRating: number;
-  blackRating: number;
+  whiteRating: number | undefined;
+  blackRating: number | undefined;
   winner: 'w' | 'b' | 'd';
   playedAtMs: number;
+  /** Time that orders games for incremental sync. Lichess's `since` compares the *start* of a game. */
+  cursorMs: number;
   startFen: string;
   sanOrUciMoves: string[];
 }
@@ -198,6 +201,17 @@ function parseTimestampFromPgnTags(tags: Record<string, string>): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+const UNKNOWN_RATING = 1500;
+
+function parseRating(tag: string | undefined): number | undefined {
+  return Number(tag) || undefined;
+}
+
+/** Stable id of a Chess.com game. */
+export function chessComGameId(game: ChessComArchiveGame): string {
+  return game.url?.split('/').pop() || `${game.end_time}|${game.white?.username}|${game.black?.username}`;
+}
+
 function extractGameData(input: IndexableGameInput): ExtractedGameData | null {
   if (typeof input === 'string') {
     const trimmed = input.trim();
@@ -221,13 +235,15 @@ function extractGameData(input: IndexableGameInput): ExtractedGameData | null {
     const winner: 'w' | 'b' | 'd' =
       res === '1-0' ? 'w' : res === '0-1' ? 'b' : 'd';
 
+    const playedAtMs = parseTimestampFromPgnTags(tags);
     return {
       whiteUsername: tags['white'] ?? '',
       blackUsername: tags['black'] ?? '',
-      whiteRating: Number(tags['whiteelo'] ?? 1500) || 1500,
-      blackRating: Number(tags['blackelo'] ?? 1500) || 1500,
+      whiteRating: parseRating(tags['whiteelo']),
+      blackRating: parseRating(tags['blackelo']),
       winner,
-      playedAtMs: parseTimestampFromPgnTags(tags),
+      playedAtMs,
+      cursorMs: playedAtMs,
       startFen: tags['fen'] ?? STANDARD_START_FEN,
       sanOrUciMoves: moves,
     };
@@ -262,10 +278,8 @@ function extractGameData(input: IndexableGameInput): ExtractedGameData | null {
       lichess.players?.black?.user?.id ??
       tags['black'] ??
       '';
-    const whiteRating =
-      lichess.players?.white?.rating ?? (Number(tags['whiteelo'] ?? 1500) || 1500);
-    const blackRating =
-      lichess.players?.black?.rating ?? (Number(tags['blackelo'] ?? 1500) || 1500);
+    const whiteRating = lichess.players?.white?.rating ?? parseRating(tags['whiteelo']);
+    const blackRating = lichess.players?.black?.rating ?? parseRating(tags['blackelo']);
 
     const winner: 'w' | 'b' | 'd' =
       lichess.winner === 'white'
@@ -292,6 +306,7 @@ function extractGameData(input: IndexableGameInput): ExtractedGameData | null {
       blackRating,
       winner,
       playedAtMs,
+      cursorMs: lichess.createdAt ?? playedAtMs,
       startFen,
       sanOrUciMoves,
     };
@@ -312,8 +327,8 @@ function extractGameData(input: IndexableGameInput): ExtractedGameData | null {
 
   const whiteUsername = cc.white?.username ?? tags['white'] ?? '';
   const blackUsername = cc.black?.username ?? tags['black'] ?? '';
-  const whiteRating = cc.white?.rating ?? (Number(tags['whiteelo'] ?? 1500) || 1500);
-  const blackRating = cc.black?.rating ?? (Number(tags['blackelo'] ?? 1500) || 1500);
+  const whiteRating = cc.white?.rating ?? parseRating(tags['whiteelo']);
+  const blackRating = cc.black?.rating ?? parseRating(tags['blackelo']);
 
   let winner: 'w' | 'b' | 'd' = 'd';
   if (cc.white?.result === 'win' || CHESSCOM_LOSS_RESULTS.has(cc.black?.result ?? '')) {
@@ -343,6 +358,7 @@ function extractGameData(input: IndexableGameInput): ExtractedGameData | null {
     blackRating,
     winner,
     playedAtMs,
+    cursorMs: playedAtMs,
     startFen: tags['fen'] ?? STANDARD_START_FEN,
     sanOrUciMoves,
   };
@@ -429,12 +445,14 @@ export function indexGameIntoBook(
   gameInput: IndexableGameInput,
   book: PersonalBook,
   maxPlies = MAX_OPENING_PLIES,
-  /** Skip games played at or before this time (already in the book from an earlier sync). */
+  /** Skip games up to and including this sync position (already in the book from an earlier sync). */
   minPlayedAtMs?: number,
+  filters: GameFilters = {},
 ): boolean {
   const data = extractGameData(gameInput);
   if (!data) return false;
-  if (minPlayedAtMs !== undefined && data.playedAtMs <= minPlayedAtMs) return false;
+  if (minPlayedAtMs !== undefined && data.cursorMs <= minPlayedAtMs) return false;
+  if (filters.minDateMs !== undefined && data.playedAtMs < filters.minDateMs) return false;
 
   const targetUser = book.username.trim().toLowerCase();
   const isWhite = data.whiteUsername.trim().toLowerCase() === targetUser;
@@ -443,6 +461,8 @@ export function indexGameIntoBook(
   const playerColor: Color | null =
     book.color === 'w' && isWhite ? 'w' : book.color === 'b' && isBlack ? 'b' : null;
   if (!playerColor) return false;
+  const knownOpponentRating = playerColor === 'w' ? data.blackRating : data.whiteRating;
+  if (filters.minRating !== undefined && (knownOpponentRating ?? Infinity) < filters.minRating) return false;
 
   let chess: Chess;
   try {
@@ -454,7 +474,7 @@ export function indexGameIntoBook(
   const winInc = data.winner === playerColor ? 1 : 0;
   const drawInc = data.winner === 'd' ? 1 : 0;
   const lossInc = data.winner !== 'd' && data.winner !== playerColor ? 1 : 0;
-  const opponentRating = playerColor === 'w' ? data.blackRating : data.whiteRating;
+  const opponentRating = knownOpponentRating ?? UNKNOWN_RATING;
   const playedAtMs = data.playedAtMs;
 
   const visitedNodesInGame = new Set<NormalizedFen>();
@@ -507,9 +527,7 @@ export function indexGameIntoBook(
   if (!playedAnyMove) return false;
 
   book.totalGamesIndexed += 1;
-  if (playedAtMs > book.lastSyncedTimestampMs) {
-    book.lastSyncedTimestampMs = playedAtMs;
-  }
+  book.lastSyncedTimestampMs = Math.max(book.lastSyncedTimestampMs, data.cursorMs);
   return true;
 }
 
@@ -528,14 +546,14 @@ export function indexGameIntoPersonalBooks(
   if (
     books.white &&
     wants('white') &&
-    indexGameIntoBook(gameInput, books.white, maxPlies, options.minPlayedAtMs?.white)
+    indexGameIntoBook(gameInput, books.white, maxPlies, options.minPlayedAtMs?.white, options.filters)
   ) {
     indexed = true;
   }
   if (
     books.black &&
     wants('black') &&
-    indexGameIntoBook(gameInput, books.black, maxPlies, options.minPlayedAtMs?.black)
+    indexGameIntoBook(gameInput, books.black, maxPlies, options.minPlayedAtMs?.black, options.filters)
   ) {
     indexed = true;
   }
@@ -550,6 +568,7 @@ export interface GameRoutingOptions {
   sides?: BookSide[];
   /** Per-book "already synced up to" time: older games are skipped for that book. */
   minPlayedAtMs?: Partial<Record<BookSide, number>>;
+  filters?: GameFilters;
 }
 
 /**
@@ -562,6 +581,7 @@ export function indexGamesBatch(
     maxPlies?: number;
     monthsCompleted?: number;
     totalMonths?: number;
+    filters?: GameFilters;
     onProgress?: (progress: IndexingProgress) => void;
   } = {},
 ): number {
@@ -576,7 +596,7 @@ export function indexGamesBatch(
   let newlyIndexed = 0;
 
   for (const item of games) {
-    if (indexGameIntoPersonalBooks(item, dualBooks, maxPlies)) {
+    if (indexGameIntoPersonalBooks(item, dualBooks, maxPlies, { filters: options.filters })) {
       newlyIndexed += 1;
     }
   }

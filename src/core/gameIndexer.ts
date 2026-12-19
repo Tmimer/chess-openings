@@ -71,6 +71,8 @@ export function createWorkerGameIndexer(
 ): GameBatchIndexer {
   let worker: IndexerWorkerLike | null = null;
   let nextId = 1;
+  // A worker that failed (e.g. its script didn't load) never answers again: fail requests instead of hanging.
+  let workerError: Error | null = null;
   const pending = new Map<number, { resolve: (r: PgnIndexerSessionResponse) => void; reject: (e: unknown) => void }>();
 
   const getWorker = (): IndexerWorkerLike => {
@@ -85,8 +87,8 @@ export function createWorkerGameIndexer(
       else waiter.resolve(res);
     });
     w.addEventListener('error', (event: ErrorEvent) => {
-      const err = new Error(event.message || 'PGN indexer worker failed');
-      for (const waiter of pending.values()) waiter.reject(err);
+      workerError = new Error(event.message || 'PGN indexer worker failed');
+      for (const waiter of pending.values()) waiter.reject(workerError);
       pending.clear();
     });
     worker = w;
@@ -96,6 +98,7 @@ export function createWorkerGameIndexer(
   const request = (msg: WithoutId<PgnIndexerSessionRequest>): Promise<PgnIndexerSessionResponse> => {
     const id = nextId++;
     const w = getWorker();
+    if (workerError) return Promise.reject(workerError);
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject });
       w.postMessage({ ...msg, id } as PgnIndexerSessionRequest);
@@ -105,6 +108,7 @@ export function createWorkerGameIndexer(
   return {
     begin(books) {
       const ready = request({ type: 'session-begin', whiteBook: books.white, blackBook: books.black });
+      ready.catch(() => undefined); // reported by the calls below, which all await it
       return {
         async indexBatch(games, maxPlies, routing) {
           await ready;
@@ -122,6 +126,7 @@ export function createWorkerGameIndexer(
     dispose() {
       worker?.terminate();
       worker = null;
+      workerError = null;
       for (const waiter of pending.values()) waiter.reject(new DOMException('Indexer disposed', 'AbortError'));
       pending.clear();
     },
@@ -143,16 +148,18 @@ export function createDefaultGameIndexer(): GameBatchIndexer {
 }
 
 /**
- * Copy the indexed state from `final` into the caller's book objects in place, keeping the
- * main thread's bookkeeping: sealed months (tracked by the streamer) and the latest sync time.
+ * Copy the indexed state from `final` into the caller's book objects in place, keeping the main thread's
+ * bookkeeping: sealed months and counted game ids (tracked by the streamer) and the latest sync time.
  */
 export function applyIndexedBooks(target: DualPersonalBooks, final: DualPersonalBooks): void {
   const apply = (dst: PersonalBook | undefined, src: PersonalBook | undefined) => {
     if (!dst || !src || dst === src) return;
-    const sealed = dst.sealedArchiveMonths;
+    const { sealedArchiveMonths, archiveGameIds } = dst;
     const lastSynced = Math.max(dst.lastSyncedTimestampMs, src.lastSyncedTimestampMs);
     Object.assign(dst, src);
-    dst.sealedArchiveMonths = sealed;
+    dst.sealedArchiveMonths = sealedArchiveMonths;
+    if (archiveGameIds) dst.archiveGameIds = archiveGameIds;
+    else delete dst.archiveGameIds;
     dst.lastSyncedTimestampMs = lastSynced;
   };
   apply(target.white, final.white);

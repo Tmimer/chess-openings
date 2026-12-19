@@ -323,7 +323,7 @@ describe('Dexie persistence, seed loading, backup, and syncClient', () => {
     expect(getLastSyncedAt()).toBeNull();
   });
 
-  it('syncWithServer syncs personalBooks, merges sealedArchiveMonths, and keeps higher totalGamesIndexed', async () => {
+  it('syncWithServer keeps the personalBook with more games, with only the months that copy has sealed', async () => {
     const rootFen = normalizeFen(STANDARD_START_FEN);
     const localBook: PersonalBook = {
       id: 'chesscom:hikaru:w',
@@ -378,15 +378,92 @@ describe('Dexie persistence, seed loading, backup, and syncClient', () => {
     const result = await syncWithServer('http://localhost:8000', { fetchFn: fetchMock });
     expect(result.personalBooks).toHaveLength(1);
     expect(result.personalBooks?.[0]?.totalGamesIndexed).toBe(410);
-    expect(result.personalBooks?.[0]?.sealedArchiveMonths).toEqual([
-      '2025/01',
-      '2025/02',
-      '2025/03',
-    ]);
+    // 2025/01 was only counted on this device: it has to be fetched again for the winning copy.
+    expect(result.personalBooks?.[0]?.sealedArchiveMonths).toEqual(['2025/02', '2025/03']);
 
     const persisted = await getPersonalBook('chesscom:hikaru:w');
     expect(persisted?.totalGamesIndexed).toBe(410);
-    expect(persisted?.sealedArchiveMonths).toEqual(['2025/01', '2025/02', '2025/03']);
+    expect(persisted?.sealedArchiveMonths).toEqual(['2025/02', '2025/03']);
+  });
+
+  describe('changes made while a sync is running', () => {
+    /** Server that echoes what it got, after running `meanwhile` on this device. */
+    const echoServer = (meanwhile: () => Promise<unknown>) =>
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const sent = JSON.parse(String(init?.body)) as SyncPayload;
+        await meanwhile();
+        return new Response(JSON.stringify({ ...sent, syncedAt: 1 }), { headers: { 'Content-Type': 'application/json' } });
+      });
+    const make = (id: string) => compilePgnToRepertoire('1. e4 e5 2. Nf3 *', id, 'w', { id });
+
+    it('keeps a card graded meanwhile', async () => {
+      const rep = await saveRepertoire(make('a'));
+      await saveRepertoire(make('b'));
+      const root = rep.nodes[rep.rootFen]!;
+      const out = gradeAttempt({ node: root, attemptNumber: 1, playedUci: 'e2e4', elapsedMs: 9000, sessionWeakQueue: [] });
+      const graded = { ...rep, nodes: { ...rep.nodes, [rep.rootFen]: { ...root, card: out.card! } } };
+
+      const result = await syncWithServer('', { fetchFn: echoServer(() => saveRepertoire(graded)) });
+      const stored = await getRepertoireById('a');
+      expect(stored!.nodes[rep.rootFen]!.card!.reps).toBe(1);
+      expect(result.repertoires.find((r) => r.id === 'a')!.nodes[rep.rootFen]!.card!.reps).toBe(1);
+      expect((await getAllRepertoires()).map((r) => r.id)).toEqual(['a', 'b']);
+    });
+
+    it('does not bring back a repertoire deleted meanwhile, nor lose its deletion time', async () => {
+      await saveRepertoire(make('a'));
+      await syncWithServer('', { fetchFn: echoServer(() => deleteRepertoire('a')) });
+      expect(await getAllRepertoires()).toEqual([]);
+      expect((await getDeletedRepertoires())['a']).toBeGreaterThan(0);
+    });
+
+    it('keeps a repertoire created and a book indexed meanwhile', async () => {
+      const book: PersonalBook = {
+        id: 'x', username: 'x', platform: 'lichess', color: 'w', totalGamesIndexed: 1,
+        sealedArchiveMonths: [], lastSyncedTimestampMs: 1, nodes: {},
+      };
+      await savePersonalBook(book);
+      const meanwhile = async () => {
+        await saveRepertoire(make('new'));
+        await savePersonalBook({ ...book, totalGamesIndexed: 2 });
+      };
+      await syncWithServer('', { fetchFn: echoServer(meanwhile) });
+      expect((await getAllRepertoires()).map((r) => r.id)).toEqual(['new']);
+      expect((await getPersonalBook('x'))!.totalGamesIndexed).toBe(2);
+    });
+  });
+
+  describe('edit history', () => {
+    it('stamps changed and removed comments, and only those', async () => {
+      const rep = await saveRepertoire(compilePgnToRepertoire('1. e4 { a } e5 { b } 2. Nf3 *', 'C', 'w', { id: 'c' }));
+      const withComment = (comment: string | undefined) => {
+        const root = rep.nodes[rep.rootFen]!;
+        const { comment: _old, ...edge } = root.edges[0]!;
+        return { ...rep, nodes: { ...rep.nodes, [rep.rootFen]: { ...root, edges: [comment ? { ...edge, comment } : edge] } } };
+      };
+      const before = Date.now();
+      const edited = await saveRepertoire(withComment('new'));
+      expect(edited.nodes[rep.rootFen]!.edges[0]!.commentAt).toBeGreaterThanOrEqual(before);
+      const untouched = Object.values(edited.nodes).flatMap((n) => n.edges).filter((e) => e.san !== 'e4');
+      expect(untouched.every((e) => e.commentAt === undefined)).toBe(true);
+
+      const again = await saveRepertoire(edited);
+      expect(again).toEqual(edited);
+      const removed = await saveRepertoire(withComment(undefined));
+      expect(removed.nodes[rep.rootFen]!.edges[0]).not.toHaveProperty('comment');
+      expect(removed.nodes[rep.rootFen]!.edges[0]!.commentAt).toBeGreaterThanOrEqual(before);
+    });
+
+    it('does not replace an edited Smith-Morra starter whose Siberian Trap line was deleted', async () => {
+      await ensureSeedRepertoiresLoaded();
+      const morra = (await getRepertoireById('seed-smith-morra-gambit'))!;
+      const nodes = Object.fromEntries(
+        Object.entries(morra.nodes).map(([fen, n]) => [fen, { ...n, edges: n.edges.filter((e) => e.san !== 'Qh2#') }]),
+      );
+      await saveRepertoire({ ...morra, name: 'My Morra', nodes, deletedEdges: { 'fen|c7h2': 1 } });
+      await ensureSeedRepertoiresLoaded();
+      expect((await getRepertoireById('seed-smith-morra-gambit'))!.name).toBe('My Morra');
+    });
   });
 
   describe('deletions', () => {

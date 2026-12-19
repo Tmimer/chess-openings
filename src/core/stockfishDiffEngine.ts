@@ -15,6 +15,7 @@ import {
   createBrowserStockfishWorker,
   createStockfishWorkerEngine,
 } from '../workers/stockfish.worker';
+import { abortReason } from './lichessGate';
 import type { MoveDiffResult, NormalizedFen } from './types';
 
 /* -------------------------------------------------------------------------- */
@@ -33,6 +34,8 @@ export interface UciWorkerLike {
   addEventListener(type: 'message', listener: UciMessageListener): void;
   removeEventListener(type: 'message', listener: UciMessageListener): void;
   terminate?(): void;
+  /** Set by the bridge; real workers call it when their script can't be loaded or crashes. */
+  onerror?: ((event: ErrorEvent) => unknown) | null;
 }
 
 export interface UciPvLine {
@@ -61,12 +64,15 @@ export interface UciEvaluationResult {
   scoreCp: number;
   pv: string[];
   lines: UciPvLine[];
+  /** A newer request took over (or the bridge was stopped): the other fields are incomplete. */
   cancelled?: boolean;
 }
 
 export interface EvaluatePositionOptions {
   depth?: number;
+  /** Lines for this search only (default: the bridge's own setting). */
   multiPv?: number;
+  /** Aborting stops the search and rejects the promise at once. */
   signal?: AbortSignal;
 }
 
@@ -109,10 +115,36 @@ interface ActiveEvaluation {
   linesByMultiPv: Map<number, UciPvLine>;
   cancelled: boolean;
   dispatchedGo: boolean;
-  /** True once any `info` line arrived after this search's `go`. */
+  /** True once any `info` line that can belong to this position arrived after this search's `go`. */
   sawInfo: boolean;
+  /** Legal moves of `fen` (UCI), or `null` if the FEN can't be read. */
+  legalMoves: Set<string> | null;
   resolve: (res: UciEvaluationResult) => void;
   reject: (err: unknown) => void;
+}
+
+/** A request waiting for the previous search to stop. */
+interface PendingEvaluation {
+  start: () => void;
+  cancel: () => void;
+}
+
+const CANCELLED_RESULT: UciEvaluationResult = {
+  bestMoveUci: '0000',
+  scoreCp: 0,
+  pv: [],
+  lines: [],
+  cancelled: true,
+};
+
+function legalUciMoves(fen: string): Set<string> | null {
+  try {
+    return new Set(
+      new Chess(fen).moves({ verbose: true }).map((m) => `${m.from}${m.to}${m.promotion ?? ''}`),
+    );
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -123,7 +155,12 @@ interface ActiveEvaluation {
  *  - Parses `info ... multipv <k> ... score cp|mate ... pv ...` and `bestmove`.
  *  - Automatic cancellation: if a new `evaluatePosition` request arrives while a search
  *    is currently in flight, immediately sends `'stop'` to cancel the prior search before
- *    starting the new search.
+ *    starting the new search. Every earlier request settles with `cancelled: true`, also one that was still
+ *    waiting for its turn.
+ *  - UCI output doesn't say which search it belongs to. Late lines of a stopped search are dropped if their
+ *    first move isn't legal in the current position (after one step forward or back it never is, because the
+ *    other side is to move).
+ *  - If the engine script fails, pending and later requests reject instead of waiting forever.
  */
 export class StockfishUciBridge {
   private readonly worker: UciWorkerLike;
@@ -138,7 +175,11 @@ export class StockfishUciBridge {
 
   private nextEvalId = 1;
   private activeEval: ActiveEvaluation | null = null;
-  private pendingNextEval: (() => void) | null = null;
+  private pendingNextEval: PendingEvaluation | null = null;
+  /** MultiPV value the engine is set to right now. */
+  private currentMultiPv: number;
+  private failure: Error | null = null;
+  private terminated = false;
 
   constructor(worker?: UciWorkerLike, multiPv = 3, threads?: number) {
     if (worker) {
@@ -150,6 +191,7 @@ export class StockfishUciBridge {
       this.threads = Math.max(1, threads ?? created.threads);
     }
     this.multiPv = multiPv;
+    this.currentMultiPv = multiPv;
     this.boundOnMessage = (event: UciMessageEvent) => {
       const raw = typeof event?.data === 'string' ? event.data : String(event?.data ?? '');
       for (const line of raw.split(/\r?\n/)) {
@@ -159,6 +201,17 @@ export class StockfishUciBridge {
     };
 
     this.worker.addEventListener('message', this.boundOnMessage);
+    this.worker.onerror = (event) => this.handleWorkerError(event);
+  }
+
+  private handleWorkerError(event: ErrorEvent): void {
+    this.failure = new Error(`The chess engine could not be loaded${event.message ? `: ${event.message}` : ''}`);
+    const active = this.activeEval;
+    const pending = this.pendingNextEval;
+    this.activeEval = null;
+    this.pendingNextEval = null;
+    active?.reject(this.failure);
+    pending?.start(); // rejects with `failure`
   }
 
   /** Commands sent to the underlying worker (useful for test inspection). */
@@ -218,23 +271,43 @@ export class StockfishUciBridge {
    * Evaluate `fen` up to `depth` plies.
    * If a previous evaluation is still in flight on this bridge, sends `'stop'` to cancel it
    * and starts this new request as soon as the worker acknowledges or settles.
+   *
+   * Resolves with `cancelled: true` if a newer request took over. Rejects when `options.signal` aborts or the
+   * engine failed to load.
    */
   evaluatePosition(
     fen: string,
     options: EvaluatePositionOptions = {},
   ): Promise<UciEvaluationResult> {
     const depth = options.depth ?? 12;
+    const { signal } = options;
+    if (signal?.aborted) return Promise.reject(abortReason(signal));
+    if (this.terminated) return Promise.resolve({ ...CANCELLED_RESULT });
 
-    return new Promise<UciEvaluationResult>((resolve, reject) => {
+    return new Promise<UciEvaluationResult>((resolvePromise, rejectPromise) => {
+      const resolve = (res: UciEvaluationResult) => {
+        signal?.removeEventListener('abort', onAbort);
+        resolvePromise(res);
+      };
+      const reject = (err: unknown) => {
+        signal?.removeEventListener('abort', onAbort);
+        rejectPromise(err);
+      };
+      let own: ActiveEvaluation | null = null;
+      const onAbort = () => {
+        reject(abortReason(signal!));
+        if (this.pendingNextEval === pending) this.pendingNextEval = null;
+        // The engine still answers `stop` with a `bestmove`, which then ends this search for good.
+        if (own && this.activeEval === own) this.stop();
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
       const dispatchSearch = (evalState: ActiveEvaluation) => {
         if (evalState.cancelled) return;
-        if (options.signal?.aborted) {
-          this.activeEval = null;
-          reject(options.signal.reason ?? new DOMException('Aborted', 'AbortError'));
-          return;
-        }
-        if (options.multiPv !== undefined && options.multiPv !== this.multiPv) {
-          this.send(`setoption name MultiPV value ${options.multiPv}`);
+        const multiPv = options.multiPv ?? this.multiPv;
+        if (multiPv !== this.currentMultiPv) {
+          this.send(`setoption name MultiPV value ${multiPv}`);
+          this.currentMultiPv = multiPv;
         }
         evalState.dispatchedGo = true;
         this.send(`position fen ${evalState.fen}`);
@@ -242,9 +315,15 @@ export class StockfishUciBridge {
       };
 
       const startThisEval = () => {
+        if (this.failure) {
+          reject(this.failure);
+          return;
+        }
+        const fullFen = toFullSixFieldFen(fen);
         const evalState: ActiveEvaluation = {
           id: this.nextEvalId++,
-          fen: toFullSixFieldFen(fen),
+          fen: fullFen,
+          legalMoves: legalUciMoves(fullFen),
           depth,
           linesByMultiPv: new Map<number, UciPvLine>(),
           cancelled: false,
@@ -254,6 +333,7 @@ export class StockfishUciBridge {
           reject,
         };
         this.activeEval = evalState;
+        own = evalState;
 
         const initP = this.ensureInitialized();
         if (this.initialized) {
@@ -267,12 +347,18 @@ export class StockfishUciBridge {
         }
       };
 
+      const pending: PendingEvaluation = {
+        start: startThisEval,
+        cancel: () => resolve({ ...CANCELLED_RESULT }),
+      };
       if (this.activeEval) {
+        // Only the newest request matters: whatever was still waiting is superseded.
+        this.pendingNextEval?.cancel();
         // Preempt the in-flight request with `stop`.
         // Set `pendingNextEval` BEFORE `this.send('stop')` in case the worker responds
         // synchronously with `bestmove` inside `postMessage('stop')`.
         const previous = this.activeEval;
-        this.pendingNextEval = startThisEval;
+        this.pendingNextEval = pending;
         if (!previous.cancelled) {
           previous.cancelled = true;
           if (previous.dispatchedGo) {
@@ -285,7 +371,7 @@ export class StockfishUciBridge {
         // Provide a short timeout fallback in case an async mock worker does not emit `bestmove` on `stop`
         if (this.activeEval === previous) {
           setTimeout(() => {
-            if (this.activeEval === previous && this.pendingNextEval === startThisEval) {
+            if (this.activeEval === previous && this.pendingNextEval === pending) {
               this.finishActiveEvaluation('0000');
             }
           }, 250);
@@ -303,10 +389,15 @@ export class StockfishUciBridge {
     }
 
     if (line.startsWith('info ')) {
-      if (this.activeEval?.dispatchedGo) this.activeEval.sawInfo = true;
+      const active = this.activeEval;
+      if (!active?.dispatchedGo) return;
       const parsed = parseUciInfoLine(line);
-      if (parsed && this.activeEval) {
-        this.activeEval.linesByMultiPv.set(parsed.multipv, parsed);
+      if (parsed && active.legalMoves && !active.legalMoves.has(parsed.pv[0]!)) return; // from an earlier search
+      active.sawInfo = true;
+      // A bound ("at least +0.35") is worth less than the exact score we may already have.
+      const isBound = /\b(?:lower|upper)bound\b/.test(line);
+      if (parsed && !(isBound && active.linesByMultiPv.has(parsed.multipv))) {
+        active.linesByMultiPv.set(parsed.multipv, parsed);
       }
       return;
     }
@@ -318,8 +409,9 @@ export class StockfishUciBridge {
       // search prints at least `info depth 0`), or after we cancelled it ourselves.
       const active = this.activeEval;
       if (!active || (!active.cancelled && (!active.dispatchedGo || !active.sawInfo))) return;
-      const parts = line.split(/\s+/);
-      const bestMoveUci = parts[1] ?? '0000';
+      const token = line.split(/\s+/)[1] ?? '0000';
+      const bestMoveUci = token === '(none)' ? '0000' : token;
+      if (!active.cancelled && active.legalMoves?.size && !active.legalMoves.has(bestMoveUci)) return;
       this.finishActiveEvaluation(bestMoveUci);
     }
   }
@@ -345,11 +437,19 @@ export class StockfishUciBridge {
     if (this.pendingNextEval) {
       const next = this.pendingNextEval;
       this.pendingNextEval = null;
-      next();
+      next.start();
     }
   }
 
+  /** Shut the engine down. Open requests settle with `cancelled: true`, and so does every later one. */
   terminate(): void {
+    this.terminated = true;
+    const active = this.activeEval;
+    const pending = this.pendingNextEval;
+    this.activeEval = null;
+    this.pendingNextEval = null;
+    active?.resolve({ ...CANCELLED_RESULT });
+    pending?.cancel();
     this.worker.removeEventListener?.('message', this.boundOnMessage);
     this.worker.terminate?.();
   }
@@ -404,6 +504,8 @@ function createDefaultWorkerWithFallback(): { worker: UciWorkerLike; threads: nu
 }
 
 let defaultBridge: StockfishUciBridge | null = null;
+let diffBridge: StockfishUciBridge | null = null;
+let defaultBridgeOverridden = false;
 
 /** Get or create the shared Stockfish UCI bridge. */
 export function getDefaultStockfishBridge(): StockfishUciBridge {
@@ -413,9 +515,20 @@ export function getDefaultStockfishBridge(): StockfishUciBridge {
   return defaultBridge;
 }
 
+/**
+ * Bridge for {@link compareMoves}. Separate from the default one, because a bridge only runs its newest
+ * request: the live engine panel and an open move comparison would keep cancelling each other.
+ */
+export function getDiffStockfishBridge(): StockfishUciBridge {
+  if (defaultBridgeOverridden) return getDefaultStockfishBridge();
+  diffBridge ??= new StockfishUciBridge(undefined, 3, 1);
+  return diffBridge;
+}
+
 /** Override the shared Stockfish UCI bridge (or pass `null` to reset to default fallback). */
 export function setDefaultStockfishBridge(bridge: StockfishUciBridge | null): void {
   defaultBridge = bridge;
+  defaultBridgeOverridden = bridge !== null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -563,6 +676,9 @@ export type DiffMovesOptions = CompareMovesOptions;
  * Compare `userMoveUci` against `bookMoveUci` from `fen`, stepping 4 plies forward along `PV[0]`
  * for each branch.
  *
+ * Rejects with an `AbortError` if `signal` aborts or a newer comparison takes over: there is never a result
+ * built from a half-finished search, and no second search that would get in the newer one's way.
+ *
  * @param fen Position before either move (4-field `NormalizedFen` or 6-field FEN)
  * @param userMoveUci User's move in UCI notation (e.g. `'d2d3'`)
  * @param bookMoveUci Repertoire book move in UCI notation (e.g. `'g1f3'`)
@@ -583,7 +699,12 @@ export async function compareMoves(
 
   const depth = opts.depth ?? 12;
   const plies = opts.plies ?? 4;
-  const bridge = opts.bridge ?? getDefaultStockfishBridge();
+  const bridge = opts.bridge ?? getDiffStockfishBridge();
+  const evaluate = async (board: Chess): Promise<UciEvaluationResult> => {
+    const result = await bridge.evaluatePosition(board.fen(), { depth, signal: opts.signal });
+    if (result.cancelled) throw new DOMException('Replaced by a newer analysis', 'AbortError');
+    return result;
+  };
 
   const fullRootFen = toFullSixFieldFen(fen);
   const rootChess = new Chess(fullRootFen);
@@ -601,27 +722,16 @@ export async function compareMoves(
   }
 
   // Evaluate position after userMoveUci, then position after bookMoveUci
-  const userEvalRes = await bridge.evaluatePosition(userAfterBoard.fen(), {
-    depth,
-    signal: opts.signal,
-  });
-  const bookEvalRes = await bridge.evaluatePosition(bookAfterBoard.fen(), {
-    depth,
-    signal: opts.signal,
-  });
+  const userEvalRes = await evaluate(userAfterBoard);
+  const bookEvalRes = await evaluate(bookAfterBoard);
 
   const userPv = userEvalRes.pv.slice(0, plies);
   const bookPv = bookEvalRes.pv.slice(0, plies);
 
   // Extract immediate opponent refutation to userMoveUci (`PV[0][0]`)
-  const refutationMoveUci =
-    userPv[0] ?? (userEvalRes.bestMoveUci !== '0000' ? userEvalRes.bestMoveUci : '');
-  let refutationSan = '';
-  if (refutationMoveUci) {
-    const refBoard = new Chess(userAfterBoard.fen());
-    const refMove = applyUciMove(refBoard, refutationMoveUci);
-    refutationSan = refMove?.san ?? refutationMoveUci;
-  }
+  const refutation = applyUciMove(new Chess(userAfterBoard.fen()), userPv[0] ?? userEvalRes.bestMoveUci);
+  const refutationMoveUci = refutation ? `${refutation.from}${refutation.to}${refutation.promotion ?? ''}` : '';
+  const refutationSan = refutation?.san ?? '';
 
   // UCI scores are always from the side to move. After either candidate move it is the
   // opponent's turn, so both scores must be negated to read them from the user's perspective.

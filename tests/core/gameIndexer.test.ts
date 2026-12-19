@@ -234,6 +234,29 @@ describe('streamers with a Web Worker indexer', () => {
     expect(black.totalGamesIndexed).toBe(1);
   });
 
+  it('fails instead of hanging when the worker script cannot be loaded', async () => {
+    const onError: Array<(event: ErrorEvent) => void> = [];
+    const dead: IndexerWorkerLike = {
+      postMessage: () => void setTimeout(() => onError.forEach((l) => l({ message: 'script failed to load' } as ErrorEvent))),
+      addEventListener: (type: string, listener: unknown) => {
+        if (type === 'error') onError.push(listener as (event: ErrorEvent) => void);
+      },
+      terminate: vi.fn(),
+    };
+    const book = createEmptyPersonalBook({ username: 'Hero', platform: 'chesscom', color: 'w' });
+    await expect(
+      streamChessComArchives({
+        username: 'Hero',
+        book,
+        fetchFn: archiveFetch({ '2026/02': [chessComGame('Hero', 'A', '1. e4 e5', 1_771_000_000)] }) as unknown as typeof fetch,
+        sleepFn: async () => {},
+        now: new Date('2026-04-10T00:00:00Z'),
+        indexer: createWorkerGameIndexer(() => dead),
+      }),
+    ).rejects.toThrow('script failed to load');
+    expect(book.sealedArchiveMonths).toEqual([]);
+  });
+
   it('keeps partial progress when the stream fails mid-way', async () => {
     const white = createEmptyPersonalBook({ username: 'Hero', platform: 'chesscom', color: 'w' });
     let calls = 0;

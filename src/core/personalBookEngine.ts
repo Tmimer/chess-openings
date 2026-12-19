@@ -10,19 +10,22 @@
  *     - Skips any archive URL whose `YYYY/MM` is in `personalBook.sealedArchiveMonths`, and
  *       marks any completed month strictly before the current calendar month as sealed.
  *  2. Lichess NDJSON Streamer (`streamLichessPersonalGames`):
- *     - Streams `https://lichess.org/api/games/user/{username}?moves=true&opening=true&since=${lastSyncedTimestampMs}`
- *       with `Accept: application/x-ndjson` using `ReadableStream` line-by-line parsing.
+ *     - Streams `https://lichess.org/api/games/user/{username}?moves=true&opening=true&since=${lastSyncedTimestampMs}&sort=dateAsc`
+ *       with `Accept: application/x-ndjson` using `ReadableStream` line-by-line parsing. Oldest first, so an
+ *       interrupted download continues where it stopped.
  *  3. Anti-Dry Sharpness & Opponent Fragility Cliff (`computeSharpnessAndCliff`):
  *     - Uses Stockfish `MultiPV 3` evaluations (`|PV[1] - PV[2]|` and `|PV[1] - PV[3]|`),
  *       decisiveness (`1 - drawRate`), and board tension/pawn symmetry to compute
  *       `{ sharpnessIndex, opponentCliffCp, isDry }`.
  *  4. Personal Book Scanner (`scanPersonalBookForVenomTasks`):
- *     - Walks positions with `totalGames >= 5` and detects `win-rate-leak`, `dry-habit-upgrade`,
- *       and `unpunished-opponent-mistake`, ranked by `gamesReached * venomScore`.
+ *     - Walks the most-reached positions (default: at least 5 games, up to 40 tasks) and detects
+ *       `win-rate-leak`, `dry-habit-upgrade` and `unpunished-opponent-mistake`, ranked by
+ *       `gamesReached * venomScore`.
  */
 import { Chess, SQUARES } from 'chess.js';
 import type { Square } from 'chess.js';
 import {
+  chessComGameId,
   createEmptyPersonalBook,
   indexGameIntoBook,
   indexGameIntoPersonalBooks,
@@ -41,16 +44,20 @@ import type {
 import { applyIndexedBooks, inlineGameIndexer } from './gameIndexer';
 import type { GameBatchIndexer, GameIndexSession } from './gameIndexer';
 import {
+  computeBayesianSmoothedWinRate,
   computeEffectiveMinGames,
   computeGatedWinRate,
   computeSurpriseBonus,
-  DEFAULT_MIN_CANDIDATE_GAMES,
+  FALLBACK_MIN_CANDIDATE_GAMES,
 } from './lichessAutoBuilder';
 import type { LichessExplorerMove, LichessExplorerResponse } from './lichessAutoBuilder';
+import { abortableSleep, abortReason, sharedLichessGate } from './lichessGate';
+import type { LichessRequestGate } from './lichessGate';
 import { buildLichessAuthHeaders, isLichessAuthError } from './lichessToken';
 import { synthesizeFallbackExplorerResponse } from './explorerFallback';
 import { normalizeFen, STANDARD_START_FEN } from './pgnCompiler';
 import type {
+  GameFilters,
   NormalizedFen,
   PersonalBook,
   PersonalMoveStat,
@@ -75,30 +82,17 @@ export type {
 
 export const CHESSCOM_POLITE_DELAY_MS = 250;
 export const CHESSCOM_BASE_BACKOFF_MS = 1_000;
+/** Waits after an HTTP 429 on the Lichess game export before giving up. */
+export const LICHESS_EXPORT_MAX_RETRIES = 3;
 export const MIN_GAMES_FOR_INSIGHT = 5;
+export const DEFAULT_MAX_INSIGHT_TASKS = 40;
+/** A habit that scores at least this is never called "dry". */
+export const HEALTHY_WIN_RATE = 0.55;
 export const OPPONENT_MISTAKE_THRESHOLD_CP = 80;
 
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                    */
 /* -------------------------------------------------------------------------- */
-
-function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
 
 function clamp01(val: number): number {
   if (Number.isNaN(val) || val <= 0) return 0;
@@ -141,11 +135,34 @@ function resolveTargetBooks(
   return { list, dual: target };
 }
 
+function pickFilters(source: GameFilters): GameFilters {
+  return {
+    ...(source.minDateMs !== undefined ? { minDateMs: source.minDateMs } : {}),
+    ...(source.minRating !== undefined ? { minRating: source.minRating } : {}),
+  };
+}
+
+/**
+ * Whether `book` was built with exactly these filters. If not, start from an empty book: games skipped back
+ * then are in sealed months (or before the Lichess `since` time) and would never be fetched.
+ */
+export function sameIndexFilters(book: PersonalBook, filters: GameFilters): boolean {
+  const built = book.indexFilters ?? {};
+  return built.minDateMs === filters.minDateMs && built.minRating === filters.minRating;
+}
+
+function recordFilters(books: PersonalBook[], filters: GameFilters): void {
+  for (const book of books) {
+    if (Object.keys(filters).length > 0) book.indexFilters = filters;
+    else delete book.indexFilters;
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Step 2.1: Chess.com Sequential Archive Streamer                            */
 /* -------------------------------------------------------------------------- */
 
-export interface ChessComStreamerOptions {
+export interface ChessComStreamerOptions extends GameFilters {
   /** Player's Chess.com username. */
   username?: string;
   /** Target `PersonalBook` or `{ white, black }` books to update in-place. */
@@ -179,11 +196,13 @@ function bookSide(book: PersonalBook): BookSide {
 /**
  * Run `body` with an indexing session, then always apply the session's final book state to
  * `dual` (also after errors/aborts, so partial progress is kept). Errors from `body` win.
+ * `onApplied` runs only once the indexed games are really in `dual`: record progress there.
  */
 async function withIndexSession<T>(
   indexer: GameBatchIndexer,
   dual: DualPersonalBooks,
   body: (session: GameIndexSession) => Promise<T>,
+  onApplied: () => void = () => {},
 ): Promise<T> {
   const session = indexer.begin(dual);
   let result: T;
@@ -192,12 +211,14 @@ async function withIndexSession<T>(
   } catch (err) {
     try {
       applyIndexedBooks(dual, await session.finish());
+      onApplied();
     } catch {
       // Keep the original error.
     }
     throw err;
   }
   applyIndexedBooks(dual, await session.finish());
+  onApplied();
   return result;
 }
 
@@ -240,6 +261,8 @@ async function fetchWithExponentialBackoff(
  * - Uses exponential backoff on HTTP `429`.
  * - Marks any indexed month strictly before the current calendar month (`YYYY/MM < currentMonth`)
  *   as sealed in `sealedArchiveMonths`.
+ * - Counts each game once, however often its month is fetched (`archiveGameIds`).
+ * - Months that end before `minDateMs` are not fetched (and not sealed).
  */
 export async function streamChessComArchives(
   options: ChessComStreamerOptions,
@@ -252,12 +275,14 @@ export async function streamChessComArchives(
 
   const username = (options.username ?? primaryBook.username).trim().toLowerCase();
   const fetchFn = options.fetchFn ?? ((...args) => globalThis.fetch(...args));
-  const sleepFn = options.sleepFn ?? defaultSleep;
+  const sleepFn = options.sleepFn ?? abortableSleep;
   const politeDelayMs = options.politeDelayMs ?? CHESSCOM_POLITE_DELAY_MS;
   const baseBackoffMs = options.baseBackoffMs ?? CHESSCOM_BASE_BACKOFF_MS;
   const maxRetries = options.maxRetries ?? 4;
   const currentYearMonth = formatYearMonthUtc(options.now ?? new Date());
   const maxPlies = options.maxPlies ?? MAX_OPENING_PLIES;
+  const filters = pickFilters(options);
+  const firstMonth = filters.minDateMs === undefined ? '' : formatYearMonthUtc(new Date(filters.minDateMs));
 
   const archivesEndpoint = `https://api.chess.com/pub/player/${encodeURIComponent(username)}/games/archives`;
   const archivesRes = await fetchWithExponentialBackoff(
@@ -286,7 +311,24 @@ export async function streamChessComArchives(
       yearMonth: extractArchiveYearMonth(url) ?? '',
     }))
     .sort((a, b) => b.yearMonth.localeCompare(a.yearMonth))
-    .filter((entry) => booksNeeding(entry.yearMonth).length > 0);
+    .filter((entry) => booksNeeding(entry.yearMonth).length > 0)
+    .filter((entry) => !entry.yearMonth || entry.yearMonth >= firstMonth);
+
+  // Ids of months that are still sealed from an earlier sync are no longer needed.
+  for (const book of books) {
+    for (const month of book.sealedArchiveMonths) delete book.archiveGameIds?.[month];
+  }
+  const alreadyCounted = new Map(books.map((b) => [b, countedGames(b)]));
+  const progress: Array<{ book: PersonalBook; yearMonth: string; gameIds: string[] }> = [];
+  const recordProgress = () => {
+    for (const { book, yearMonth, gameIds } of progress) {
+      const ids = (book.archiveGameIds ??= {});
+      ids[yearMonth] = [...new Set([...(ids[yearMonth] ?? []), ...gameIds])];
+      // Seal any month strictly before the current calendar month
+      if (yearMonth < currentYearMonth) book.sealedArchiveMonths.push(yearMonth);
+    }
+    recordFilters(books, filters);
+  };
 
   const totalMonths = orderedArchives.length;
   let monthsCompleted = 0;
@@ -317,15 +359,17 @@ export async function streamChessComArchives(
       const games = Array.isArray(monthData.games) ? monthData.games : [];
 
       const needing = booksNeeding(entry.yearMonth);
-      const gamesIndexed = await session.indexBatch(games, maxPlies, {
-        sides: needing.map(bookSide),
-      });
-
-      // Seal any month strictly before the current calendar month
-      if (entry.yearMonth && entry.yearMonth < currentYearMonth) {
-        for (const b of needing) {
-          b.sealedArchiveMonths.push(entry.yearMonth);
-        }
+      let gamesIndexed = 0;
+      for (const { batch, batchBooks } of splitByMissingBooks(
+        games,
+        needing,
+        (book, game) => alreadyCounted.get(book)!(entry.yearMonth, game),
+      )) {
+        gamesIndexed = await session.indexBatch(batch, maxPlies, { sides: batchBooks.map(bookSide), filters });
+      }
+      if (entry.yearMonth) {
+        const gameIds = games.map(chessComGameId);
+        for (const book of needing) progress.push({ book, yearMonth: entry.yearMonth, gameIds });
       }
 
       monthsCompleted += 1;
@@ -335,7 +379,7 @@ export async function streamChessComArchives(
         gamesIndexed,
       });
     }
-  });
+  }, recordProgress);
 
   const nowMs = (options.now ?? new Date()).getTime();
   for (const b of books) {
@@ -347,11 +391,44 @@ export async function streamChessComArchives(
   return options.book;
 }
 
+/** Tells which games `book` contains already. Call before a sync starts: indexing moves the book's sync time. */
+function countedGames(book: PersonalBook): (yearMonth: string, game: ChessComArchiveGame) => boolean {
+  if (book.archiveGameIds) {
+    const byMonth = new Map(Object.entries(book.archiveGameIds).map(([month, ids]) => [month, new Set(ids)]));
+    return (yearMonth, game) => byMonth.get(yearMonth)?.has(chessComGameId(game)) ?? false;
+  }
+  // Book from an older version, which didn't keep ids: it has everything in the month of its last sync up to then.
+  const syncedAt = book.totalGamesIndexed > 0 ? book.lastSyncedTimestampMs : 0;
+  const syncedMonth = syncedAt > 0 ? formatYearMonthUtc(new Date(syncedAt)) : null;
+  return (yearMonth, game) => yearMonth === syncedMonth && (game.end_time ?? 0) * 1000 <= syncedAt;
+}
+
+/**
+ * Group a month's games by which of `books` haven't counted them yet. Usually one batch: all games, all books.
+ * Never returns nothing, so the caller always gets a current game count.
+ */
+function splitByMissingBooks(
+  games: ChessComArchiveGame[],
+  books: PersonalBook[],
+  isCounted: (book: PersonalBook, game: ChessComArchiveGame) => boolean,
+): Array<{ batch: ChessComArchiveGame[]; batchBooks: PersonalBook[] }> {
+  const batches = new Map<string, { batch: ChessComArchiveGame[]; batchBooks: PersonalBook[] }>();
+  for (const game of games) {
+    const missing = books.filter((book) => !isCounted(book, game));
+    if (missing.length === 0) continue;
+    const key = missing.map((b) => b.color).join();
+    const group = batches.get(key) ?? { batch: [], batchBooks: missing };
+    group.batch.push(game);
+    batches.set(key, group);
+  }
+  return batches.size > 0 ? [...batches.values()] : [{ batch: [], batchBooks: books }];
+}
+
 /* -------------------------------------------------------------------------- */
 /* Step 2.2: Lichess NDJSON Streamer                                          */
 /* -------------------------------------------------------------------------- */
 
-export interface LichessStreamerOptions {
+export interface LichessStreamerOptions extends GameFilters {
   /** Player's Lichess username. */
   username?: string;
   /** Target `PersonalBook` or `{ white, black }` books to update in-place. */
@@ -372,12 +449,20 @@ export interface LichessStreamerOptions {
   indexer?: GameBatchIndexer;
   /** NDJSON games per indexer batch (default 200). */
   batchSize?: number;
+  /** Request gate shared with the explorer and study calls (default: the app-wide one). */
+  gate?: LichessRequestGate;
 }
 
 /**
  * Stream a player's Lichess games incrementally from:
- * `https://lichess.org/api/games/user/{username}?moves=true&opening=true&since=${lastSyncedTimestampMs}`
+ * `https://lichess.org/api/games/user/{username}?moves=true&opening=true&since=${lastSyncedTimestampMs}&sort=dateAsc`
  * with `Accept: application/x-ndjson` using `ReadableStream` line-by-line parsing.
+ *
+ * Oldest games come first: if the stream breaks, everything up to `lastSyncedTimestampMs` is indexed and the
+ * next call continues from there. (Newest-first would leave a gap that is never fetched.)
+ *
+ * The request waits its turn in the shared Lichess gate, including the 60 s cooldown after a 429. The gate is
+ * released once the answer starts, so a long download doesn't block the explorer.
  */
 export async function streamLichessPersonalGames(
   options: LichessStreamerOptions,
@@ -391,25 +476,34 @@ export async function streamLichessPersonalGames(
   const username = (options.username ?? primaryBook.username).trim();
   // One request for both colors: start from the least recently synced book. A book that is
   // further ahead skips games it already has (per-book threshold), so nothing is counted twice.
-  const sinceMs =
-    options.sinceMs ?? Math.min(...books.map((b) => b.lastSyncedTimestampMs ?? 0));
+  const filters = pickFilters(options);
+  const sinceMs = Math.max(
+    options.sinceMs ?? Math.min(...books.map((b) => b.lastSyncedTimestampMs ?? 0)),
+    filters.minDateMs ?? 0,
+  );
+  // `since` is inclusive: without this the newest known game would be counted again on every sync.
   const minPlayedAtMs: Partial<Record<BookSide, number>> = {};
   for (const b of books) {
-    if (b.lastSyncedTimestampMs > sinceMs) minPlayedAtMs[bookSide(b)] = b.lastSyncedTimestampMs;
+    if (b.lastSyncedTimestampMs > 0 && b.lastSyncedTimestampMs >= sinceMs) {
+      minPlayedAtMs[bookSide(b)] = b.lastSyncedTimestampMs;
+    }
   }
-  const routing: GameRoutingOptions = Object.keys(minPlayedAtMs).length > 0 ? { minPlayedAtMs } : {};
+  const routing: GameRoutingOptions = { minPlayedAtMs, filters };
   const fetchFn = options.fetchFn ?? ((...args) => globalThis.fetch(...args));
   const maxPlies = options.maxPlies ?? MAX_OPENING_PLIES;
   const batchSize = Math.max(1, options.batchSize ?? 200);
 
-  const url = `https://lichess.org/api/games/user/${encodeURIComponent(username)}?moves=true&opening=true&since=${sinceMs}`;
-  const response = await fetchFn(url, {
-    method: 'GET',
-    headers: buildLichessAuthHeaders(options.token, undefined, {
-      Accept: 'application/x-ndjson',
-    }),
-    signal: options.signal,
-  });
+  const url = `https://lichess.org/api/games/user/${encodeURIComponent(username)}?moves=true&opening=true&since=${sinceMs}&sort=dateAsc`;
+  const response = await (options.gate ?? sharedLichessGate).fetch(
+    url,
+    {
+      method: 'GET',
+      headers: buildLichessAuthHeaders(options.token, undefined, {
+        Accept: 'application/x-ndjson',
+      }),
+    },
+    { fetchFn, signal: options.signal, maxRetries: LICHESS_EXPORT_MAX_RETRIES },
+  );
 
   if (!response.ok) {
     throw new Error(`Lichess NDJSON stream failed with HTTP ${response.status}`);
@@ -472,7 +566,7 @@ export async function streamLichessPersonalGames(
       }
     }
     await flush();
-  });
+  }, () => recordFilters(books, filters));
 
   return options.book;
 }
@@ -819,6 +913,11 @@ export function computeAntiDryVenomScore(params: {
 }
 
 export interface ScanPersonalBookOptions {
+  /** Stop once this many tasks were found (default 40). Positions are visited most-played first. */
+  maxTasks?: number;
+  /** Ignore positions (and opponent moves) with fewer personal games than this (default 5). */
+  minGames?: number;
+  signal?: AbortSignal;
   /** Fall back to Stockfish MultiPV 3 + PersonalBook when Explorer returns HTTP 401 (default true). */
   fallbackOnAuthError?: boolean;
   /** Invoked once when HTTP 401 triggers Stockfish + PersonalBook fallback. */
@@ -826,13 +925,13 @@ export interface ScanPersonalBookOptions {
 }
 
 /**
- * Scan a player's `PersonalBook` at their most-reached positions (`totalGames >= 5`)
- * and generate ranked `RepertoireInsightTask` recommendations:
- *  - `'win-rate-leak'`: `userWinRate < 0.45` when a sound high-Venom upgrade exists.
- *  - `'dry-habit-upgrade'`: user plays a high-draw / flat-MultiPV (`isDry`) move when a sound
- *    high-Venom sharp sideline exists.
- *  - `'unpunished-opponent-mistake'`: opponent frequently plays a move that loses `>= 80cp`
- *    against Stockfish's refutation, which the user missed.
+ * Scan a player's `PersonalBook` at their most-reached positions and generate ranked
+ * `RepertoireInsightTask` recommendations, at most one per position:
+ *  - `'unpunished-opponent-mistake'`: the user's usual answer to an opponent move loses `>= 80cp` against the
+ *    best one. Recommends the engine's best move, not the highest Venom Score.
+ *  - `'win-rate-leak'`: `userWinRate < 0.45` and a sound high-Venom move with a better win rate exists.
+ *  - `'dry-habit-upgrade'`: the user plays a high-draw / flat-MultiPV (`isDry`) move that scores below 55 %,
+ *    and a sound, sharper move exists whose sample-gated win rate is at least as good as the user's.
  *
  * Ranked descending by `gamesReached * venomScore`.
  */
@@ -847,6 +946,8 @@ export async function scanPersonalBookForVenomTasks(
   const tasks: RepertoireInsightTask[] = [];
   const emittedTaskKeys = new Set<string>();
   const userColor = personalBook.color;
+  const maxTasks = options?.maxTasks ?? DEFAULT_MAX_INSIGHT_TASKS;
+  const minGames = Math.max(1, options?.minGames ?? MIN_GAMES_FOR_INSIGHT);
   let authFallbackActive = false;
 
   // Map each user node FEN to the opponent move that reached it (if any)
@@ -869,17 +970,19 @@ export async function scanPersonalBookForVenomTasks(
   }
 
   const candidateNodes = Object.values(personalBook.nodes)
-    .filter((node) => node.totalGames >= MIN_GAMES_FOR_INSIGHT)
+    .filter((node) => node.totalGames >= minGames)
     .sort((a, b) => b.totalGames - a.totalGames);
 
   for (const node of candidateNodes) {
+    if (tasks.length >= maxTasks) break;
+    if (options?.signal?.aborted) throw abortReason(options.signal);
     if (node.turn !== userColor) {
       // Check opponent node's frequent opponent replies that might not have a separate node entry
-      // or where opponent played a blunder in >= 5 games
       for (const oppMove of Object.values(node.opponentMoves)) {
-        if (oppMove.games < MIN_GAMES_FOR_INSIGHT) continue;
+        if (tasks.length >= maxTasks) break;
+        if (oppMove.games < minGames) continue;
         const childNode = personalBook.nodes[oppMove.nextFen];
-        if (childNode && childNode.totalGames >= MIN_GAMES_FOR_INSIGHT) {
+        if (childNode && childNode.totalGames >= minGames) {
           // Will be handled when visiting `childNode` directly
           continue;
         }
@@ -946,11 +1049,8 @@ export async function scanPersonalBookForVenomTasks(
       (explorerRes.white ?? 0) + (explorerRes.draws ?? 0) + (explorerRes.black ?? 0),
     );
 
-    // Same sample-size gate as the Auto-Builder, scaled by ply depth from the start position.
-    const minReqGames = computeEffectiveMinGames(
-      config.minCandidateGames ?? DEFAULT_MIN_CANDIDATE_GAMES,
-      moveHistorySan.length,
-    );
+    // Same sample-size gate as the Auto-Builder.
+    const minReqGames = computeEffectiveMinGames(config.minCandidateGames ?? FALLBACK_MIN_CANDIDATE_GAMES);
 
     // Pass 1: gather explorer stats + Stockfish data for every sample-qualified candidate.
     const gathered: Array<{
@@ -1036,8 +1136,6 @@ export async function scanPersonalBookForVenomTasks(
       .filter((c) => c.evalDropCp <= config.maxEvalDropCp && c.venomScore > 0)
       .sort((a, b) => b.venomScore - a.venomScore);
 
-    if (soundCandidates.length === 0) return;
-
     const habitEvaluated = habitMove
       ? evaluatedCandidates.find(
           (c) => c.uci === habitMove.uci || c.san === habitMove.san,
@@ -1072,30 +1170,13 @@ export async function scanPersonalBookForVenomTasks(
       habitIsDry = habitSharp.isDry || personalDrawRate > 0.45;
     }
 
-    const bestUpgrade =
-      soundCandidates.find(
-        (c) => !habitMove || (c.uci !== habitMove.uci && c.san !== habitMove.san),
-      ) ?? soundCandidates[0]!;
+    // 1. Check for Unpunished Opponent Mistake (the user's own habit misses a `>= 80cp` refutation)
+    const refutation =
+      habitMove && incomingOpponentMove && habitEvalDropCp >= OPPONENT_MISTAKE_THRESHOLD_CP
+        ? await findRefutation(fen, explorerRes, totalPosGames, evaluatedCandidates)
+        : undefined;
 
-    // 1. Check for Unpunished Opponent Mistake (`>= 80cp` refutation missed by user)
-    const nodeSf = await evaluateWithStockfish(stockfishEvaluator, fen);
-    const nodeMultiPv = nodeSf.multiPvEvalsCp;
-    const nodeRootCliff =
-      nodeMultiPv.length >= 2 ? Math.abs(nodeMultiPv[0]! - nodeMultiPv[1]!) : 0;
-    const opponentMistakeLossCp = Math.max(
-      habitEvalDropCp,
-      nodeSf.evalCp !== undefined && nodeSf.evalCp >= OPPONENT_MISTAKE_THRESHOLD_CP
-        ? nodeSf.evalCp
-        : 0,
-      incomingOpponentMove && nodeRootCliff >= OPPONENT_MISTAKE_THRESHOLD_CP
-        ? nodeRootCliff
-        : 0,
-    );
-
-    if (
-      opponentMistakeLossCp >= OPPONENT_MISTAKE_THRESHOLD_CP &&
-      (!habitMove || habitMove.uci !== bestUpgrade.uci)
-    ) {
+    if (refutation && habitMove && refutation.uci !== habitMove.uci) {
       const key = `unpunished-opponent-mistake|${fen}`;
       if (!emittedTaskKeys.has(key)) {
         emittedTaskKeys.add(key);
@@ -1105,27 +1186,25 @@ export async function scanPersonalBookForVenomTasks(
           fen,
           moveHistorySan,
           gamesReached,
-          userCurrentMoveSan: habitMove?.san,
+          userCurrentMoveSan: habitMove.san,
           userWinRate: Number(userWinRate.toFixed(4)),
-          recommendedMoveUci: bestUpgrade.uci,
-          recommendedMoveSan: bestUpgrade.san,
-          lichessWinRate: Number(bestUpgrade.lichessWinRate.toFixed(4)),
-          venomScore: bestUpgrade.venomScore,
-          sharpnessIndex: bestUpgrade.sharpnessIndex,
-          opponentCliffCp: Math.max(bestUpgrade.opponentCliffCp, opponentMistakeLossCp),
-          evalDropCp: bestUpgrade.evalDropCp,
+          recommendedMoveUci: refutation.uci,
+          recommendedMoveSan: refutation.san,
+          lichessWinRate: Number(refutation.lichessWinRate.toFixed(4)),
+          venomScore: refutation.venomScore,
+          sharpnessIndex: refutation.sharpnessIndex,
+          opponentCliffCp: Math.max(refutation.opponentCliffCp, habitEvalDropCp),
+          evalDropCp: refutation.evalDropCp,
         });
       }
       return;
     }
 
     // 2. Check for Win-Rate Leak (`userWinRate < 0.45`)
-    if (
-      userWinRate < 0.45 &&
-      habitMove &&
-      bestUpgrade.uci !== habitMove.uci &&
-      bestUpgrade.effectiveWinRate > userWinRate
-    ) {
+    const bestUpgrade = soundCandidates.find(
+      (c) => c.uci !== habitMove?.uci && c.effectiveWinRate > userWinRate,
+    );
+    if (userWinRate < 0.45 && habitMove && bestUpgrade) {
       const key = `win-rate-leak|${fen}`;
       if (!emittedTaskKeys.has(key)) {
         emittedTaskKeys.add(key);
@@ -1152,11 +1231,12 @@ export async function scanPersonalBookForVenomTasks(
     // 3. Check for Dry Habit Upgrade (`habitIsDry` when a non-dry high-Venom sideline exists)
     const sharpAlternative = soundCandidates.find(
       (c) =>
-        (!habitMove || c.uci !== habitMove.uci) &&
+        c.uci !== habitMove?.uci &&
         !c.isDry &&
+        c.effectiveWinRate >= userWinRate &&
         c.venomScore > (habitEvaluated?.venomScore ?? 0),
     );
-    if (habitIsDry && habitMove && sharpAlternative) {
+    if (habitIsDry && habitMove && userWinRate < HEALTHY_WIN_RATE && sharpAlternative) {
       const key = `dry-habit-upgrade|${fen}`;
       if (!emittedTaskKeys.has(key)) {
         emittedTaskKeys.add(key);
@@ -1178,6 +1258,49 @@ export async function scanPersonalBookForVenomTasks(
         });
       }
     }
+  }
+
+  /** The engine's best move in `fen`, with explorer statistics as far as there are any. */
+  async function findRefutation(
+    fen: NormalizedFen,
+    explorerRes: LichessExplorerResponse,
+    totalPosGames: number,
+    evaluated: EvaluatedCandidate[],
+  ): Promise<EvaluatedCandidate | undefined> {
+    const position = await evaluateWithStockfish(stockfishEvaluator, fen);
+    const best =
+      position.bestMoveUci || position.bestMoveSan
+        ? resolveMoveOnBoard(fen, {
+            uci: position.bestMoveUci ?? '',
+            san: position.bestMoveSan ?? '',
+            white: 0,
+            draws: 0,
+            black: 0,
+          })
+        : null;
+    // Without a best move from the engine, the candidate that loses least is the closest thing to it.
+    if (!best) return [...evaluated].sort((a, b) => a.evalDropCp - b.evalDropCp || b.venomScore - a.venomScore)[0];
+    const known = evaluated.find((c) => c.uci === best.uci);
+    if (known) return known;
+
+    // Rarely played (that is why it goes unpunished): below the sample gate, so smooth what little data exists.
+    const raw = explorerRes.moves.find((m) => m.uci === best.uci);
+    const games = raw ? raw.white + raw.draws + raw.black : 0;
+    const winRate = computeBayesianSmoothedWinRate(raw ? (userColor === 'w' ? raw.white : raw.black) : 0, games);
+    const drawRate = games > 0 ? raw!.draws / games : 0;
+    const sf = await evaluateWithStockfish(stockfishEvaluator, best.nextFen, best.uci, fen);
+    const sharpness = computeSharpnessAndCliff(sf.multiPvEvalsCp, drawRate, best.nextFen);
+    const pickRate = games / totalPosGames;
+    return {
+      ...best,
+      ...sharpness,
+      lichessWinRate: winRate,
+      effectiveWinRate: winRate,
+      drawRate,
+      pickRate,
+      evalDropCp: 0,
+      venomScore: computeAntiDryVenomScore({ winRate, drawRate, pickRate, evalDropCp: 0, ...sharpness, config }),
+    };
   }
 
   // Rank tasks by `gamesReached * venomScore` descending
