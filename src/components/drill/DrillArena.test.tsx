@@ -284,4 +284,94 @@ describe('DrillArena tree preview, sandbox line editing and shortcuts', () => {
     expect(findLeadInMove(rep, afterE4)).toEqual({ fromFen: rep.rootFen, uci: 'e2e4' });
     expect(findLeadInMove(rep, rep.rootFen)).toBeNull();
   });
+
+  it('defaults to Zero-Hint Drill Mode (OFF legal move hints) and persists toggle in localStorage', () => {
+    window.localStorage.removeItem('venomrep:showLegalMoveHints');
+    const rep = makeRep();
+    const { unmount } = render(<DrillArena repertoire={rep} now={() => NOW} leadInMs={0} />);
+
+    // Default: Zero-Hint ON -> no legal-move dots
+    const wrapper = screen.getByTestId('board-wrapper');
+    expect(wrapper.getAttribute('data-zero-hint')).toBe('true');
+    expect(wrapper.getAttribute('data-show-dests')).toBe('false');
+    expect(screen.getByTestId('zero-hint-indicator')).toBeTruthy();
+
+    // Open Drill Settings and toggle "Show Legal Move Hints" ON
+    fireEvent.click(screen.getByTestId('drill-settings-btn'));
+    const toggle = screen.getByTestId('toggle-legal-move-hints') as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    fireEvent.click(toggle);
+    expect(toggle.checked).toBe(true);
+    expect(window.localStorage.getItem('venomrep:showLegalMoveHints')).toBe('true');
+    expect(screen.getByTestId('board-wrapper').getAttribute('data-zero-hint')).toBe('false');
+    expect(screen.getByTestId('board-wrapper').getAttribute('data-show-dests')).toBe('true');
+
+    // Persists across remount
+    unmount();
+    render(<DrillArena repertoire={rep} now={() => NOW} leadInMs={0} />);
+    expect(screen.getByTestId('board-wrapper').getAttribute('data-zero-hint')).toBe('false');
+
+    // Reset back to default OFF for subsequent tests
+    window.localStorage.removeItem('venomrep:showLegalMoveHints');
+  });
+
+  it('hides study comments and NAG badges before answering, shows Second-Chance badge on 1st fail, and renders annotations + NAGs in Sandbox', () => {
+    window.localStorage.removeItem('venomrep:showLegalMoveHints');
+    const rep = compilePgnToRepertoire(
+      '1. e4! $16 {Control the centre [%cal Ge2e4,Rd7d5] [%csl Ge4]} e5 2. Nf3 Nc6 *',
+      'Annotated Open Game',
+      'w',
+      { id: 'rep-ann', now: NOW },
+    );
+    render(<DrillArena repertoire={rep} now={() => NOW} leadInMs={0} />);
+
+    // NEVER show comment or NAG badges during awaiting recall
+    expect(screen.queryByTestId('book-comment')).toBeNull();
+    expect(screen.queryByTestId('nag-badges')).toBeNull();
+
+    // 1st attempt wrong (via Hint) -> Second Chance badge + red flash + origin highlight only, still no comment leak
+    fireEvent.click(screen.getByRole('button', { name: 'Hint' }));
+    expect(screen.getByTestId('second-chance-badge').textContent).toContain('Second Chance');
+    expect(screen.getByTestId('wrong-move-flash')).toBeTruthy();
+    expect(screen.getByTestId('highlight-hint').getAttribute('data-square')).toBe('e2');
+    expect(screen.queryByTestId('book-comment')).toBeNull();
+
+    // Enter Sandbox mode -> study comment and NAG badges (! and ±) render cleanly
+    fireEvent.click(screen.getByRole('button', { name: 'Sandbox Mode' }));
+    expect(screen.getByTestId('book-comment').textContent).toContain('Control the centre');
+    expect(screen.getByTestId('nag-badges').textContent).toContain('!');
+    expect(screen.getByTestId('nag-badges').textContent).toContain('±');
+  });
+
+  it('toggles 4-ply square-diff overlay cleanly in MoveDiffDrawer', () => {
+    const rep = makeRep();
+    const onToggle = vi.fn();
+    const mockDiff: MoveDiffResult = {
+      userMoveUci: 'h2h3',
+      bookMoveUci: 'e2e4',
+      userEvalCp: -40,
+      bookEvalCp: 35,
+      evalDeltaCp: 75,
+      refutationMoveUci: 'e7e5',
+      refutationSan: 'e5',
+      userPv: ['e7e5', 'e2e4'],
+      bookPv: ['e7e5', 'g1f3'],
+      squareDiffs: [{ square: 'e4', status: 'gained-control' }],
+      summaryDiffs: ['Claims central space on e4'],
+    };
+    render(
+      <MoveDiffDrawer
+        open
+        onClose={vi.fn()}
+        fen={rep.rootFen}
+        diff={mockDiff}
+        showSquareOverlay={true}
+        onToggleSquareOverlay={onToggle}
+      />,
+    );
+    const btn = screen.getByTestId('toggle-square-diff-overlay');
+    expect(btn.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(btn);
+    expect(onToggle).toHaveBeenCalledWith(false);
+  });
 });

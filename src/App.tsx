@@ -2,7 +2,9 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react
 import { clsx } from 'clsx';
 import {
   BarChart3,
+  BookOpen,
   CheckCircle2,
+  Clock,
   CloudUpload,
   Database,
   Download,
@@ -13,6 +15,7 @@ import {
   Loader2,
   PanelRightClose,
   PanelRightOpen,
+  Play,
   RefreshCw,
   RotateCcw,
   Settings2,
@@ -25,10 +28,13 @@ import { DrillArena } from './components/drill';
 import { ProgressView } from './components/progress';
 import { LichessTokenConfig } from './components/shared/LichessTokenConfig';
 import { RepertoireManager } from './components/shared/RepertoireManager';
+import type { StudyImportApplyResult } from './components/studyImport';
 import { createBlankRepertoire, renameRepertoire, VariationTree } from './components/tree';
 import { dueNodes } from './core/drillEngine';
 import { createStockfishCandidateEvaluator, getSharedPositionEvaluator } from './core/engineEvaluator';
 import { findSanPathToFen } from './core/lichessAutoBuilder';
+import { getLichessToken, LICHESS_TOKEN_CHANGE_EVENT } from './core/lichessToken';
+import { getLichessCooldownRemainingMs, LICHESS_RATE_LIMIT_EVENT } from './hooks/useStudyImporter';
 import type {
   Color,
   FSRSCardState,
@@ -58,6 +64,9 @@ const AutoBuilderModal = lazy(() =>
 );
 const PersonalBookStudio = lazy(() =>
   import('./components/personal').then((m) => ({ default: m.PersonalBookStudio })),
+);
+const StudyImportModal = lazy(() =>
+  import('./components/studyImport').then((m) => ({ default: m.StudyImportModal })),
 );
 
 /** Real Stockfish soundness gate + MultiPV for Auto-Builder candidates (lazy: no worker until first use). */
@@ -99,7 +108,32 @@ export default function App() {
     if (open) setBuilderMounted(true);
     setBuilderOpenRaw(open);
   }, []);
+  const [studyImportOpen, setStudyImportOpenRaw] = useState<boolean>(false);
+  const [studyImportMounted, setStudyImportMounted] = useState<boolean>(false);
+  const setStudyImportOpen = useCallback((open: boolean) => {
+    if (open) setStudyImportMounted(true);
+    setStudyImportOpenRaw(open);
+  }, []);
+  const [importToast, setImportToast] = useState<StudyImportApplyResult | null>(null);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [hasLichessToken, setHasLichessToken] = useState<boolean>(() => Boolean(getLichessToken()));
+  const [rateLimitCooldownSec, setRateLimitCooldownSec] = useState<number>(() =>
+    Math.ceil(getLichessCooldownRemainingMs() / 1000),
+  );
+
+  useEffect(() => {
+    const syncAuth = () => setHasLichessToken(Boolean(getLichessToken()));
+    const syncCooldown = () =>
+      setRateLimitCooldownSec(Math.ceil(getLichessCooldownRemainingMs() / 1000));
+    const timer = setInterval(syncCooldown, 1000);
+    globalThis.addEventListener?.(LICHESS_TOKEN_CHANGE_EVENT, syncAuth);
+    globalThis.addEventListener?.(LICHESS_RATE_LIMIT_EVENT, syncCooldown);
+    return () => {
+      clearInterval(timer);
+      globalThis.removeEventListener?.(LICHESS_TOKEN_CHANGE_EVENT, syncAuth);
+      globalThis.removeEventListener?.(LICHESS_RATE_LIMIT_EVENT, syncCooldown);
+    };
+  }, []);
 
   // Sync & backup states
   const [apiBaseUrl, setApiBaseUrl] = useState<string>(() => readStoredApiUrl());
@@ -132,7 +166,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!builderOpen) return;
+    if (!builderOpen && !studyImportOpen) return;
     let cancelled = false;
     void getAllPersonalBooks(db).then((books) => {
       if (!cancelled) setPersonalBooks(books);
@@ -140,7 +174,18 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [builderOpen]);
+  }, [builderOpen, studyImportOpen]);
+
+  // Reset vertical scroll when switching primary views / mobile tabs so top headings aren't hidden under sticky header
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.scrollY > 0 && typeof window.scrollTo === 'function') {
+      try {
+        window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+      } catch {
+        // Ignore in jsdom / restricted environments
+      }
+    }
+  }, [workspaceView, mobileTab]);
 
   const personalBooksByColor = useMemo(() => {
     const whiteBooks = personalBooks.filter((b) => b.color === 'w');
@@ -285,6 +330,39 @@ export default function App() {
     setDrillSessionKey((k) => k + 1);
     setBuilderOpenRaw(false);
   }, []);
+
+  const handleStudyImportComplete = useCallback(
+    (result: StudyImportApplyResult, action: 'drill-new' | 'explore' | 'close') => {
+      const updatedRep = result.repertoire;
+      void saveRepertoire(updatedRep, db);
+      setRepertoires((prev) => {
+        const exists = prev.some((r) => r.id === updatedRep.id);
+        return exists
+          ? prev.map((r) => (r.id === updatedRep.id ? updatedRep : r))
+          : [...prev, updatedRep];
+      });
+      setActiveRepertoireId(updatedRep.id);
+      setImportToast(result);
+
+      if (action === 'drill-new') {
+        setStudyImportOpenRaw(false);
+        setTreePreview(null);
+        setCustomDrillNodes(
+          result.newlyAddedTrainableNodes.length > 0 ? result.newlyAddedTrainableNodes : undefined,
+        );
+        setDrillSessionKey((k) => k + 1);
+        setWorkspaceView('drill');
+        setMobileTab('drill');
+      } else if (action === 'explore') {
+        setStudyImportOpenRaw(false);
+        setCustomDrillNodes(undefined);
+        setWorkspaceView('drill');
+        setMobileTab('tree');
+        setTreeSidebarOpen(true);
+      }
+    },
+    [],
+  );
 
   /** Drill one position from the Progress view (switching repertoire if needed). */
   const handleDrillPosition = useCallback(
@@ -484,23 +562,23 @@ export default function App() {
     >
       {/* Top Navigation Header */}
       <header className="sticky top-0 z-30 border-b border-white/10 bg-neutral-900/95 backdrop-blur">
-        <div className="mx-auto flex max-w-[1600px] flex-col gap-2 px-3 py-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between lg:px-6">
+        <div className="mx-auto flex max-w-[1600px] flex-col gap-1.5 px-3 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between lg:px-6">
           {/* Brand + Repertoire Selector + Due Badge */}
-          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 sm:justify-start sm:gap-3">
-            <div className="flex items-center gap-2">
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-violet-600/25 ring-1 ring-violet-400/50">
+          <div className="flex min-w-0 items-center justify-between gap-2 sm:justify-start sm:gap-3">
+            <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-violet-600/25 ring-1 ring-violet-400/50 sm:h-8 sm:w-8">
                 <Flame className="h-4 w-4 text-violet-300" aria-hidden="true" />
               </div>
-              <span className="text-base font-bold tracking-tight text-white">VenomRep</span>
+              <span className="text-sm font-bold tracking-tight text-white sm:text-base">VenomRep</span>
             </div>
 
-            <div className="flex min-w-0 items-center gap-2">
+            <div className="flex min-w-0 flex-1 items-center justify-end gap-1.5 sm:flex-initial sm:justify-start sm:gap-2">
               <select
                 aria-label="Select Repertoire"
                 data-testid="repertoire-selector"
                 value={activeRepertoire.id}
                 onChange={(e) => handleSelectRepertoire(e.target.value)}
-                className="max-w-[190px] truncate rounded-lg bg-neutral-950 px-2.5 py-1.5 text-xs font-medium text-neutral-100 ring-1 ring-white/15 focus:outline-none focus:ring-2 focus:ring-violet-400 sm:max-w-xs sm:px-3 sm:text-sm"
+                className="min-w-0 max-w-[160px] truncate rounded-lg bg-neutral-950 px-2 py-1 text-xs font-medium text-neutral-100 ring-1 ring-white/15 focus:outline-none focus:ring-2 focus:ring-violet-400 sm:max-w-xs sm:px-3 sm:py-1.5 sm:text-sm"
               >
                 {repertoires.map((rep) => (
                   <option key={rep.id} value={rep.id}>
@@ -523,14 +601,14 @@ export default function App() {
                     : 'bg-white/5 text-neutral-300 ring-white/10 hover:bg-white/10 hover:text-white',
                 )}
               >
-                <FolderCog className="h-4 w-4" aria-hidden="true" />
+                <FolderCog className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
               </button>
 
               <span
                 data-testid="due-cards-badge"
                 aria-label={`Due cards: ${dueCount}`}
                 className={clsx(
-                  'inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold ring-1',
+                  'inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 sm:px-2.5 sm:py-1 sm:text-xs',
                   dueCount > 0
                     ? 'bg-amber-500/20 text-amber-200 ring-amber-400/40'
                     : 'bg-emerald-500/15 text-emerald-200 ring-emerald-400/30',
@@ -541,8 +619,8 @@ export default function App() {
             </div>
           </div>
 
-          {/* Action Buttons: Workspace Tabs, Venom Builder, PGN Import/Export, 1-Click Sync, Backup Settings, Tree Toggle */}
-          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+          {/* Action Buttons: Workspace Tabs, Study Import, Venom Builder, Tree/PGN, 1-Click Sync, Settings, Tree Toggle */}
+          <div className="flex flex-wrap items-center justify-between gap-1.5 sm:justify-end sm:gap-2">
             <div
               role="tablist"
               aria-label="Primary workspace tabs"
@@ -611,9 +689,19 @@ export default function App() {
 
             <button
               type="button"
+              data-testid="study-import-btn"
+              onClick={() => setStudyImportOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600/25 px-2.5 py-1.5 text-xs font-semibold text-emerald-100 ring-1 ring-emerald-400/45 transition hover:bg-emerald-600/35 focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-300"
+            >
+              <BookOpen className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
+              <span>Import Study</span>
+            </button>
+
+            <button
+              type="button"
               data-testid="auto-builder-btn"
               onClick={() => setBuilderOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-violet-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-300"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-2.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-violet-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-300 sm:px-3"
             >
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Venom Builder</span>
@@ -661,10 +749,25 @@ export default function App() {
               aria-label="Backup and Server Settings"
               aria-expanded={settingsOpen}
               onClick={() => setSettingsOpen((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-lg bg-white/5 p-1.5 text-xs text-neutral-300 ring-1 ring-white/10 hover:bg-white/10 hover:text-white"
-              title="Backup & Server Settings"
+              className="relative inline-flex items-center gap-1 rounded-lg bg-white/5 p-1.5 text-xs text-neutral-300 ring-1 ring-white/10 hover:bg-white/10 hover:text-white"
+              title={
+                hasLichessToken
+                  ? 'Settings (Lichess Authenticated)'
+                  : 'Settings (Lichess Token Missing — 401 Risk)'
+              }
             >
               <Settings2 className="h-4 w-4" aria-hidden="true" />
+              <span
+                aria-hidden="true"
+                className={clsx(
+                  'absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full ring-2 ring-neutral-900',
+                  rateLimitCooldownSec > 0
+                    ? 'bg-red-500 animate-pulse'
+                    : hasLichessToken
+                      ? 'bg-emerald-400'
+                      : 'bg-amber-400',
+                )}
+              />
             </button>
 
             <button
@@ -682,10 +785,23 @@ export default function App() {
           </div>
         </div>
 
-        {/* Sync Status Banner / Custom Subtree Drill Banner */}
-        {(syncMessage || customDrillNodes) && (
+        {/* Global 429 Cooldown / Sync Status / Custom Subtree Drill Banner */}
+        {(rateLimitCooldownSec > 0 || syncMessage || customDrillNodes) && (
           <div className="border-t border-white/5 bg-neutral-950/80 px-3 py-1.5 text-xs lg:px-6">
             <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2">
+              {rateLimitCooldownSec > 0 && (
+                <div
+                  role="status"
+                  data-testid="header-429-cooldown-banner"
+                  className="flex items-center gap-1.5 font-medium text-amber-200"
+                >
+                  <Clock className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+                  <span>
+                    Lichess API 429 cooldown: <strong className="font-mono">{rateLimitCooldownSec}s</strong> remaining
+                  </span>
+                </div>
+              )}
+
               {syncMessage && (
                 <div
                   role="status"
@@ -1040,6 +1156,83 @@ export default function App() {
           <span>Sync</span>
         </button>
       </nav>
+
+      {/* Study Import Post-Merge Toast */}
+      {importToast && !studyImportOpen && (
+        <div
+          role="status"
+          data-testid="study-import-toast"
+          className="fixed right-3 bottom-36 z-40 max-w-sm rounded-xl border border-emerald-400/40 bg-neutral-900/95 p-3.5 text-xs text-neutral-100 shadow-2xl backdrop-blur lg:right-5 lg:bottom-5"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
+              <div className="space-y-1">
+                <div className="font-semibold text-emerald-100">
+                  Study merged into {importToast.repertoire.name}
+                </div>
+                <div className="text-[11px] text-neutral-300">
+                  +{importToast.newCardsQueuedCount} new cards · {importToast.transpositionMergesCount}{' '}
+                  transpositions unified · {importToast.conflictsResolvedCount} conflicts resolved ·{' '}
+                  {importToast.preservedFsrsCardsCount} FSRS cards untouched
+                </div>
+                {importToast.newlyAddedTrainableNodes.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="toast-drill-new-lines-btn"
+                    onClick={() => {
+                      setCustomDrillNodes(importToast.newlyAddedTrainableNodes);
+                      setDrillSessionKey((k) => k + 1);
+                      setWorkspaceView('drill');
+                      setMobileTab('drill');
+                      setImportToast(null);
+                    }}
+                    className="mt-1 inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                  >
+                    <Play className="h-3 w-3" aria-hidden="true" />
+                    Start Drilling New Lines
+                  </button>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              aria-label="Dismiss import confirmation"
+              onClick={() => setImportToast(null)}
+              className="rounded p-1 text-neutral-400 hover:bg-white/10 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Lichess Study Import Wizard Modal (lazy-loaded on first open) */}
+      {studyImportMounted && (
+        <Suspense
+          fallback={
+            studyImportOpen ? (
+              <div
+                role="status"
+                className="fixed inset-0 z-50 flex items-center justify-center gap-2 bg-black/60 text-sm text-neutral-200"
+              >
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                Loading Study Importer…
+              </div>
+            ) : null
+          }
+        >
+          <StudyImportModal
+            open={studyImportOpen}
+            onClose={() => setStudyImportOpen(false)}
+            repertoires={repertoires}
+            activeRepertoire={activeRepertoire}
+            personalBooks={personalBooksByColor}
+            apiBaseUrl={apiBaseUrl}
+            onImportComplete={handleStudyImportComplete}
+          />
+        </Suspense>
+      )}
 
       {/* Lichess Opening Auto-Builder Modal (lazy-loaded on first open) */}
       {builderMounted && (

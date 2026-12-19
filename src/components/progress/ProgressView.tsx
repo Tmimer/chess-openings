@@ -144,7 +144,7 @@ function ForecastChart({ days }: { days: ForecastDay[] }) {
           </tbody>
         </table>
       ) : (
-        <div className="flex gap-2">
+        <div className="flex gap-2 pt-4">
           {/* y-axis */}
           <div className="relative h-40 w-6 shrink-0 text-right text-[10px] tabular-nums text-neutral-500" aria-hidden="true">
             {ticks.map((t) => (
@@ -187,11 +187,11 @@ function ForecastChart({ days }: { days: ForecastDay[] }) {
                           style={{ height: `${h}%`, background: BAR, opacity: hover === null || hover === i ? 1 : 0.55 }}
                         />
                       )}
-                      {/* Selective direct label: today's value on its cap. */}
+                      {/* Selective direct label: today's value cleanly above the bar cap */}
                       {i === 0 && d.count > 0 && (
                         <span
-                          className="pointer-events-none absolute text-[10px] font-semibold tabular-nums text-neutral-200"
-                          style={{ bottom: `calc(${h}% + 2px)` }}
+                          className="pointer-events-none absolute -translate-y-0.5 rounded bg-neutral-900/90 px-1 text-[10px] font-semibold tabular-nums text-violet-200"
+                          style={{ bottom: `calc(${h}% + 4px)` }}
                         >
                           {d.count}
                         </span>
@@ -209,13 +209,11 @@ function ForecastChart({ days }: { days: ForecastDay[] }) {
                 })}
               </div>
             </div>
-            {/* x-axis: label today and every 7th day */}
-            <div className="mt-1 flex text-[10px] text-neutral-500" aria-hidden="true">
-              {days.map((d) => (
-                <span key={d.dayOffset} className="flex-1 truncate text-center">
-                  {d.dayOffset === 0 || d.dayOffset % 7 === 0 ? dayLabel(d) : ''}
-                </span>
-              ))}
+            {/* x-axis: clean non-truncating ticks on mobile & desktop */}
+            <div className="mt-1.5 flex items-center justify-between text-[10px] text-neutral-400" aria-hidden="true">
+              <span>Today</span>
+              <span>{days[7] ? dayLabel(days[7]) : '+7d'}</span>
+              <span>{days[days.length - 1] ? dayLabel(days[days.length - 1]!) : '+13d'}</span>
             </div>
           </div>
         </div>

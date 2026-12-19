@@ -1,12 +1,16 @@
 import { useEffect, useState } from 'react';
 import { clsx } from 'clsx';
-import { ExternalLink, Eye, EyeOff, KeyRound, ShieldCheck, Sparkles } from 'lucide-react';
+import { AlertTriangle, Clock, ExternalLink, Eye, EyeOff, KeyRound, ShieldCheck, Sparkles } from 'lucide-react';
 import {
   getLichessToken,
   LICHESS_OAUTH_CREATE_URL,
   LICHESS_TOKEN_CHANGE_EVENT,
   setLichessToken,
 } from '../../core/lichessToken';
+import {
+  getLichessCooldownRemainingMs,
+  LICHESS_RATE_LIMIT_EVENT,
+} from '../../hooks/useStudyImporter';
 
 export interface LichessTokenConfigProps {
   /** Use compact card spacing for modals and inline banners. */
@@ -35,6 +39,21 @@ export function LichessTokenConfig({
   const [draft, setDraft] = useState<string>(() => getLichessToken() ?? '');
   const [revealed, setRevealed] = useState<boolean>(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
+  const [cooldownSec, setCooldownSec] = useState<number>(() =>
+    Math.ceil(getLichessCooldownRemainingMs() / 1000),
+  );
+
+  useEffect(() => {
+    const syncCooldown = () => {
+      setCooldownSec(Math.ceil(getLichessCooldownRemainingMs() / 1000));
+    };
+    const timer = setInterval(syncCooldown, 1000);
+    globalThis.addEventListener?.(LICHESS_RATE_LIMIT_EVENT, syncCooldown);
+    return () => {
+      clearInterval(timer);
+      globalThis.removeEventListener?.(LICHESS_RATE_LIMIT_EVENT, syncCooldown);
+    };
+  }, []);
 
   useEffect(() => {
     const onTokenChange = () => {
@@ -102,10 +121,21 @@ export function LichessTokenConfig({
               <span className="text-xs font-semibold text-neutral-100">
                 Lichess API Token (<code className="font-mono text-violet-200">lip_...</code>)
               </span>
-              {hasSavedToken && !authErrorOccurred && (
-                <span className="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200 ring-1 ring-emerald-400/40">
+              {hasSavedToken && !authErrorOccurred ? (
+                <span
+                  data-testid="lichess-auth-status-pill"
+                  className="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200 ring-1 ring-emerald-400/40"
+                >
                   <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-                  Token active
+                  Authenticated
+                </span>
+              ) : (
+                <span
+                  data-testid="lichess-auth-status-pill"
+                  className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200 ring-1 ring-amber-400/40"
+                >
+                  <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                  {authErrorOccurred ? 'Token Rejected (401)' : 'Missing Token — Explorer 401 Risk'}
                 </span>
               )}
               {(authErrorOccurred || fallbackActive) && (
@@ -192,6 +222,20 @@ export function LichessTokenConfig({
           )}
         </div>
       </div>
+
+      {cooldownSec > 0 && (
+        <div
+          role="status"
+          data-testid="lichess-429-banner"
+          className="flex items-center gap-2 rounded-lg bg-amber-950/60 px-2.5 py-1.5 text-[11px] font-medium text-amber-200 ring-1 ring-amber-400/40"
+        >
+          <Clock className="h-3.5 w-3.5 shrink-0 text-amber-300" aria-hidden="true" />
+          <span>
+            Lichess HTTP 429 rate-limit cooldown active — resuming in{' '}
+            <strong className="font-mono">{cooldownSec}s</strong>
+          </span>
+        </div>
+      )}
 
       {statusNote && (
         <p data-testid="lichess-token-status" className="text-[11px] font-medium text-emerald-300">

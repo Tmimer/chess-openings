@@ -257,6 +257,8 @@ function AutoBuilderDialog({
     initialAntiDryForceSharpness ?? false,
   );
   const [minOpponentCliffCp, setMinOpponentCliffCp] = useState<number>(initialMinOpponentCliffCp);
+  // @MERGE_SWAP_TO_CORE: Forward to core VenomConfig once `sharpnessWeight` merges from feat/overnight-core.
+  const [sharpnessWeight, setSharpnessWeight] = useState<number>(1.0);
 
   const [phase, setPhase] = useState<BuilderPhase>('idle');
   const [progressNodes, setProgressNodes] = useState<number>(0);
@@ -291,6 +293,8 @@ function AutoBuilderDialog({
   }, []);
 
   useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         abortRef.current?.abort();
@@ -299,6 +303,7 @@ function AutoBuilderDialog({
     };
     window.addEventListener('keydown', onKey);
     return () => {
+      document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', onKey);
       abortRef.current?.abort();
     };
@@ -613,7 +618,18 @@ function AutoBuilderDialog({
         antiDryForceSharpness,
         minOpponentCliffCp,
       );
-      const candidates = filtered.slice(0, 3);
+      // @MERGE_SWAP_TO_CORE: Re-rank Cyborg candidates when user tunes Sharpness Weight away from 1.0x
+      const rankedCandidates =
+        Math.abs(sharpnessWeight - 1) > 0.01
+          ? [...filtered].sort((a, b) => {
+              const aSharp = sharpnessByUci[a.uci]?.sharpnessIndex ?? 0;
+              const bSharp = sharpnessByUci[b.uci]?.sharpnessIndex ?? 0;
+              const aScore = (a.venomScore ?? 0) + (sharpnessWeight - 1) * aSharp * 0.3;
+              const bScore = (b.venomScore ?? 0) + (sharpnessWeight - 1) * bSharp * 0.3;
+              return bScore - aScore;
+            })
+          : filtered;
+      const candidates = rankedCandidates.slice(0, 3);
       const pickRates = await resolveCandidatePickRates(item.fen, candidates, config, explorerQueue);
       const personalHabit = detectPersonalHabitAtNode(item.fen, effectivePersonalBook);
 
@@ -932,6 +948,22 @@ function AutoBuilderDialog({
     }
   };
 
+  const handleAddCandidateDirectly = (candidate: RepertoireEdge) => {
+    if (!workingRepertoire || !decision) return;
+    const updated = cloneRepertoire(workingRepertoire);
+    const node = ensureNodeOnRepertoire(updated, decision.fen);
+    ensureNodeOnRepertoire(updated, candidate.nextFen);
+    upsertEdgeOnNode(node, candidate);
+    if (!node.card) {
+      node.card = fromFsrsCard(createEmptyCard(now()), {
+        nodeFen: node.fen,
+        repertoireId: updated.id,
+      });
+    }
+    finalizeRepertoireCards(updated, now());
+    onComplete(updated);
+  };
+
   const handleSave = () => {
     if (!workingRepertoire) return;
     const finalized = cloneRepertoire(workingRepertoire);
@@ -981,6 +1013,13 @@ function AutoBuilderDialog({
             <button
               type="button"
               onClick={() => setShowTokenPanel((v) => !v)}
+              aria-label={
+                authFallbackUsed
+                  ? 'Lichess API Token (401 Fallback active)'
+                  : hasLichessToken
+                    ? 'Lichess API Token configured'
+                    : 'Configure Lichess API Token'
+              }
               aria-expanded={showTokenPanel || !hasLichessToken || authFallbackUsed}
               className={clsx(
                 'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium ring-1 transition',
@@ -1121,15 +1160,26 @@ function AutoBuilderDialog({
                 <span className="text-xs font-medium uppercase tracking-wide text-neutral-400">
                   Search Anchor Mode
                 </span>
-                {effectiveAnchorFen && (
-                  <span
-                    data-testid="effective-anchor-fen"
-                    className="max-w-full truncate font-mono text-[11px] text-neutral-500"
-                  >
-                    Anchor: {effectiveAnchorFen}
+                <span
+                  data-testid="locked-trunk-badge"
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-violet-500/20 px-2.5 py-1 text-[11px] font-semibold text-violet-100 ring-1 ring-violet-400/50"
+                >
+                  <Lock className="h-3 w-3 shrink-0 text-violet-300" aria-hidden="true" />
+                  <span className="truncate font-mono">
+                    {anchorMode === 'current-board'
+                      ? `Board Anchor: ${effectiveBoardSanPath.length > 0 ? effectiveBoardSanPath.join(' ') : 'Root'}`
+                      : `Locked Trunk: ${lockedStemSlice.length > 0 ? formatStemLine(lockedStemSlice) : 'Starting Position'}`}
                   </span>
-                )}
+                </span>
               </div>
+              {effectiveAnchorFen && (
+                <div
+                  data-testid="effective-anchor-fen"
+                  className="truncate font-mono text-[10px] text-neutral-500"
+                >
+                  Anchor: {effectiveAnchorFen}
+                </div>
+              )}
 
               <div
                 className="grid grid-cols-1 gap-2 sm:grid-cols-3"
@@ -1662,6 +1712,27 @@ function AutoBuilderDialog({
                     className="w-full accent-amber-500"
                   />
                 </label>
+
+                <label className="block border-t border-white/10 pt-2">
+                  <div className="mb-1 flex items-center justify-between text-xs">
+                    <span className="font-medium text-neutral-300">Sharpness Weight</span>
+                    <span className="font-mono text-sky-300" data-testid="sharpness-weight-value">
+                      {sharpnessWeight.toFixed(1)}×
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={2.0}
+                    step={0.1}
+                    disabled={inputsLocked}
+                    value={sharpnessWeight}
+                    onChange={(e) => setSharpnessWeight(Number(e.target.value))}
+                    aria-label="Sharpness Weight"
+                    data-testid="sharpness-weight-slider"
+                    className="w-full accent-sky-500"
+                  />
+                </label>
               </div>
             </div>
 
@@ -1790,8 +1861,16 @@ function AutoBuilderDialog({
               ) : (
                 <div className="space-y-2.5">
                   {decision.candidates.map((cand, idx) => {
-                    const winPct = (cand.winRate ?? 0) * 100;
+                    const games = cand.gameCount ?? 0;
+                    const rawWinRate = cand.winRate ?? 0;
+                    const winPct = rawWinRate * 100;
+                    // Bayesian smoothed win% with k=300 prior (CONTRACTS.md Section 2.4)
+                    const smoothedWinPct =
+                      games > 0
+                        ? (((rawWinRate * games + 300 * 0.5) / (games + 300)) * 100)
+                        : winPct;
                     const drawPct = (cand.drawRate ?? 0) * 100;
+                    const decisivenessPct = Math.max(0, 100 - drawPct);
                     const lossPct = Math.max(0, 100 - winPct - drawPct);
                     const pickPct = (decision.pickRates[cand.uci] ?? 0) * 100;
                     const evalText = cand.evalCp !== undefined ? formatCp(cand.evalCp) : '—';
@@ -1807,7 +1886,7 @@ function AutoBuilderDialog({
                         className="flex flex-col gap-2.5 rounded-xl bg-neutral-900 p-3 ring-1 ring-white/10 transition hover:ring-violet-400/60 sm:flex-row sm:items-center sm:justify-between"
                       >
                         <div className="min-w-0 flex-1 space-y-2">
-                          <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span className="text-xs font-semibold text-neutral-500">#{idx + 1}</span>
                             <span className="text-base font-bold text-white">{cand.san}</span>
                             <span className="rounded bg-violet-500/20 px-2 py-0.5 text-xs font-semibold text-violet-200 ring-1 ring-violet-400/40">
@@ -1817,7 +1896,20 @@ function AutoBuilderDialog({
                               data-testid={`candidate-games-badge-${cand.uci}`}
                               className="rounded bg-neutral-800 px-2 py-0.5 font-mono text-xs font-medium text-neutral-100 ring-1 ring-white/15"
                             >
-                              {(cand.gameCount ?? 0).toLocaleString('en-US')} games · {winPct.toFixed(1)}% Win
+                              {games.toLocaleString('en-US')} games · {winPct.toFixed(1)}% Win
+                            </span>
+                            <span
+                              data-testid={`candidate-smoothed-win-${cand.uci}`}
+                              title={`Bayesian smoothed win rate (k=300 prior) across ${games.toLocaleString('en-US')} games`}
+                              className="rounded bg-teal-500/15 px-2 py-0.5 font-mono text-xs font-medium text-teal-200 ring-1 ring-teal-400/30"
+                            >
+                              Smoothed {smoothedWinPct.toFixed(1)}%
+                            </span>
+                            <span
+                              data-testid={`candidate-decisiveness-${cand.uci}`}
+                              className="rounded bg-cyan-500/15 px-2 py-0.5 font-mono text-xs font-medium text-cyan-200 ring-1 ring-cyan-400/30"
+                            >
+                              Decisive {decisivenessPct.toFixed(0)}%
                             </span>
                             <span className="rounded bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-200 ring-1 ring-amber-400/30">
                               Pick {pickPct.toFixed(1)}%
@@ -1885,14 +1977,25 @@ function AutoBuilderDialog({
                           </div>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => handleSelectCandidate(cand)}
-                          className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-violet-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-violet-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-300"
-                        >
-                          <GitBranch className="h-3.5 w-3.5" />
-                          Choose {cand.san}
-                        </button>
+                        <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:flex-col sm:items-stretch">
+                          <button
+                            type="button"
+                            onClick={() => handleSelectCandidate(cand)}
+                            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-violet-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-violet-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-300 sm:flex-initial"
+                          >
+                            <GitBranch className="h-3.5 w-3.5" />
+                            Choose {cand.san}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`add-candidate-to-rep-${cand.uci}`}
+                            onClick={() => handleAddCandidateDirectly(cand)}
+                            className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-emerald-600/20 px-3 py-1.5 text-[11px] font-semibold text-emerald-200 ring-1 ring-emerald-400/40 hover:bg-emerald-600/35 sm:flex-initial"
+                          >
+                            <Plus className="h-3 w-3" aria-hidden="true" />
+                            Add to Repertoire
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
@@ -2007,34 +2110,34 @@ function AutoBuilderDialog({
           )}
         </div>
 
-        <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-neutral-950/60 px-5 py-3.5">
+        <footer className="flex flex-col gap-2 border-t border-white/10 bg-neutral-950/60 px-4 py-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-5 sm:py-3.5">
           {phase === 'idle' ? (
             <>
               <button
                 type="button"
                 onClick={onClose}
-                className="rounded-lg px-4 py-2 text-xs font-medium text-neutral-300 ring-1 ring-white/15 hover:bg-white/10"
+                className="order-2 rounded-lg px-4 py-2 text-xs font-medium text-neutral-300 ring-1 ring-white/15 hover:bg-white/10 sm:order-1"
               >
                 Cancel
               </button>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="order-1 grid grid-cols-2 gap-2 sm:order-2 sm:flex sm:flex-wrap sm:items-center">
                 <button
                   type="button"
                   disabled={Boolean(validationError) || isBusy}
                   onClick={handleStartCyborg}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600/25 px-4 py-2 text-xs font-semibold text-violet-200 ring-1 ring-violet-400/60 hover:bg-violet-600/40 disabled:cursor-not-allowed disabled:opacity-40"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-violet-600/25 px-3 py-2 text-xs font-semibold text-violet-200 ring-1 ring-violet-400/60 hover:bg-violet-600/40 disabled:cursor-not-allowed disabled:opacity-40 sm:px-4"
                 >
-                  <Bot className="h-4 w-4" />
-                  Start Cyborg Mode
+                  <Bot className="h-4 w-4 shrink-0" />
+                  <span>Start Cyborg Mode</span>
                 </button>
                 <button
                   type="button"
                   disabled={Boolean(validationError) || isBusy}
                   onClick={handleRunAuto}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40 sm:px-4"
                 >
-                  <Play className="h-4 w-4" />
-                  Auto-Crawl Repertoire
+                  <Play className="h-4 w-4 shrink-0" />
+                  <span>Auto-Crawl Repertoire</span>
                 </button>
               </div>
             </>

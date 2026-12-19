@@ -1,4 +1,4 @@
-import { X } from 'lucide-react';
+import { Eye, EyeOff, Layers, Play, X } from 'lucide-react';
 import { useEffect, useMemo } from 'react';
 import { clsx } from 'clsx';
 import { formatCp, pvToSan, uciToSan, applyUci } from '../board/chessUtils';
@@ -14,6 +14,12 @@ export interface MoveDiffDrawerProps {
   loading?: boolean;
   error?: string | null;
   diff: MoveDiffResult | null;
+  /** Whether the 4-ply square-diff overlay is drawn on the board. Defaults to `true`. */
+  showSquareOverlay?: boolean;
+  /** Toggle callback for the 4-ply square-diff overlay. */
+  onToggleSquareOverlay?: (next: boolean) => void;
+  /** Optional callback to preview either the user refutation PV or book PV on the Sandbox board. */
+  onPreviewLine?: (uciMoves: string[]) => void;
 }
 
 const LEGEND: SquareHighlightKind[] = ['gained-control', 'lost-control', 'opponent-outpost', 'material-lost'];
@@ -23,7 +29,17 @@ const LEGEND: SquareHighlightKind[] = ['gained-control', 'lost-control', 'oppone
  * right-hand side drawer on desktop. Purely presentational: the board overlay (red/green
  * arrows + square diffs) is drawn by `DrillArena` from the same `diff`.
  */
-export function MoveDiffDrawer({ open, onClose, fen, loading, error, diff }: MoveDiffDrawerProps) {
+export function MoveDiffDrawer({
+  open,
+  onClose,
+  fen,
+  loading,
+  error,
+  diff,
+  showSquareOverlay = true,
+  onToggleSquareOverlay,
+  onPreviewLine,
+}: MoveDiffDrawerProps) {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
@@ -135,11 +151,37 @@ export function MoveDiffDrawer({ open, onClose, fen, loading, error, diff }: Mov
 
             <section aria-label="Lines" className="space-y-2 font-mono text-xs">
               <div>
-                <div className="mb-0.5 font-sans text-neutral-400">After {view.userSan}</div>
+                <div className="mb-1 flex items-center justify-between gap-2 font-sans text-neutral-400">
+                  <span>After {view.userSan} (4-ply refutation)</span>
+                  {onPreviewLine && diff.userPv.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="preview-user-pv-btn"
+                      onClick={() => onPreviewLine([diff.userMoveUci, ...diff.userPv.slice(0, 4)])}
+                      className="inline-flex items-center gap-1 rounded bg-red-500/15 px-2 py-0.5 text-[11px] font-medium text-red-200 ring-1 ring-red-400/35 hover:bg-red-500/25"
+                    >
+                      <Play className="h-2.5 w-2.5" aria-hidden="true" />
+                      Step line
+                    </button>
+                  )}
+                </div>
                 <div className="rounded bg-black/30 p-2" data-testid="user-line">{view.userLine.join(' ') || '—'}</div>
               </div>
               <div>
-                <div className="mb-0.5 font-sans text-neutral-400">After {view.bookSan}</div>
+                <div className="mb-1 flex items-center justify-between gap-2 font-sans text-neutral-400">
+                  <span>After {view.bookSan} (4-ply book line)</span>
+                  {onPreviewLine && diff.bookPv.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="preview-book-pv-btn"
+                      onClick={() => onPreviewLine([diff.bookMoveUci, ...diff.bookPv.slice(0, 4)])}
+                      className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-200 ring-1 ring-emerald-400/35 hover:bg-emerald-500/25"
+                    >
+                      <Play className="h-2.5 w-2.5" aria-hidden="true" />
+                      Step line
+                    </button>
+                  )}
+                </div>
                 <div className="rounded bg-black/30 p-2" data-testid="book-line">{view.bookLine.join(' ') || '—'}</div>
               </div>
             </section>
@@ -152,13 +194,65 @@ export function MoveDiffDrawer({ open, onClose, fen, loading, error, diff }: Mov
               </ul>
             )}
 
-            <section aria-label="Square legend" className="grid grid-cols-1 gap-1.5">
-              {LEGEND.map((k) => (
-                <div key={k} className="flex items-center gap-2 text-xs text-neutral-300">
-                  <span className={clsx('inline-block h-4 w-4 rounded-sm', HIGHLIGHT_CLASS[k].replace('animate-pulse', ''))} />
-                  {HIGHLIGHT_LABEL[k]}
+            <section
+              aria-label="Square legend"
+              className="space-y-2 rounded-xl bg-neutral-950/80 p-3 ring-1 ring-white/10"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-200">
+                  <Layers className="h-3.5 w-3.5 text-violet-300" aria-hidden="true" />
+                  <span>4-Ply Square-Diff Overlay ({diff.squareDiffs.length})</span>
                 </div>
-              ))}
+                {onToggleSquareOverlay && (
+                  <button
+                    type="button"
+                    data-testid="toggle-square-diff-overlay"
+                    aria-pressed={showSquareOverlay}
+                    onClick={() => onToggleSquareOverlay(!showSquareOverlay)}
+                    className={clsx(
+                      'inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold ring-1 transition',
+                      showSquareOverlay
+                        ? 'bg-violet-600/25 text-violet-100 ring-violet-400/50'
+                        : 'bg-white/5 text-neutral-400 ring-white/10 hover:bg-white/10 hover:text-neutral-200',
+                    )}
+                  >
+                    {showSquareOverlay ? (
+                      <>
+                        <Eye className="h-3 w-3" aria-hidden="true" />
+                        <span>Overlay ON</span>
+                      </>
+                    ) : (
+                      <>
+                        <EyeOff className="h-3 w-3" aria-hidden="true" />
+                        <span>Overlay OFF</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-1 gap-1.5">
+                {LEGEND.map((k) => {
+                  const count = diff.squareDiffs.filter((d) => d.status === k).length;
+                  return (
+                    <div key={k} className="flex items-center justify-between gap-2 text-xs text-neutral-300">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={clsx(
+                            'inline-block h-4 w-4 rounded-sm',
+                            HIGHLIGHT_CLASS[k].replace('animate-pulse', ''),
+                          )}
+                        />
+                        <span>{HIGHLIGHT_LABEL[k]}</span>
+                      </div>
+                      {count > 0 && (
+                        <span className="rounded bg-white/5 px-1.5 py-0.5 font-mono text-[10px] text-neutral-300">
+                          {count}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </section>
           </>
         )}

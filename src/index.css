@@ -1,5 +1,33 @@
 @import "tailwindcss";
 
+/* High-contrast dark theme scrollbars across desktop and mobile */
+:root {
+  color-scheme: dark;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(163, 163, 163, 0.28) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: rgba(163, 163, 163, 0.25);
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(196, 181, 253, 0.45);
+}
+
 /* Keep Chessground file/rank coordinates cleanly inside square & board edges across mobile viewports */
 [data-testid="board-wrapper"] .cg-wrap coords.ranks {
   top: 2px;
@@ -25,4 +53,36 @@
   padding-right: 4px;
   box-sizing: border-box;
   line-height: 1;
+}
+
+/* Zero-Hint Drill Mode: strip Chessground move destination dots, hover rings, and piece selection hints */
+[data-testid="board-wrapper"][data-zero-hint="true"] .cg-wrap square.move-dest,
+[data-testid="board-wrapper"][data-zero-hint="true"] .cg-wrap square.oc.move-dest {
+  background: none !important;
+  box-shadow: none !important;
+}
+
+[data-testid="board-wrapper"][data-zero-hint="true"] .cg-wrap square.move-dest:hover,
+[data-testid="board-wrapper"][data-zero-hint="true"] .cg-wrap square.oc.move-dest:hover {
+  background: none !important;
+}
+
+[data-testid="board-wrapper"][data-zero-hint="true"] .cg-wrap square.selected {
+  background-color: rgba(255, 255, 255, 0.08) !important;
+}
+
+/* Subtle red board flash on 1st/2nd wrong attempt in Blitz Drill Mode */
+@keyframes venom-wrong-flash {
+  0% {
+    box-shadow: inset 0 0 0 3px rgba(239, 68, 68, 0.85), 0 0 24px rgba(239, 68, 68, 0.35);
+    background-color: rgba(239, 68, 68, 0.18);
+  }
+  100% {
+    box-shadow: inset 0 0 0 0 rgba(239, 68, 68, 0), 0 0 0 rgba(239, 68, 68, 0);
+    background-color: rgba(239, 68, 68, 0);
+  }
+}
+
+.venom-wrong-flash {
+  animation: venom-wrong-flash 380ms ease-out forwards;
 }
