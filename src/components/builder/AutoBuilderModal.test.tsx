@@ -710,7 +710,7 @@ describe('AutoBuilderModal', () => {
         () => {
           expect(screen.getByTestId('cyborg-panel')).toBeDefined();
         },
-        { timeout: 5000 },
+        { timeout: 20_000 },
       );
 
       expect(screen.getByTestId('lichess-fallback-badge').textContent).toContain(

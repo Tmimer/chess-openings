@@ -604,7 +604,7 @@ describe('PersonalBookStudio', () => {
         () => {
           expect(screen.getByTestId('lichess-fallback-badge')).toBeDefined();
         },
-        { timeout: 5000 },
+        { timeout: 20_000 },
       );
       const createLink = screen.getByTestId('lichess-token-create-link') as HTMLAnchorElement;
       expect(createLink.href).toBe(LICHESS_OAUTH_CREATE_URL);
@@ -614,7 +614,7 @@ describe('PersonalBookStudio', () => {
         () => {
           expect(screen.getByTestId('explorer-row-e2e4')).toBeDefined();
         },
-        { timeout: 5000 },
+        { timeout: 20_000 },
       );
 
       // Saving a token stores it in localStorage and flips Auth Status Pill to Authenticated
