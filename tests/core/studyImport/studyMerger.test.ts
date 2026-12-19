@@ -126,6 +126,17 @@ describe('existing progress', () => {
     }
   });
 
+  it('lists only the positions that became trainable just now', () => {
+    const s = study('1. e4 e5 2. Nf3 Nc6 3. Bb5 Nf6 4. O-O Nxe4 5. d4');
+    const before = mine();
+    const { newTrainableNodes, repertoire: rep } = commitStudyMerge(before, s, options('white'), [], context);
+    expect(newTrainableNodes.map((n) => n.edges[0]!.san)).toEqual(['O-O', 'd4']);
+    for (const n of newTrainableNodes) {
+      expect(rep.nodes[n.fen]).toBe(n);
+      expect(before.nodes[n.fen]).toBeUndefined();
+    }
+  });
+
   it('counts preserved cards and new positions', () => {
     const { summary } = commitStudyMerge(mine(), study('1. e4 e5 2. Nf3 Nc6 3. Bb5 Nf6'), options('white'), [], context);
     expect(summary).toMatchObject({ preservedFsrsCardsCount: 3, newPositionsCount: 1, conflicts: [] });

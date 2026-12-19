@@ -50,6 +50,8 @@ export interface StudyMergeResult {
   /** The preview numbers for what was actually done; `conflicts` carry the resolution that was applied. */
   summary: StudyMergePreview;
   prunedChapters: PrunedStudy['prunedChapters'];
+  /** Positions that got their first card in this merge, e.g. for "drill the new lines". */
+  newTrainableNodes: RepertoireNode[];
   /** Reviewed cards that went away because `use_incoming` replaced the only move leading to them. */
   droppedReviewedCardsCount: number;
   /** Custom start positions that no move from the repertoire's root leads to. */
@@ -334,6 +336,7 @@ function runMerge(
   let newPositionsCount = 0;
   let transpositionMergesCount = 0;
   let preservedFsrsCardsCount = 0;
+  const newTrainableNodes: RepertoireNode[] = [];
 
   const arrived = new Set<NormalizedFen>(roots);
   for (const [fen, { accepted, replacing }] of plan.positions) {
@@ -373,6 +376,7 @@ function runMerge(
     };
     if (node.turn === color && edges.length > 0 && !node.card) {
       node.card = fromFsrsCard(createEmptyCard(now), { nodeFen: fen, repertoireId: existing.id });
+      newTrainableNodes.push(node);
     }
     nodes[fen] = node;
   }
@@ -401,6 +405,7 @@ function runMerge(
       conflicts: plan.conflicts,
     },
     prunedChapters: pruned.prunedChapters,
+    newTrainableNodes,
     droppedReviewedCardsCount,
     disconnectedStartFens: roots.filter((fen) => !connected.has(fen)),
   };

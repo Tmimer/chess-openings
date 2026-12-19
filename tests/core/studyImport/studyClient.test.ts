@@ -33,7 +33,7 @@ const failure = (p: Promise<unknown>) => p.then(() => null, (e: unknown) => e);
 afterEach(() => void setLichessToken(''));
 
 describe('fetchLichessStudy', () => {
-  it('uses the backend and passes the saved token along', async () => {
+  it('uses the backend if there is one', async () => {
     setLichessToken('lip_me');
     const body = { studyId: 'j43moXo6', pgn: PGN, fetchedAt: '2026-12-19T00:00:00.000Z', cached: true };
     const { calls, options } = network(() => json(body));
@@ -41,7 +41,19 @@ describe('fetchLichessStudy', () => {
     expect(got).toEqual({ ...body, source: 'proxy' });
     expect(calls).toHaveLength(1);
     expect(calls[0]!.url).toBe('/api/lichess/study/j43moXo6');
-    expect(calls[0]!.headers['X-Lichess-Token']).toBe('lip_me');
+    expect(calls[0]!.headers).not.toHaveProperty('X-Lichess-Token');
+  });
+
+  it('sends the saved token to the backend only after it was asked for one', async () => {
+    setLichessToken('lip_me');
+    const answers = [json({ detail: 'private' }, 403), json({ pgn: PGN })];
+    const { calls, options } = network(() => answers.shift()!);
+    expect((await fetchLichessStudy('j43moXo6', options)).source).toBe('proxy');
+    expect(calls.map((c) => c.headers['X-Lichess-Token'])).toEqual([undefined, 'lip_me']);
+
+    const refused = network(() => json({ detail: 'private' }, 403));
+    expect(((await failure(fetchLichessStudy('j43moXo6', refused.options))) as StudyFetchError).code).toBe('private');
+    expect(refused.calls).toHaveLength(2);
   });
 
   it.each([

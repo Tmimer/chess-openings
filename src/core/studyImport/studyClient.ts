@@ -4,6 +4,9 @@
  *
  * An answer *from our backend* is final, with one exception: if it can't reach Lichess (5xx), the browser
  * tries itself. In particular a 429 is never worked around; it starts the shared cooldown instead.
+ *
+ * The saved token only goes to the backend once it has answered 401 or 403: before that, "the backend" may
+ * just as well be the static host the app is served from.
  */
 import { LichessRateLimitError, sharedLichessGate } from '../lichessGate';
 import type { LichessRequestGate } from '../lichessGate';
@@ -67,13 +70,14 @@ async function fetchViaProxy(
   fetchFn: typeof fetch,
   token: string | undefined,
   gate: LichessRequestGate,
+  sendToken = false,
 ): Promise<FetchedStudy | null> {
   const base = (options.apiBaseUrl ?? '').trim().replace(/\/+$/, '');
   let response: Response;
   let body: unknown;
   try {
     response = await fetchFn(`${base}/api/lichess/study/${studyId}`, {
-      headers: { Accept: 'application/json', ...(token ? { 'X-Lichess-Token': token } : {}) },
+      headers: { Accept: 'application/json', ...(token && sendToken ? { 'X-Lichess-Token': token } : {}) },
       signal: options.signal,
     });
     // A static host answers unknown paths with an HTML page, often even with status 200.
@@ -95,6 +99,9 @@ async function fetchViaProxy(
   }
   const isOurs = 'detail' in body && body.detail !== 'Not Found'; // FastAPI's answer for a route it doesn't have
   if (!isOurs || response.status >= 500) return null;
+  if (token && !sendToken && (response.status === 401 || response.status === 403)) {
+    return fetchViaProxy(studyId, options, fetchFn, token, gate, true);
+  }
   if (response.status === 429) {
     const seconds = Number(response.headers.get('Retry-After')) || 60;
     gate.noteRateLimited(seconds * 1000);

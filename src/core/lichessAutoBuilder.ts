@@ -64,7 +64,8 @@ export const OPPONENT_CUMULATIVE_COVERAGE_CAP = 0.9;
 export const FALLBACK_MIN_CANDIDATE_GAMES = 500;
 /** Value the builder UI starts with. */
 export const DEFAULT_MIN_CANDIDATE_GAMES = 1000;
-export const MIN_CANDIDATE_GAMES_PRESETS = [500, 1000, 2000, 5000] as const;
+/** Choices in the builder UI. 250 is below the recommended range, for rarely played openings. */
+export const MIN_CANDIDATE_GAMES_PRESETS = [250, 500, 1000, 2500, 5000] as const;
 
 /** Raw move entry returned by `https://explorer.lichess.ovh/lichess` or `/masters`. */
 export interface LichessExplorerMove {
