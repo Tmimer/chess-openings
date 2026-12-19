@@ -1,0 +1,55 @@
+# VenomRep Overnight UI/UX & Browser Verification Report
+
+Branch: `feat/overnight-ui`  
+Verification Baseline: `npm run typecheck`, `npm run lint`, `npm test` (20 test files / 216 tests passing), live Browser Agent audit at Desktop (`1440×900`) and Mobile (`390×844`).
+
+---
+
+## Initial UI Audit (Phase 0)
+
+### 1. Frontend Architecture Inventory
+- **Entry & Shell:** `src/App.tsx` (1,073 lines) renders sticky top header, optional inline drawers (`RepertoireManager`, Backup/Sync/Lichess Token panel), split-pane main workspace (`DrillArena` + collapsible `VariationTree` sidebar, or `PersonalBookStudio`, or `ProgressView`), lazy-loaded `AutoBuilderModal`, and a 6-tab fixed mobile bottom navigation bar.
+- **Board Layer:** `src/components/board/ChessgroundBoard.tsx` wraps `chessground` (`9.2.1`) with `chessground.base.css`, `chessground.brown.css`, `chessground.cburnett.css`, drag-and-drop + tap-to-move, SVG `autoShapes`, and percentage-positioned square highlight overlays (`shapes.ts`). Currently hardcodes `showDests: true`, meaning legal-move destination dots are always shown during active recall drills.
+- **Core Contracts & Study Import Status:** `src/types/contracts.ts` and `src/core/studyImport/` do not exist yet on `feat/overnight-ui` (being built concurrently on `feat/overnight-core`). Existing PGN parsing lives in `src/core/pgnCompiler.ts` and existing tree import/export lives inside `VariationTree.tsx`.
+- **Styling:** Tailwind CSS v4 (`@import "tailwindcss";` in `src/index.css`) with dark `neutral-950` / `neutral-900` surfaces, violet/emerald/amber accents, and minimal custom CSS (only Chessground coordinate tweaks). No custom dark scrollbar styling yet.
+
+### 2. Console Errors, Warnings & Network Audit
+- **Uncaught Console / Page Errors:** `0`
+- **React Warnings:** `0`
+- **Network Notes:**
+  - `https://explorer.lichess.ovh/lichess?...` returns `HTTP 401` when no Lichess Personal Access Token (`lip_...`) is configured (expected under Lichess March 2026 Explorer auth policy). The UI surfaces an amber fallback banner (`Stockfish MultiPV 3 + Personal Book fallback active`) and synthesizes fallback rows.
+  - `/stockfish/stockfish-19-lite.js` loads cleanly (`HTTP 200`/`304`).
+
+### 3. Desktop (`1440×900`) Audit Findings
+- **Drill Arena + Variation Tree Sidebar:**
+  - Header: `53px` height, single row, zero horizontal overflow (`scrollWidth === innerWidth`).
+  - Board: `520×520px` crisp square. Clicking `e2` displayed legal-move destination dots (`e3`, `e4`) — violates Zero-Hint Drill Mode default requirement (to be fixed in Phase 2).
+  - Sidebar (`VariationTree`): `410×553px` leaves ~246px unused viewport height below it while forcing an internal bright OS-default scrollbar.
+  - Study Notation mode truncates longer comments and wraps `Transposition ×2` + FSRS badges onto multiple lines on narrow cells.
+  - At intermediate desktop widths (~1120px), the header wraps to 2 rows (`89px`) and DrillArena header controls wrap.
+- **Venom Builder (`AutoBuilderModal`):**
+  - Cleanly sized (`768×828px`) with all 3 Search Anchor Modes (`Lock Opening Stem`, `Current Board Position`, `Fill Repertoire Gaps`) toggling properly.
+  - Raw `Anchor: <FEN>` sits inline next to the heading, `Starting FEN` clips visually, and opening the modal leaves the background page scrollable (double scrollbar on smaller heights).
+- **My Games & Leaks (`PersonalBookStudio`):**
+  - 3-column desktop grid fits cleanly with no horizontal overflow.
+  - Filter pills in the Leaks Queue wrap unevenly `3 + 1`, and pending Explorer loading text truncates (`Lichess 2000–2200...`).
+  - Missing Date Range (`Last 3m`/`6m`/`1y`/`2y`/`All time`), Min Rating, and Min Games filters (to be added in Phase 3).
+- **Progress View:**
+  - Clean 4-card KPI grid and forecast bar chart, but the Today bar cap label (`40`) overlaps the top gridline.
+- **Settings & Repertoire Drawers:**
+  - Inline drawers push the workspace down cleanly, though destructive `Reset Seed Repertoires` sits right next to export buttons, and native light scrollbars clash with the dark theme.
+
+### 4. Mobile (`390×844`) Audit Findings
+- **Drill Arena:**
+  - Sticky header grows to `125px` (3 stacked rows) and duplicates `Venom Builder` + `Sync` buttons already present in the bottom mobile navigation bar (`56px`).
+  - Board renders at `351×351px`. `ActionBar` (`73px` at `y=715..788`) sits flush above the bottom tab bar (`56px` at `y=788..844`) with `0px` overlap, though unnecessary vertical scrolling (`main` `972px`) occurs because of `min-h-screen pb-36`.
+- **Variation Tree Tab:** `351×607px`, zero horizontal overflow, clean wrapping.
+- **My Games & Leaks Tab:** Zero page-level overflow, but the internal `Personal OpeningTree Explorer` table (`366px` inside `323px` card) triggers a bright horizontal scrollbar and pushes the `Venom` column off-screen; W/D/L percentages wrap awkwardly.
+- **Progress Tab:** Switching from a scrolled tab (Leaks) to Progress does **not** reset window scroll (`y = -156`), leaving the heading and top KPI cards hidden behind the sticky `125px` header. X-axis labels truncate to `"To..."` and `"26..."`.
+- **Venom Builder Modal:** Zero horizontal overflow (`375×776px`), but the mobile API Token icon button lacks an `aria-label` when its text hides on small screens, footer buttons stack left-aligned across 3 rows, and double vertical scrollbars appear.
+
+### 5. Action Plan for Phases 1–4
+1. **Phase 1:** Add `src/types/contracts.ts` (matching `CONTRACTS.md` Section 3), build `src/hooks/useStudyImporter.ts` (cleanly tagged `// @MERGE_SWAP_TO_CORE` with real Lichess study fetch + multi-chapter PGN parser/pruner/conflict detector + Dexie merge), and build the 4-step `src/components/studyImport/` wizard with all 9 Quick Presets, Chapter Triage, Visual Mini-Board Conflict Resolver, and post-import confirmation toast + "Start Drilling New Lines". Wire cleanly into `App.tsx` header & mobile bar while tightening mobile header height and dark scrollbars.
+2. **Phase 2:** Upgrade `ChessgroundBoard`, `DrillArena`, and `src/index.css` for Zero-Hint Drill Mode (default ON, persisted in `localStorage`), subtle red flash + origin-only pulse on 1st wrong attempt, green arrow + study comment + `[%cal]`/`[%csl]` + NAG badges + physical board replay on 2nd wrong attempt, crisp Weak Queue header pill, `< 2.5s Easy` response timer pill, and instant keyboard navigation (`Left`/`Right`/`Up`/`Down`, `Space`, `R`, `H`, `W`, `S`, `F`).
+3. **Phase 3:** Enhance 4-Ply Visual Diff toggleable square-diff overlay + MultiPV quick-preview & rapid-navigation abort/cancel feedback; polish Venom Builder locked tabiya badge, sharpness weight, and candidate cards with smoothed win% + raw game count + decisiveness + MultiPV spread + 1-click "Add to Repertoire"; enhance Lichess Auth Status Bar + 429 cooldown countdown banner + Personal Harvester Date Range / Min Rating / Min Games filters.
+4. **Phase 4:** Run full Playwright E2E + Browser Agent stress test across Desktop (`1440×900`) and Mobile (`390×844`), polish any responsive regressions (scroll-to-top on tab switch, mobile table layout, Progress chart label spacing, modal body scroll lock), and finalize this report.
