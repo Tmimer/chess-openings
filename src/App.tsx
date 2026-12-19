@@ -4,6 +4,7 @@ import {
   BarChart3,
   BookOpen,
   CheckCircle2,
+  Clock,
   CloudUpload,
   Database,
   Download,
@@ -32,6 +33,8 @@ import { createBlankRepertoire, renameRepertoire, VariationTree } from './compon
 import { dueNodes } from './core/drillEngine';
 import { createStockfishCandidateEvaluator, getSharedPositionEvaluator } from './core/engineEvaluator';
 import { findSanPathToFen } from './core/lichessAutoBuilder';
+import { getLichessToken, LICHESS_TOKEN_CHANGE_EVENT } from './core/lichessToken';
+import { getLichessCooldownRemainingMs, LICHESS_RATE_LIMIT_EVENT } from './hooks/useStudyImporter';
 import type {
   Color,
   FSRSCardState,
@@ -113,6 +116,24 @@ export default function App() {
   }, []);
   const [importToast, setImportToast] = useState<StudyImportApplyResult | null>(null);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [hasLichessToken, setHasLichessToken] = useState<boolean>(() => Boolean(getLichessToken()));
+  const [rateLimitCooldownSec, setRateLimitCooldownSec] = useState<number>(() =>
+    Math.ceil(getLichessCooldownRemainingMs() / 1000),
+  );
+
+  useEffect(() => {
+    const syncAuth = () => setHasLichessToken(Boolean(getLichessToken()));
+    const syncCooldown = () =>
+      setRateLimitCooldownSec(Math.ceil(getLichessCooldownRemainingMs() / 1000));
+    const timer = setInterval(syncCooldown, 1000);
+    globalThis.addEventListener?.(LICHESS_TOKEN_CHANGE_EVENT, syncAuth);
+    globalThis.addEventListener?.(LICHESS_RATE_LIMIT_EVENT, syncCooldown);
+    return () => {
+      clearInterval(timer);
+      globalThis.removeEventListener?.(LICHESS_TOKEN_CHANGE_EVENT, syncAuth);
+      globalThis.removeEventListener?.(LICHESS_RATE_LIMIT_EVENT, syncCooldown);
+    };
+  }, []);
 
   // Sync & backup states
   const [apiBaseUrl, setApiBaseUrl] = useState<string>(() => readStoredApiUrl());
@@ -728,10 +749,25 @@ export default function App() {
               aria-label="Backup and Server Settings"
               aria-expanded={settingsOpen}
               onClick={() => setSettingsOpen((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-lg bg-white/5 p-1.5 text-xs text-neutral-300 ring-1 ring-white/10 hover:bg-white/10 hover:text-white"
-              title="Backup & Server Settings"
+              className="relative inline-flex items-center gap-1 rounded-lg bg-white/5 p-1.5 text-xs text-neutral-300 ring-1 ring-white/10 hover:bg-white/10 hover:text-white"
+              title={
+                hasLichessToken
+                  ? 'Settings (Lichess Authenticated)'
+                  : 'Settings (Lichess Token Missing — 401 Risk)'
+              }
             >
               <Settings2 className="h-4 w-4" aria-hidden="true" />
+              <span
+                aria-hidden="true"
+                className={clsx(
+                  'absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full ring-2 ring-neutral-900',
+                  rateLimitCooldownSec > 0
+                    ? 'bg-red-500 animate-pulse'
+                    : hasLichessToken
+                      ? 'bg-emerald-400'
+                      : 'bg-amber-400',
+                )}
+              />
             </button>
 
             <button
@@ -749,10 +785,23 @@ export default function App() {
           </div>
         </div>
 
-        {/* Sync Status Banner / Custom Subtree Drill Banner */}
-        {(syncMessage || customDrillNodes) && (
+        {/* Global 429 Cooldown / Sync Status / Custom Subtree Drill Banner */}
+        {(rateLimitCooldownSec > 0 || syncMessage || customDrillNodes) && (
           <div className="border-t border-white/5 bg-neutral-950/80 px-3 py-1.5 text-xs lg:px-6">
             <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2">
+              {rateLimitCooldownSec > 0 && (
+                <div
+                  role="status"
+                  data-testid="header-429-cooldown-banner"
+                  className="flex items-center gap-1.5 font-medium text-amber-200"
+                >
+                  <Clock className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+                  <span>
+                    Lichess API 429 cooldown: <strong className="font-mono">{rateLimitCooldownSec}s</strong> remaining
+                  </span>
+                </div>
+              )}
+
               {syncMessage && (
                 <div
                   role="status"

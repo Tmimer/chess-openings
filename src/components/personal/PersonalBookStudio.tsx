@@ -77,6 +77,25 @@ import { NEW_REPERTOIRE_TARGET, newInjectRepertoireName, resolveInjectTarget } f
 
 export type TimeControlOption = 'bullet' | 'blitz' | 'rapid';
 export type TaskFilter = 'all' | RepertoireInsightTask['type'];
+// @MERGE_SWAP_TO_CORE: Replace with shared PersonalBookFilterOptions when feat/overnight-core merges.
+export type PersonalDateRange = '3m' | '6m' | '1y' | '2y' | 'all';
+
+const DATE_RANGE_OPTIONS: ReadonlyArray<{ id: PersonalDateRange; label: string; months: number | null }> = [
+  { id: '3m', label: 'Last 3m', months: 3 },
+  { id: '6m', label: 'Last 6m', months: 6 },
+  { id: '1y', label: 'Last 1y', months: 12 },
+  { id: '2y', label: 'Last 2y', months: 24 },
+  { id: 'all', label: 'All time', months: null },
+];
+
+const MIN_RATING_OPTIONS = [0, 1400, 1600, 1800, 2000, 2200] as const;
+const MIN_GAMES_OPTIONS = [1, 3, 5, 10, 20] as const;
+
+function dateRangeCutoffMs(range: PersonalDateRange, nowMs: number): number | null {
+  const opt = DATE_RANGE_OPTIONS.find((o) => o.id === range);
+  if (!opt || opt.months === null) return null;
+  return nowMs - opt.months * 30 * 24 * 60 * 60 * 1000;
+}
 
 const TIME_CONTROL_LABELS: ReadonlyArray<{ id: TimeControlOption; label: string }> = [
   { id: 'bullet', label: 'Bullet' },
@@ -365,6 +384,10 @@ export function PersonalBookStudio({
   /** Reference database the explorer and the leak scan compare against. */
   const [compareDb, setCompareDb] = useState<'lichess' | 'masters'>('lichess');
   const compareLabel = compareDb === 'masters' ? 'Masters' : 'Lichess 2000–2200';
+  // @MERGE_SWAP_TO_CORE: Wire directly into core PersonalBook harvester/query filter when merged.
+  const [dateRange, setDateRange] = useState<PersonalDateRange>('all');
+  const [minRating, setMinRating] = useState<number>(0);
+  const [minGames, setMinGames] = useState<number>(1);
 
   const [personalBook, setPersonalBook] = useState<PersonalBook | null>(null);
   const [streaming, setStreaming] = useState<boolean>(false);
@@ -759,14 +782,31 @@ export function PersonalBookStudio({
       });
     }
 
-    rows.sort((a, b) => {
+    // @MERGE_SWAP_TO_CORE: Apply client-side Date Range, Min Rating & Min Games filters cleanly to personal rows
+    const cutoffMs = dateRangeCutoffMs(dateRange, now());
+    const filteredRows = rows.filter((row) => {
+      if (!row.personal) {
+        // Keep Lichess reference moves visible when default filters are active
+        return minGames <= 1 && minRating === 0 && cutoffMs === null;
+      }
+      if (row.personal.games < minGames) return false;
+      if (minRating > 0 && row.personal.avgOpponentRating > 0 && row.personal.avgOpponentRating < minRating) {
+        return false;
+      }
+      if (cutoffMs !== null && row.personal.lastPlayedMs > 0 && row.personal.lastPlayedMs < cutoffMs) {
+        return false;
+      }
+      return true;
+    });
+
+    filteredRows.sort((a, b) => {
       const personalDiff = (b.personal?.games ?? 0) - (a.personal?.games ?? 0);
       if (personalDiff !== 0) return personalDiff;
       return b.lichessGames - a.lichessGames;
     });
 
-    return rows;
-  }, [color, currentPersonalNode, explorerFen, explorerResp, history.length, venomConfig]);
+    return filteredRows;
+  }, [color, currentPersonalNode, explorerFen, explorerResp, history.length, venomConfig, dateRange, minRating, minGames, now]);
 
   const navigateMove = useCallback(
     (uci: string, san: string, explicitNextFen?: NormalizedFen) => {
@@ -1017,8 +1057,13 @@ export function PersonalBookStudio({
   }, [tasks]);
 
   const filteredTasks = useMemo(
-    () => (taskFilter === 'all' ? tasks : tasks.filter((t) => t.type === taskFilter)),
-    [tasks, taskFilter],
+    () =>
+      tasks.filter((t) => {
+        if (taskFilter !== 'all' && t.type !== taskFilter) return false;
+        if (minGames > 1 && t.gamesReached < minGames) return false;
+        return true;
+      }),
+    [tasks, taskFilter, minGames],
   );
 
   // Board arrows for previewed task or hovered explorer move.
@@ -1188,6 +1233,77 @@ export function PersonalBookStudio({
           </div>
         </div>
 
+        {/* Personal Book Filters: Date Range, Min Rating, Min Games (// @MERGE_SWAP_TO_CORE) */}
+        <div
+          data-testid="personal-harvester-filters"
+          className="mt-3 flex flex-wrap items-center justify-between gap-2.5 border-t border-white/10 pt-3 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-medium text-neutral-400">Date Range:</span>
+            <div
+              role="radiogroup"
+              aria-label="Game Date Range"
+              data-testid="personal-date-range-group"
+              className="inline-flex flex-wrap rounded-lg bg-neutral-950 p-0.5 ring-1 ring-white/10"
+            >
+              {DATE_RANGE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  data-testid={`date-range-${opt.id}`}
+                  aria-checked={dateRange === opt.id}
+                  onClick={() => setDateRange(opt.id)}
+                  className={clsx(
+                    'rounded-md px-2 py-1 text-[11px] font-medium transition',
+                    dateRange === opt.id
+                      ? 'bg-violet-600 text-white'
+                      : 'text-neutral-400 hover:text-neutral-200',
+                  )}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-neutral-300">
+              <span className="text-neutral-400">Min Rating:</span>
+              <select
+                aria-label="Minimum Opponent Rating"
+                data-testid="personal-min-rating-select"
+                value={minRating}
+                onChange={(e) => setMinRating(Number(e.target.value))}
+                className="rounded-lg bg-neutral-950 px-2 py-1 font-mono text-xs text-neutral-100 ring-1 ring-white/15 focus:outline-none focus:ring-2 focus:ring-violet-400"
+              >
+                {MIN_RATING_OPTIONS.map((r) => (
+                  <option key={r} value={r}>
+                    {r === 0 ? 'Any' : `${r}+`}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-neutral-300">
+              <span className="text-neutral-400">Min Games:</span>
+              <select
+                aria-label="Minimum Games Filter"
+                data-testid="personal-min-games-select"
+                value={minGames}
+                onChange={(e) => setMinGames(Number(e.target.value))}
+                className="rounded-lg bg-neutral-950 px-2 py-1 font-mono text-xs text-neutral-100 ring-1 ring-white/15 focus:outline-none focus:ring-2 focus:ring-violet-400"
+              >
+                {MIN_GAMES_OPTIONS.map((g) => (
+                  <option key={g} value={g}>
+                    {g}+ games
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </div>
+
         {/* OpeningTree-style Live Progress Bar */}
         {(streaming || progress || (personalBook && personalBook.totalGamesIndexed > 0)) && (
           <div
@@ -1195,8 +1311,8 @@ export function PersonalBookStudio({
             className="mt-3 rounded-lg bg-neutral-950/80 px-3 py-2.5 ring-1 ring-white/10"
           >
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2 text-neutral-200">
-                <Database className="h-3.5 w-3.5 text-violet-400" aria-hidden="true" />
+              <div className="flex flex-wrap items-center gap-2 text-neutral-200">
+                <Database className="h-3.5 w-3.5 shrink-0 text-violet-400" aria-hidden="true" />
                 <span data-testid="indexing-progress-text" className="font-medium">
                   {streaming
                     ? `Indexing ${currentArchiveLabel || 'history'}... ${(progress?.gamesIndexed ?? 0).toLocaleString()} games processed — ${cachedMonthsCount} historical months cached`
@@ -1205,7 +1321,25 @@ export function PersonalBookStudio({
                       : `Loaded ${(personalBook?.totalGamesIndexed ?? 0).toLocaleString()} indexed games — ${cachedMonthsCount} historical months cached`}
                 </span>
               </div>
-              <span className="tabular-nums text-neutral-400">{progressPct}%</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {cachedMonthsCount > 0 && (
+                  <span
+                    data-testid="sealed-months-badge"
+                    className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-400/30"
+                  >
+                    {cachedMonthsCount} sealed mo. cached
+                  </span>
+                )}
+                {personalBook && personalBook.lastSyncedTimestampMs > 0 && (
+                  <span
+                    data-testid="incremental-sync-badge"
+                    className="rounded-full bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-sky-200 ring-1 ring-sky-400/30"
+                  >
+                    NDJSON since {new Date(personalBook.lastSyncedTimestampMs).toLocaleDateString()}
+                  </span>
+                )}
+                <span className="font-mono tabular-nums text-neutral-400">{progressPct}%</span>
+              </div>
             </div>
             <div
               role="progressbar"
@@ -1427,12 +1561,12 @@ export function PersonalBookStudio({
                   className="w-full border-collapse text-left text-xs"
                 >
                   <thead>
-                    <tr className="border-b border-white/10 text-[11px] font-medium text-neutral-400 uppercase">
-                      <th className="py-2 pr-2">Move</th>
-                      <th className="py-2 pr-2">Your Games</th>
-                      <th className="min-w-[120px] py-2 pr-2">Your W / D / L</th>
-                      <th className="min-w-[115px] py-2 pr-2">
-                        {explorerAuthFallback ? 'Stockfish + Personal Fallback' : compareLabel}
+                    <tr className="border-b border-white/10 text-[10px] font-medium text-neutral-400 uppercase sm:text-[11px]">
+                      <th className="py-2 pr-1.5 sm:pr-2">Move</th>
+                      <th className="py-2 pr-1.5 sm:pr-2">Games</th>
+                      <th className="py-2 pr-1.5 sm:min-w-[115px] sm:pr-2">Your W/D/L</th>
+                      <th className="py-2 pr-1.5 sm:min-w-[110px] sm:pr-2">
+                        {explorerAuthFallback ? 'SF + Personal' : compareLabel}
                       </th>
                       <th className="py-2 text-right">Venom</th>
                     </tr>
@@ -1496,12 +1630,11 @@ export function PersonalBookStudio({
                                 <span className="text-neutral-600">Not played</span>
                               )}
                             </td>
-                            <td className="py-2 pr-2">
+                            <td className="py-2 pr-1.5 sm:pr-2">
                               {row.lichessWinPct !== null ? (
-                                <div className="flex flex-col gap-0.5 tabular-nums">
-                                  <span className="text-[11px] text-neutral-200">
-                                    {row.lichessWinPct}% W · {row.lichessDrawPct}% D ·{' '}
-                                    {row.lichessLossPct}% L
+                                <div className="flex flex-col gap-0.5 whitespace-nowrap tabular-nums">
+                                  <span className="text-[10px] text-neutral-200 sm:text-[11px]">
+                                    {row.lichessWinPct}% W · {row.lichessDrawPct}% D · {row.lichessLossPct}% L
                                   </span>
                                   <span className="text-[10px] text-neutral-500">
                                     {row.lichessGames.toLocaleString()} games

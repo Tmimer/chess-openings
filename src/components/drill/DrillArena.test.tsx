@@ -342,4 +342,36 @@ describe('DrillArena tree preview, sandbox line editing and shortcuts', () => {
     expect(screen.getByTestId('nag-badges').textContent).toContain('!');
     expect(screen.getByTestId('nag-badges').textContent).toContain('±');
   });
+
+  it('toggles 4-ply square-diff overlay cleanly in MoveDiffDrawer', () => {
+    const rep = makeRep();
+    const onToggle = vi.fn();
+    const mockDiff: MoveDiffResult = {
+      userMoveUci: 'h2h3',
+      bookMoveUci: 'e2e4',
+      userEvalCp: -40,
+      bookEvalCp: 35,
+      evalDeltaCp: 75,
+      refutationMoveUci: 'e7e5',
+      refutationSan: 'e5',
+      userPv: ['e7e5', 'e2e4'],
+      bookPv: ['e7e5', 'g1f3'],
+      squareDiffs: [{ square: 'e4', status: 'gained-control' }],
+      summaryDiffs: ['Claims central space on e4'],
+    };
+    render(
+      <MoveDiffDrawer
+        open
+        onClose={vi.fn()}
+        fen={rep.rootFen}
+        diff={mockDiff}
+        showSquareOverlay={true}
+        onToggleSquareOverlay={onToggle}
+      />,
+    );
+    const btn = screen.getByTestId('toggle-square-diff-overlay');
+    expect(btn.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(btn);
+    expect(onToggle).toHaveBeenCalledWith(false);
+  });
 });

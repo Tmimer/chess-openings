@@ -847,4 +847,65 @@ describe('AutoBuilderModal opening database', () => {
     await waitFor(() => expect(buildBranchFn).toHaveBeenCalledTimes(1));
     expect(buildBranchFn.mock.calls[0]![0].config.explorerDb).toBe('masters');
   });
+
+  it('displays Locked Trunk badge, Sharpness Weight slider, Decisiveness/Smoothed Win% badges, and 1-click Add to Repertoire', async () => {
+    const startFen = normalizeFen(STANDARD_START_FEN);
+    const rep = compilePgnToRepertoire('1. e4 c5 2. d4 cxd4 3. c3 dxc3 4. Nxc3 *', 'Smith-Morra Gambit', 'w');
+    const afterNxc3 = normalizeFen('rnbqkbnr/pp1ppppp/8/8/4P3/2N5/PP3PPP/R1BQKBNR b KQkq -');
+    const afterNc6 = normalizeFen('r1bqkbnr/pp1ppppp/2n5/8/4P3/2N5/PP3PPP/R1BQKBNR w KQkq -');
+    const queue = makeMockExplorerQueue({
+      [afterNxc3]: {
+        white: 5000,
+        draws: 1000,
+        black: 4000,
+        moves: [{ uci: 'b8c6', san: 'Nc6', white: 4000, draws: 800, black: 3200 }],
+      },
+      [afterNc6]: {
+        white: 2200,
+        draws: 400,
+        black: 1400,
+        moves: [
+          {
+            uci: 'g1f3',
+            san: 'Nf3',
+            white: 1500,
+            draws: 250,
+            black: 750,
+            evalCp: 25,
+            evalLossCp: 5,
+            multiPvEvalsCp: [-25, -95, -140],
+          },
+        ],
+      },
+    });
+    const onComplete = vi.fn();
+
+    render(
+      <AutoBuilderModal
+        open
+        onClose={vi.fn()}
+        onComplete={onComplete}
+        existingRepertoire={rep}
+        queue={queue}
+        now={() => NOW}
+      />,
+    );
+
+    expect(screen.getByTestId('locked-trunk-badge').textContent).toContain('Locked Trunk');
+    const weightSlider = screen.getByTestId('sharpness-weight-slider') as HTMLInputElement;
+    fireEvent.change(weightSlider, { target: { value: '1.6' } });
+    expect(screen.getByTestId('sharpness-weight-value').textContent).toBe('1.6×');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start Cyborg Mode' }));
+    await waitFor(() => expect(screen.getByTestId('cyborg-candidate-g1f3')).toBeDefined());
+    expect(screen.getByTestId('candidate-smoothed-win-g1f3').textContent).toContain('Smoothed');
+    expect(screen.getByTestId('candidate-decisiveness-g1f3').textContent).toContain('Decisive');
+
+    // 1-click "Add to Repertoire" commits the move immediately
+    fireEvent.click(screen.getByTestId('add-candidate-to-rep-g1f3'));
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    const saved = onComplete.mock.calls[0]![0] as Repertoire;
+    expect(saved.nodes[afterNc6]?.edges.some((e) => e.uci === 'g1f3')).toBe(true);
+    expect(startFen).toBeTruthy();
+  });
 });

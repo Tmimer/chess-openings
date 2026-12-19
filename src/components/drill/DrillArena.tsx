@@ -292,12 +292,14 @@ export function DrillArena({
     readShowLegalMoveHints(),
   );
   const [drillSettingsOpen, setDrillSettingsOpen] = useState<boolean>(false);
+  const [showSquareDiffOverlay, setShowSquareDiffOverlay] = useState<boolean>(true);
   const [engineLinesEnabled, setEngineLinesEnabled] = useState(false);
   const [multiPvResult, setMultiPvResult] = useState<{
     fen: NormalizedFen | null;
     error: string | null;
     lines: MultiPvLine[];
-  }>({ fen: null, error: null, lines: [] });
+    cancelledPrevious: boolean;
+  }>({ fen: null, error: null, lines: [], cancelledPrevious: false });
   // Per-node UI state is tagged with the node's `session.serial`: state from an earlier node reads
   // as empty, so nothing needs resetting (no setState inside an effect) when the node changes.
   const [promoState, setPromoState] = useState<{ serial: number; orig: string; dest: string } | null>(null);
@@ -318,6 +320,7 @@ export function DrillArena({
   const diffRequest = useRef(0);
   const diffCache = useRef(new Map<string, MoveDiffResult>());
   const multiPvCache = useRef(new Map<NormalizedFen, MultiPvLine[]>());
+  const multiPvInFlightRef = useRef<boolean>(false);
   const completedRef = useRef(false);
 
   const node: RepertoireNode | null = useMemo(() => {
@@ -639,6 +642,7 @@ export function DrillArena({
   }, [normalizedDisplayFen, boardActive, onBoardFenChange]);
 
   // Run live Stockfish Multi-PV (3 lines) whenever Sandbox Mode or Engine Lines is active.
+  // Cancels any in-flight search cleanly on rapid arrow-key navigation with zero flicker.
   useEffect(() => {
     if (!showEnginePanel || !boardActive) return;
     const cached = multiPvCache.current.get(normalizedDisplayFen);
@@ -646,7 +650,8 @@ export function DrillArena({
     if (cached) {
       Promise.resolve(cached).then((lines) => {
         if (!cancelled) {
-          setMultiPvResult({ fen: normalizedDisplayFen, error: null, lines });
+          multiPvInFlightRef.current = false;
+          setMultiPvResult({ fen: normalizedDisplayFen, error: null, lines, cancelledPrevious: false });
         }
       });
       return () => {
@@ -654,25 +659,41 @@ export function DrillArena({
       };
     }
 
+    const wasInFlight = multiPvInFlightRef.current;
+    multiPvInFlightRef.current = true;
     const controller = new AbortController();
-    void analyzeMultiPvFn(displayFen, 12, 3, { signal: controller.signal })
-      .then((lines) => {
-        if (cancelled) return;
-        multiPvCache.current.set(normalizedDisplayFen, lines);
-        setMultiPvResult({ fen: normalizedDisplayFen, error: null, lines });
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setMultiPvResult({
-          fen: normalizedDisplayFen,
-          error: `Analysis unavailable: ${msg}`,
-          lines: [],
+    // Micro-debounce only when interrupting an active search (rapid stepping) to prevent engine churn
+    const delayMs = wasInFlight ? 80 : 0;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      void analyzeMultiPvFn(displayFen, 12, 3, { signal: controller.signal })
+        .then((lines) => {
+          if (cancelled) return;
+          multiPvInFlightRef.current = false;
+          multiPvCache.current.set(normalizedDisplayFen, lines);
+          setMultiPvResult({
+            fen: normalizedDisplayFen,
+            error: null,
+            lines,
+            cancelledPrevious: false,
+          });
+        })
+        .catch((err) => {
+          if (cancelled || (err as Error)?.name === 'AbortError') return;
+          multiPvInFlightRef.current = false;
+          const msg = err instanceof Error ? err.message : String(err);
+          setMultiPvResult({
+            fen: normalizedDisplayFen,
+            error: `Analysis unavailable: ${msg}`,
+            lines: [],
+            cancelledPrevious: false,
+          });
         });
-      });
+    }, delayMs);
 
     return () => {
       cancelled = true;
+      clearTimeout(timer);
       controller.abort();
     };
   }, [showEnginePanel, boardActive, displayFen, normalizedDisplayFen, analyzeMultiPvFn]);
@@ -840,8 +861,10 @@ export function DrillArena({
   const highlights = useMemo<SquareHighlight[]>(() => {
     if (inSandbox) return [];
     const hint = session.phase === 'hint' && !showingDiff ? hintHighlight(outcome?.hintOriginSquare) : [];
-    return [...hint, ...(showingDiff ? diffToHighlights(diff?.squareDiffs) : [])];
-  }, [inSandbox, session.phase, showingDiff, outcome, diff]);
+    const diffHighlights =
+      showingDiff && showSquareDiffOverlay ? diffToHighlights(diff?.squareDiffs) : [];
+    return [...hint, ...diffHighlights];
+  }, [inSandbox, session.phase, showingDiff, showSquareDiffOverlay, outcome, diff]);
 
   const status = describe(session, inSandbox);
   const bookComment = inSandbox
@@ -1318,6 +1341,15 @@ export function DrillArena({
         loading={diffState.loading}
         error={diffState.error}
         diff={diff}
+        showSquareOverlay={showSquareDiffOverlay}
+        onToggleSquareOverlay={setShowSquareDiffOverlay}
+        onPreviewLine={(uciMoves) => {
+          const baseFen = drillBoardFen(repertoire, node?.fen ?? repertoire.rootFen);
+          const replayed = replaySandbox(baseFen, uciMoves);
+          setDiffOpen(false);
+          setSandbox({ startFen: baseFen, ...replayed, redoMoves: [], origin: 'drill' });
+          setSandboxBounce((b) => b + 1);
+        }}
       />
     </div>
   );
@@ -1387,6 +1419,14 @@ function StockfishAnalysisPanel({
           >
             {loading && lines.length === 0 ? '…' : topLabel}
           </span>
+          {loading && (
+            <span
+              data-testid="multipv-updating-pill"
+              className="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-300 ring-1 ring-sky-400/30"
+            >
+              Updating…
+            </span>
+          )}
         </div>
 
         <button
@@ -1397,7 +1437,7 @@ function StockfishAnalysisPanel({
           className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-medium text-neutral-100 hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
         >
           <RotateCcw className="h-3 w-3" aria-hidden="true" />
-          Reset to Drill Position
+          Return to Position
         </button>
       </div>
 
@@ -1417,21 +1457,21 @@ function StockfishAnalysisPanel({
         />
       </div>
 
-      {loading && lines.length === 0 && (
-        <p className="text-[11px] text-neutral-400" data-testid="multipv-loading">
-          Evaluating position (MultiPV 3)…
-        </p>
-      )}
+      <div className="min-h-[116px] space-y-1.5">
+        {loading && lines.length === 0 && (
+          <p className="py-4 text-center text-[11px] text-neutral-400" data-testid="multipv-loading">
+            Evaluating position (MultiPV 3)…
+          </p>
+        )}
 
-      {error && (
-        <p role="alert" className="text-[11px] text-amber-300">
-          {error}
-        </p>
-      )}
+        {error && (
+          <p role="alert" className="text-[11px] text-amber-300">
+            {error}
+          </p>
+        )}
 
-      {lines.length > 0 && (
-        <div className="space-y-1.5">
-          {lines.map((line) => {
+        {lines.length > 0 &&
+          lines.map((line) => {
             const evalText = formatEngineEval(line.evalCp, line.mate);
             return (
               <div
@@ -1484,8 +1524,7 @@ function StockfishAnalysisPanel({
               </div>
             );
           })}
-        </div>
-      )}
+      </div>
     </section>
   );
 }

@@ -105,4 +105,27 @@ Verification Baseline: `npm run typecheck`, `npm run lint`, `npm test` (20 test 
 - `npm run typecheck`, `npm run lint`, `npm test` (`21` files / `220` tests), `npm run build`: PASS (`0` errors, `0` warnings).
 - **Live Browser Agent (`1440×900` & `390×844`):** Verified Zero-Hint default (`moveDestTotal=0` on `e2`), Drill Settings toggle ON/OFF, cold 1st-try pass + response timer badge, 1st-fail origin-only pulse on `d2` with zero comment leak, 2nd-fail green solution arrow + physical board replay + Weak Queue header pill (`Weak Queue: 1 (2 consecutive passes left)`), Sandbox `[%cal]`/`[%csl]` arrows/circles + NAG `!` badge on `3. c3` and `7. Bxf7+!`, zero SVG `NaN` errors, and zero mobile horizontal overflow.
 
+---
+
+## Phase 3: Stockfish 4-Ply Visual Diff, Venom Builder UX & Personal Harvester Progress
+
+### Implemented
+- **Stockfish 4-Ply Visual Diff & MultiPV Panel (`MoveDiffDrawer.tsx`, `DrillArena.tsx`):**
+  - Added toggleable **4-Ply Square-Diff Overlay** button (`data-testid="toggle-square-diff-overlay"`) inside `MoveDiffDrawer` with per-category square counts and 1-click **Step line** buttons to walk through either the 4-ply refutation PV or book PV on the Sandbox board.
+  - Stabilized `StockfishAnalysisPanel` height (`min-h-[116px]`), added inline `Updating…` pill, micro-debounced rapid interrupts (`80ms`) with explicit `AbortError` suppression for zero flicker during fast arrow-key navigation, and labeled the return CTA **Return to Position**.
+- **Venom Auto-Builder Control Panel (`AutoBuilderModal.tsx`):**
+  - Added prominent **Locked Trunk / Opening Tabiya badge** (`data-testid="locked-trunk-badge"`, e.g. `Locked Trunk: 1.e4 c5 2.d4 cxd4 3.c3 dxc3 4.Nxc3`).
+  - Added **Sharpness Weight** slider (`0.5×–2.0×`, `data-testid="sharpness-weight-slider"`, tagged `// @MERGE_SWAP_TO_CORE`) that actively re-ranks Cyborg candidates.
+  - Upgraded Cyborg candidate cards with Bayesian **Smoothed Win%** (`k=300` prior) alongside raw game counts, **Decisiveness (`1 - drawRate`)**, MultiPV Spread / Cliff, Stockfish Eval, and 1-click **Add to Repertoire** (`data-testid="add-candidate-to-rep-<uci>"`).
+  - Landed Phase 0 audit fixes: body scroll lock while modal is open, accessible `aria-label` on mobile API Token icon button, and clean responsive 2-column mobile footer grid.
+- **Personal Game Harvester, Lichess Auth Status Bar & Progress Chart (`LichessTokenConfig.tsx`, `PersonalBookStudio.tsx`, `ProgressView.tsx`, `App.tsx`):**
+  - Added live **Lichess Auth Status Pill** (`Authenticated` / `Missing Token — Explorer 401 Risk` / `Token Rejected (401)`), Settings button auth status dot, and live **HTTP 429 Cooldown Countdown Banner** subscribed to `LICHESS_RATE_LIMIT_EVENT`.
+  - Added **Date Range** (`Last 3m` / `Last 6m` / `Last 1y` / `Last 2y` / `All time`), **Min Rating**, and **Min Games** filters in `PersonalBookStudio` (tagged `// @MERGE_SWAP_TO_CORE`), plus sealed cached months & NDJSON incremental sync badges.
+  - Tightened mobile `PersonalBookStudio` Explorer table columns (eliminated horizontal card overflow at `390px`), added `ProgressView` chart headroom so the Today cap label clears the top gridline, and replaced truncating x-axis ticks with clean non-truncating dates.
+
+### Verification
+- `npm run typecheck`, `npm run lint`, `npm test` (`21` files / `222` tests), `npm run build`: PASS (`0` errors, `0` warnings).
+- **Live Browser Agent (`1440×900` & `390×844`):** **Zero console errors, zero React warnings, and zero ResizeObserver warnings** across 64 steps. Verified MoveDiffDrawer 4-ply arrows + toggleable square-diff highlights, MultiPV 3 preview + Return to Position, Venom Builder Locked Trunk + Sharpness Weight + Cyborg cards, Lichess Auth Status pill state flip, Personal Harvester filter bar, and clean mobile `390px` layouts across Progress, Leaks, and Builder.
+
+
 

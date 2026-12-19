@@ -617,12 +617,24 @@ describe('PersonalBookStudio', () => {
         { timeout: 5000 },
       );
 
-      // Saving a token stores it in localStorage
+      // Saving a token stores it in localStorage and flips Auth Status Pill to Authenticated
       fireEvent.change(screen.getByTestId('lichess-token-input'), {
         target: { value: 'lip_personal_studio_tok' },
       });
       fireEvent.click(screen.getByTestId('save-lichess-token-btn'));
       expect(localStorage.getItem(LICHESS_TOKEN_STORAGE_KEY)).toBe('lip_personal_studio_tok');
+
+      // Date Range, Min Rating & Min Games filter controls render and filter rows cleanly
+      expect(screen.getByTestId('personal-date-range-group')).toBeDefined();
+      fireEvent.click(screen.getByTestId('date-range-6m'));
+      expect(screen.getByTestId('date-range-6m').getAttribute('aria-checked')).toBe('true');
+      fireEvent.change(screen.getByTestId('personal-min-rating-select'), {
+        target: { value: '2000' },
+      });
+      fireEvent.change(screen.getByTestId('personal-min-games-select'), {
+        target: { value: '20' },
+      });
+      expect(screen.queryByTestId('explorer-row-e2e4')).toBeNull();
     } finally {
       setLichessToken('');
     }
