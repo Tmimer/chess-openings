@@ -89,6 +89,8 @@ export interface RepertoireEdge {
    * was added again after the deletion (see {@link Repertoire.deletedEdges}). Missing = added long ago.
    */
   addedAt?: number;
+  /** Epoch ms of the last change to `comment` (also set when it was removed). Sync keeps the latest edit. */
+  commentAt?: number;
 }
 
 /**

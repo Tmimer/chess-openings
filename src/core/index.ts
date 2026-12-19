@@ -6,3 +6,5 @@ export * from './lichessAutoBuilder';
 export * from './explorerFallback';
 export * from './stockfishDiffEngine';
 export * from './drillEngine';
+export * from './lichessGate';
+export * from './studyImport';
