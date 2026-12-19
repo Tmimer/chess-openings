@@ -151,4 +151,39 @@ describe('StudyImportModal (4-step Lichess Study Importer)', () => {
     fireEvent.click(screen.getByTestId('start-drilling-new-lines-btn'));
     expect(onComplete).toHaveBeenLastCalledWith(result, 'drill-new');
   });
+
+  it('answers two conflicts in the same position separately', () => {
+    const { rep, afterC5Fen } = makeExistingRepertoire();
+    const onComplete = vi.fn();
+    render(
+      <StudyImportModal
+        open
+        onClose={vi.fn()}
+        repertoires={[rep]}
+        activeRepertoire={rep}
+        onImportComplete={onComplete}
+      />,
+    );
+    const chapter = (name: string, moves: string) => `[Event "S: ${name}"]\n[ChapterName "${name}"]\n\n${moves} *\n\n`;
+    fireEvent.click(screen.getByTestId('source-tab-pgn'));
+    fireEvent.change(screen.getByTestId('study-raw-pgn-textarea'), {
+      target: {
+        value: chapter('Open', '1. e4 c5 2. Nf3 d6 3. d4 cxd4') + chapter('Closed', '1. e4 c5 2. Nc3 Nc6 3. g3 g6'),
+      },
+    });
+    fireEvent.click(screen.getByTestId('parse-raw-pgn-btn'));
+    fireEvent.click(screen.getByTestId('triage-continue-btn'));
+    expect(screen.getByTestId('conflict-progress-text').textContent).toContain('1 of 2');
+
+    fireEvent.keyDown(window, { key: '3' }); // 2. Nf3: keep both
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(screen.getByTestId('conflict-incoming-card').textContent).toContain('Nc3');
+    expect(screen.getByTestId('resolve-keep-both-btn').getAttribute('aria-pressed')).toBe('false');
+    fireEvent.keyDown(window, { key: '1' }); // 2. Nc3: keep mine
+    fireEvent.click(screen.getByTestId('conflicts-apply-btn'));
+
+    const [result] = onComplete.mock.calls[0]!;
+    const sans = result.repertoire.nodes[afterC5Fen]!.edges.map((e: { san: string }) => e.san);
+    expect(sans).toEqual(['d4', 'Nf3']);
+  });
 });

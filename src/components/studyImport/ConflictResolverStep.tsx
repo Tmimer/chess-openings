@@ -15,13 +15,13 @@ import type { RepertoireConflict } from '../../types/contracts';
 import { ChessgroundBoard } from '../board/ChessgroundBoard';
 import { toFullFen } from '../board/chessUtils';
 import { uciToArrow } from '../board/shapes';
-import { sideToColor } from '../../hooks/useStudyImporter';
+import { conflictKey, sideToColor } from '../../hooks/useStudyImporter';
 
 export interface ConflictResolverStepProps {
   conflicts: RepertoireConflict[];
   existingRepertoire: Repertoire | null;
   personalBook?: PersonalBook | null;
-  onResolveOne: (fen: string, resolution: NonNullable<RepertoireConflict['resolution']>) => void;
+  onResolveOne: (conflict: RepertoireConflict, resolution: NonNullable<RepertoireConflict['resolution']>) => void;
   onResolveAll: (resolution: NonNullable<RepertoireConflict['resolution']>) => void;
   onConfirmComplete?: () => void;
 }
@@ -59,13 +59,13 @@ export function ConflictResolverStep({
 
       if (e.key === '1') {
         e.preventDefault();
-        onResolveOne(current.fen, 'keep_existing');
+        onResolveOne(current, 'keep_existing');
       } else if (e.key === '2') {
         e.preventDefault();
-        onResolveOne(current.fen, 'use_incoming');
+        onResolveOne(current, 'use_incoming');
       } else if (e.key === '3') {
         e.preventDefault();
-        onResolveOne(current.fen, 'keep_both');
+        onResolveOne(current, 'keep_both');
       } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
         e.preventDefault();
         setActiveIndex((idx) => Math.min(conflicts.length - 1, idx + 1));
@@ -115,7 +115,7 @@ export function ConflictResolverStep({
   const incomingPersonal = personalNode?.playerMoves[current.incomingMoveUci];
 
   const handleChooseAndAdvance = (res: NonNullable<RepertoireConflict['resolution']>) => {
-    onResolveOne(current.fen, res);
+    onResolveOne(current, res);
     if (safeIndex < conflicts.length - 1) {
       setActiveIndex(safeIndex + 1);
     }
@@ -380,7 +380,7 @@ export function ConflictResolverStep({
             <div className="max-h-28 space-y-1 overflow-y-auto rounded-lg bg-neutral-950 p-2 ring-1 ring-white/10">
               {conflicts.map((c, idx) => (
                 <button
-                  key={c.fen}
+                  key={conflictKey(c)}
                   type="button"
                   onClick={() => setActiveIndex(idx)}
                   className={clsx(

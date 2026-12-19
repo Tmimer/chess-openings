@@ -13,6 +13,7 @@ import {
   applyStudyMerge,
   colorToSide,
   computeStudyMergePreview,
+  conflictKey,
   getSmartDefaultChapterIndices,
   useStudyImporter,
 } from '../../hooks/useStudyImporter';
@@ -132,7 +133,7 @@ function StudyImportDialog({
     if (!preview) return [];
     return preview.conflicts.map((c) => ({
       ...c,
-      resolution: conflictResolutions[c.fen] ?? c.resolution,
+      resolution: conflictResolutions[conflictKey(c)] ?? c.resolution,
     }));
   }, [preview, conflictResolutions]);
 
@@ -209,8 +210,8 @@ function StudyImportDialog({
   };
 
   const handleResolveOne = useCallback(
-    (fen: string, resolution: NonNullable<RepertoireConflict['resolution']>) => {
-      setConflictResolutions((prev) => ({ ...prev, [fen]: resolution }));
+    (conflict: RepertoireConflict, resolution: NonNullable<RepertoireConflict['resolution']>) => {
+      setConflictResolutions((prev) => ({ ...prev, [conflictKey(conflict)]: resolution }));
     },
     [],
   );
@@ -220,7 +221,7 @@ function StudyImportDialog({
       if (!preview) return;
       const next: Record<string, NonNullable<RepertoireConflict['resolution']>> = {};
       for (const c of preview.conflicts) {
-        next[c.fen] = resolution;
+        next[conflictKey(c)] = resolution;
       }
       setConflictResolutions(next);
     },
