@@ -165,3 +165,35 @@ test('P0-1: a 30 MB backup downloads without freezing the page', async ({ page }
   // Creating this text on the main thread takes several hundred milliseconds in one go.
   expect(await page.evaluate(() => (window as unknown as { frames: { longest: number } }).frames.longest)).toBeLessThan(300)
 })
+
+test('P2-7: after picking a repertoire, the arrow keys belong to the board', async ({ page }) => {
+  await page.goto('/')
+  const select = page.getByTestId('repertoire-selector')
+  await select.focus()
+  await select.selectOption({ index: 1 })
+  const chosen = await select.inputValue()
+  await expect(select).not.toBeFocused()
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('ArrowLeft')
+  await page.keyboard.press('ArrowLeft')
+  await expect(select).toHaveValue(chosen)
+})
+
+test('P2-7: phones show Builder and Sync once, and the whole locked trunk', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'mobile-s22-ultra', 'phone layout')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await routeExplorer(page, () => EXPLORER)
+  await page.goto('/')
+  await expect(page.getByTestId('mobile-builder-tab')).toBeVisible()
+  await expect(page.getByTestId('mobile-sync-tab')).toBeVisible()
+  await expect(page.getByTestId('auto-builder-btn')).toBeHidden()
+  await expect(page.getByTestId('sync-btn')).toBeHidden()
+
+  await builderButton(page).click()
+  const modal = page.getByTestId('auto-builder-modal')
+  const badge = page.getByTestId('locked-trunk-badge') // of the Smith-Morra seed repertoire
+  await expect(badge).toContainText('Nxc3')
+  const [inner, box] = await Promise.all([badge.locator('span').boundingBox(), modal.boundingBox()])
+  expect(inner!.x + inner!.width).toBeLessThanOrEqual(box!.x + box!.width)
+  expect(await badge.locator('span').evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && getComputedStyle(el).textOverflow !== 'ellipsis')).toBe(true)
+})
