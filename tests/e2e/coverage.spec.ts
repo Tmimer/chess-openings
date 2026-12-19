@@ -122,8 +122,9 @@ function desktopOnly(testInfo: TestInfo) {
 /* -------------------------------------------------------------------------- */
 
 async function playMove(page: Page, from: string, to: string): Promise<void> {
-  // Drill positions open with the opponent's lead-in move animated; the board accepts input after it lands.
+  // Drill positions open with the opponent's lead-in move animated; wait until Chessground has committed manipulable state.
   await expect(page.getByTestId('board-wrapper').first()).toHaveAttribute('data-interactive', 'true')
+  await expect(page.locator('.cg-wrap.manipulable').first()).toBeVisible()
   const board = page.locator('cg-board').first()
   await board.scrollIntoViewIfNeeded()
   const box = (await board.boundingBox())!
@@ -138,8 +139,8 @@ async function playMove(page: Page, from: string, to: string): Promise<void> {
   }
   const o = center(from)
   await page.mouse.click(o.x, o.y)
-  // Chessground draws move-dest dots on the next frame.
-  await expect(page.locator('cg-board square.move-dest').first()).toBeAttached()
+  // Wait for Chessground selection (works in both Zero-Hint Drill Mode and Sandbox Mode).
+  await expect(page.locator('cg-board square.selected').first()).toBeAttached()
   const d = center(to)
   await page.mouse.click(d.x, d.y)
 }

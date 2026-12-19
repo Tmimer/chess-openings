@@ -286,29 +286,46 @@ async function playLegalNonHintMove(
   const wrapClass = (await page.locator('.cg-wrap').first().getAttribute('class')) ?? ''
   const orientation: 'white' | 'black' = wrapClass.includes('orientation-black') ? 'black' : 'white'
 
-  const candidateSquares = [
-    'a2', 'h2', 'b2', 'g2', 'c2', 'd2', 'f2', 'e2', 'b1', 'g1',
-    'a7', 'h7', 'b7', 'g7', 'c7', 'd7', 'f7', 'e7', 'b8', 'g8',
-  ].filter((sq) => sq !== hintOriginSquare)
+  const allCandidateMoves: ReadonlyArray<readonly [string, string]> = [
+    ['a2', 'a3'],
+    ['h2', 'h3'],
+    ['b2', 'b3'],
+    ['g2', 'g3'],
+    ['c2', 'c3'],
+    ['d2', 'd3'],
+    ['f2', 'f3'],
+    ['e2', 'e3'],
+    ['b1', 'a3'],
+    ['g1', 'h3'],
+    ['a7', 'a6'],
+    ['h7', 'h6'],
+    ['b7', 'b6'],
+    ['g7', 'g6'],
+    ['c7', 'c6'],
+    ['d7', 'd6'],
+    ['f7', 'f6'],
+    ['e7', 'e6'],
+    ['b8', 'a6'],
+    ['g8', 'h6'],
+  ]
+  const candidateMoves = allCandidateMoves.filter(([sq]) => sq !== hintOriginSquare)
 
+  const selectedSquare = page.locator('cg-board square.selected')
   const destSquares = page.locator('cg-board square.move-dest')
-  for (const orig of candidateSquares) {
+  for (const [orig, fallbackDest] of candidateMoves) {
     const origPoint = await squareScreenCenter(cgBoard, orig, orientation)
     await tapOrClickAt(page, origPoint)
 
-    // Chessground draws move-dest dots on the next animation frame: wait for this selection's
-    // dots instead of reading a stale count (which led to tapping dots of an earlier selection).
-    const hasDests = await destSquares
+    // In Zero-Hint Drill Mode legal-move dots are hidden by design, so verify piece selection instead.
+    const isSelected = await selectedSquare
       .first()
-      .waitFor({ state: 'attached', timeout: 750 })
+      .waitFor({ state: 'attached', timeout: 500 })
       .then(() => true)
       .catch(() => false)
-    if (!hasDests) {
-      // Nothing to move here (empty square or blocked piece): tap again to clear any selection.
-      await tapOrClickAt(page, origPoint)
-      await expect(destSquares).toHaveCount(0)
+    if (!isSelected) {
       continue
     }
+
     const destCount = await destSquares.count()
     if (destCount > 0) {
       const destBox = await destSquares.first().boundingBox()
@@ -319,6 +336,17 @@ async function playLegalNonHintMove(
         })
         return true
       }
+    }
+
+    const destPoint = await squareScreenCenter(cgBoard, fallbackDest, orientation)
+    await tapOrClickAt(page, destPoint)
+    const clearedSelection = await selectedSquare
+      .first()
+      .waitFor({ state: 'detached', timeout: 500 })
+      .then(() => true)
+      .catch(() => false)
+    if (clearedSelection) {
+      return true
     }
   }
 

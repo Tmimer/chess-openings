@@ -127,5 +127,42 @@ Verification Baseline: `npm run typecheck`, `npm run lint`, `npm test` (20 test 
 - `npm run typecheck`, `npm run lint`, `npm test` (`21` files / `222` tests), `npm run build`: PASS (`0` errors, `0` warnings).
 - **Live Browser Agent (`1440×900` & `390×844`):** **Zero console errors, zero React warnings, and zero ResizeObserver warnings** across 64 steps. Verified MoveDiffDrawer 4-ply arrows + toggleable square-diff highlights, MultiPV 3 preview + Return to Position, Venom Builder Locked Trunk + Sharpness Weight + Cyborg cards, Lichess Auth Status pill state flip, Personal Harvester filter bar, and clean mobile `390px` layouts across Progress, Leaks, and Builder.
 
+---
+
+## Phase 4: Full Browser Agent E2E Stress Test & Responsive Polish
+
+### Implemented
+- **New Playwright E2E Suite (`tests/e2e/overnight-ui.spec.ts`):** End-to-end automated coverage across Desktop (`1440×900`) and Mobile (`mobile-s22-ultra`) for:
+  1. Lichess Study Import Wizard (all 9 Quick Presets, multi-chapter PGN triage, auto-uncheck of Intro/Model Game/Custom FEN, visual mini-board Conflict Resolver, keyboard `3` Keep Both, Start Drilling New Lines + toast).
+  2. Blitz Zero-Hint Drill Mode (default OFF legal-move dots, Drill Settings toggle, 1st-fail origin-only pulse + Second Chance badge, 4-Ply Visual Diff overlay toggle, 2nd-fail green solution arrow + physical board replay + Weak Queue header pill).
+  3. Venom Builder Locked Trunk + Sharpness Weight, Settings Lichess Auth Status pill state transitions, PersonalBookStudio filter controls, and zero horizontal overflow assertion.
+- **Chessground 9 Reliability Fix (`src/components/board/ChessgroundBoard.tsx`):**
+  - Discovered via Playwright E2E that toggling Chessground's `viewOnly: true -> false` across a `ResizeObserver` `redrawAll()` during an opponent lead-in animation permanently unbound board DOM pointer listeners for Black repertoires.
+  - Fixed by keeping `viewOnly: false` while enforcing non-interactive state cleanly via `movable.color`, `movable.dests`, `draggable.enabled`, and `selectable.enabled`, and limiting `ResizeObserver` redraws to real size/visibility transitions inside `requestAnimationFrame`.
+- **Legacy E2E Helper Updates (`tests/e2e/coverage.spec.ts`, `tests/e2e/venomrep.spec.ts`):** Updated board click helpers to wait for piece selection (`square.selected`) instead of legal-move dots (`square.move-dest`) so existing suites pass seamlessly under Zero-Hint Drill Mode default.
+
+### Verification Summary
+- **`npm run typecheck`:** PASS (`0` errors)
+- **`npm run lint`:** PASS (`0` warnings, `0` errors)
+- **`npm test` (Vitest):** PASS (`21` test files / `222` tests passing)
+- **`npm run test:e2e` (Playwright):** PASS (`27` passed, `0` failed across `desktop-chromium` + `mobile-s22-ultra`, `7` desktop-only skipped by design)
+- **`npm run build`:** PASS (`0` errors)
+- **Live Browser Agent E2E Stress Test (`1440×900` & `390×844`):**
+  - Console errors: `0` | Page errors: `0` | React warnings: `0` | ResizeObserver warnings: `0`
+  - Verified full journey: Study Import → Triage → Visual Conflict Resolver → Start Drilling New Lines → Zero-Hint Check → 1st-Fail Hint + 4-Ply Visual Diff Toggle → 2nd-Fail Reveal + Physical Replay + Weak Queue Pill → Sandbox Rapid `←`/`→`/`R` MultiPV Stress Test → Leaks Filters → Progress Chart → Venom Builder → Settings.
+  - Verified **zero horizontal overflow** (`overflows = []`) across all 6 mobile views (`Drill`, `Tree`, `Leaks`, `Progress`, `Import Study Modal`, `Venom Builder Modal`) at `390×844` and clean scroll-to-top reset when switching tabs.
+
+---
+
+## Morning Merge Checklist (`feat/overnight-ui` + `feat/overnight-core`)
+
+Every temporary client-side adapter is tagged with `// @MERGE_SWAP_TO_CORE`:
+1. **`src/types/contracts.ts`:** Accept `feat/overnight-core`'s canonical version (matches Section 3 verbatim).
+2. **`src/hooks/useStudyImporter.ts`:** Swap `fetchStudyPgn`, `parseStudyPgn`, `computeStudyMergePreview`, and `applyStudyMerge` to call `src/core/studyImport/` and FastAPI `/api/lichess/study/{study_id}` directly.
+3. **`src/components/builder/AutoBuilderModal.tsx`:** Forward `sharpnessWeight` into core `VenomConfig` once merged.
+4. **`src/components/personal/PersonalBookStudio.tsx`:** Forward `dateRange`, `minRating`, and `minGames` directly into core Personal Book harvester/query filter APIs once merged.
+5. **Ownership Guarantee:** Zero edits were made to `backend/**`, `src/core/**`, `src/db/**`, `src/workers/**`, `src/seeds/**`, `tests/core/**`, or `tests/fixtures/**`.
+
+
 
 

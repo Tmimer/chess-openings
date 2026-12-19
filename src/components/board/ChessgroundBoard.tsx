@@ -124,7 +124,11 @@ export function ChessgroundBoard({
       turnColor: colorName(turn),
       check: inCheck(fen),
       lastMove: lastMove as Key[] | undefined,
-      viewOnly: !interactive,
+      // Keep viewOnly: false so Chessground never strips DOM pointer listeners during lead-in -> active transitions;
+      // enforce non-interactive state cleanly via movable/draggable/selectable.
+      viewOnly: false,
+      draggable: { enabled: interactive, showGhost: true },
+      selectable: { enabled: interactive },
       animation: { enabled: true, duration: animationMs },
       movable: {
         color: interactive ? (movableColor === 'both' ? 'both' : colorName(movableColor ?? turn)) : undefined,
@@ -149,16 +153,22 @@ export function ChessgroundBoard({
     }
   }, [shapes]);
 
-  // Redraw and restore autoShapes once host becomes visible / resizes cleanly (rAF prevents ResizeObserver loop warnings)
+  // Redraw and restore autoShapes when transitioning from hidden (0x0) or resizing cleanly
   useEffect(() => {
     const host = hostRef.current;
     if (!host || typeof ResizeObserver === 'undefined') return;
     let rafId: number | null = null;
+    let prevW = host.getBoundingClientRect().width;
+    let prevH = host.getBoundingClientRect().height;
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
       const { width, height } = entry.contentRect;
-      if (width > 0 && height > 0) {
+      const sizeChanged = Math.abs(width - prevW) > 1 || Math.abs(height - prevH) > 1;
+      const becameVisible = (prevW <= 0 || prevH <= 0) && width > 0 && height > 0;
+      prevW = width;
+      prevH = height;
+      if ((becameVisible || sizeChanged) && width > 0 && height > 0) {
         if (rafId !== null) cancelAnimationFrame(rafId);
         rafId = requestAnimationFrame(() => {
           rafId = null;
