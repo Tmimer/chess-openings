@@ -129,7 +129,8 @@ export async function synthesizeFallbackExplorerResponse(
     pvByUci.set(resolved.uci, { line, san: resolved.san });
   }
 
-  // If Stockfish yielded fewer than 2 moves and PersonalBook is also sparse, seed up to 3 legal moves.
+  // Without an engine line or a game of the player's own there is nothing to say about a move. The answer is
+  // then empty, rather than a few arbitrary legal moves with made-up statistics.
   const orderedUcis: string[] = [];
   for (const uci of pvByUci.keys()) orderedUcis.push(uci);
   const personalSorted = [...personalByUci.values()].sort((a, b) => b.games - a.games);
@@ -138,12 +139,7 @@ export async function synthesizeFallbackExplorerResponse(
       orderedUcis.push(stat.uci);
     }
   }
-  if (orderedUcis.length === 0) {
-    for (const legal of board.moves({ verbose: true }).slice(0, 3)) {
-      const uci = `${legal.from}${legal.to}${legal.promotion ?? ''}`;
-      if (!orderedUcis.includes(uci)) orderedUcis.push(uci);
-    }
-  }
+
 
   // Build LichessExplorerMove entries combining PersonalBook counts + Stockfish priors.
   const moves: LichessExplorerMove[] = [];
@@ -163,9 +159,10 @@ export async function synthesizeFallbackExplorerResponse(
       : resolveUciSan(board, uci);
     if (!resolved) continue;
 
+    // Not among the engine's best lines: the loss is unknown, so an engine check has to settle it.
     const evalLossCp = pvEntry
       ? Math.max(0, Math.round(bestSideEvalCp - sideEvalFromLine(pvEntry.line)))
-      : 18;
+      : undefined;
 
     let white = 0;
     let draws = 0;
@@ -200,10 +197,6 @@ export async function synthesizeFallbackExplorerResponse(
       white = Math.max(1, Math.round(priorTotal * (1 - drawShare) * whiteExpect));
       draws = Math.max(1, Math.round(priorTotal * drawShare));
       black = Math.max(1, priorTotal - white - draws);
-    } else {
-      white = 500;
-      draws = 200;
-      black = 500;
     }
 
     totalWhite += white;
@@ -216,7 +209,7 @@ export async function synthesizeFallbackExplorerResponse(
       white,
       draws,
       black,
-      evalLossCp,
+      ...(evalLossCp !== undefined ? { evalLossCp } : {}),
     });
   }
 

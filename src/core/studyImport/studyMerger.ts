@@ -15,6 +15,9 @@
  *
  * Unanswered conflicts under `ask` keep the existing move, both in the preview's numbers and on commit.
  *
+ * `overwrite_with_study` never throws out a move that the study itself recommends in some chapter (the other
+ * chapter may just use another move order): both stay. Only an explicit answer can do that.
+ *
  * `use_incoming` replaces the existing move: it is recorded in `deletedEdges` (so sync doesn't restore it) and
  * positions only it led to are removed with their cards, exactly like deleting the move by hand.
  */
@@ -232,6 +235,8 @@ function planMerge(
     }
 
     const has = (move: IncomingMove) => edges.some((e) => e.uci === move.uci);
+    const studyAgrees = incoming.some((m) => m.recommended && m.uci === current.uci);
+    const fallback = strategy === 'use_incoming' && studyAgrees ? 'keep_both' : strategy;
     const found: RepertoireConflict[] = [];
     const resolved = new Map<string, ConflictResolution>();
     for (const move of incoming) {
@@ -246,7 +251,7 @@ function planMerge(
         ...(move.comment ? { incomingComment: move.comment } : {}),
         chapterTitle: move.chapterTitle,
       };
-      const resolution = resolve(conflictKey(conflict)) ?? strategy;
+      const resolution = resolve(conflictKey(conflict)) ?? fallback;
       if (resolution) {
         conflict.resolution = resolution;
         resolved.set(move.uci, resolution);

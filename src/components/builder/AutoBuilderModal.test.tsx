@@ -140,6 +140,7 @@ describe('AutoBuilderModal', () => {
       maxEvalDropCp: 50,
       maxDepthPlies: 10,
       minCandidateGames: 1000,
+      sharpnessWeight: 1,
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Save Repertoire' }));

@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { clsx } from 'clsx';
 import {
   AlertCircle,
@@ -204,8 +204,16 @@ function startNode(base: Session, fen: NormalizedFen | null, queue: NormalizedFe
   };
 }
 
-/** Next node: remaining main pass first, then weak-queue re-drills; complete only when the lock is released. */
-function advance(s: Session, toBoardFen: ToBoardFen): Session {
+/**
+ * Next node: remaining main pass first, then weak-queue re-drills; complete only when the lock is released.
+ * Positions that `canDrill` rejects (deleted meanwhile, e.g. by a sync) are dropped: nobody could solve them.
+ */
+function advance(session: Session, toBoardFen: ToBoardFen, canDrill: (fen: NormalizedFen) => boolean): Session {
+  const s: Session = {
+    ...session,
+    queue: session.queue.filter(canDrill),
+    weak: session.weak.filter((e) => canDrill(e.nodeFen)),
+  };
   if (s.queue.length > 0) {
     const [next, ...rest] = s.queue;
     return startNode(s, next!, rest, toBoardFen);
@@ -270,6 +278,11 @@ export function DrillArena({
       toBoard,
     );
   });
+  const canDrill = (fen: NormalizedFen): boolean => (repertoire.nodes[fen]?.edges.length ?? 0) > 0;
+  // The position on the board was deleted from the repertoire: move on (state adjusted during render).
+  if (session.currentFen && !canDrill(session.currentFen)) {
+    setSession((s) => (s.currentFen && !canDrill(s.currentFen) ? advance(s, toBoard, canDrill) : s));
+  }
   const [orientation, setOrientation] = useState<Color>(repertoire.color);
   const [sandbox, setSandbox] = useState<SandboxState | null>(() =>
     previewRequest && repertoire.nodes[previewRequest.fen]
@@ -318,6 +331,7 @@ export function DrillArena({
   // Set to the real start time by the per-node effect below (no impure call during render).
   const startedAt = useRef(0);
   const diffRequest = useRef(0);
+  const diffAbort = useRef<AbortController | null>(null);
   const diffCache = useRef(new Map<string, MoveDiffResult>());
   const multiPvCache = useRef(new Map<NormalizedFen, MultiPvLine[]>());
   const multiPvInFlightRef = useRef<boolean>(false);
@@ -327,8 +341,12 @@ export function DrillArena({
     if (!session.currentFen) return null;
     const base = repertoire.nodes[session.currentFen];
     if (!base) return null;
-    const card = session.cards[session.currentFen] ?? base.card;
-    return card ? { ...base, card } : base;
+    const reviewed = session.cards[session.currentFen];
+    if (!reviewed) return base;
+    // A sync may have brought a later review from another device. The cold-pass streak is this session's own.
+    const isBehind = base.card !== undefined && base.card.lastReviewMs > reviewed.lastReviewMs;
+    const card = isBehind ? { ...base.card!, consecutiveColdHits: reviewed.consecutiveColdHits } : reviewed;
+    return { ...base, card };
   }, [repertoire, session.currentFen, session.cards]);
 
   // New node: restart the answer clock and invalidate in-flight diff requests. (Drawer, diff and
@@ -338,6 +356,7 @@ export function DrillArena({
   useEffect(() => {
     startedAt.current = Date.now();
     diffRequest.current += 1;
+    diffAbort.current?.abort();
     if (!leadInPending) return;
     const serial = session.serial;
     const timer = setTimeout(() => {
@@ -345,6 +364,8 @@ export function DrillArena({
     }, leadInMs);
     return () => clearTimeout(timer);
   }, [session.serial, leadInPending, leadInMs]);
+
+  useEffect(() => () => diffAbort.current?.abort(), []);
 
   // Sound for the opponent's move landing (lead-in finished) or a node opening without a lead-in.
   const mutedRef = useRef(muted);
@@ -545,7 +566,7 @@ export function DrillArena({
 
   const onNext = () => {
     if (session.phase !== 'resolved') return;
-    setSession((s) => advance(s, toBoard));
+    setSession((s) => advance(s, toBoard, canDrill));
   };
 
   const onWhy = async () => {
@@ -555,11 +576,14 @@ export function DrillArena({
     const key = `${node.fen}|${user}|${book}`;
     const request = ++diffRequest.current;
     setDiffOpen(true);
+    diffAbort.current?.abort();
     const cached = diffCache.current.get(key);
     if (cached) return setDiffState({ loading: false, error: null, result: cached });
     setDiffState({ loading: true, error: null, result: null });
+    const controller = new AbortController();
+    diffAbort.current = controller;
     try {
-      const result = await diffFn(node.fen, user, book, { plies: 4 });
+      const result = await diffFn(node.fen, user, book, { plies: 4, signal: controller.signal });
       diffCache.current.set(key, result);
       if (request === diffRequest.current) setDiffState({ loading: false, error: null, result });
     } catch (e) {
@@ -670,7 +694,8 @@ export function DrillArena({
         .then((lines) => {
           if (cancelled) return;
           multiPvInFlightRef.current = false;
-          multiPvCache.current.set(normalizedDisplayFen, lines);
+          // No lines: the search was replaced by someone else's. Ask again next time.
+          if (lines.length > 0) multiPvCache.current.set(normalizedDisplayFen, lines);
           setMultiPvResult({
             fen: normalizedDisplayFen,
             error: null,
@@ -760,9 +785,10 @@ export function DrillArena({
         if (inSandbox) {
           handleResetToDrillPosition();
         } else if (session.currentFen) {
-          setSession((s) =>
-            s.currentFen ? startNode(s, s.currentFen, s.queue, toBoard) : s,
-          );
+          // Only puts the pieces back. Starting the position over would turn a missed first try into a
+          // fresh "cold" attempt, or skip replaying the solution.
+          setPromo(null);
+          bounceBack();
         }
       } else if (key === 'h' && !inSandbox && session.phase === 'awaiting') {
         onHint();

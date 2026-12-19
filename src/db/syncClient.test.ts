@@ -552,7 +552,7 @@ describe('Dexie persistence, seed loading, backup, and syncClient', () => {
       // The stored copy knows about a deleted move; the app saves an older object that doesn't.
       const withDeletion: Repertoire = { ...rep, deletedEdges: { 'some-fen|d2d4': 1234 } };
       await saveRepertoire(withDeletion);
-      const stale = await saveRepertoire({ ...rep, updatedAt: rep.updatedAt + 1 });
+      const stale = await saveRepertoire({ ...rep, updatedAt: rep.updatedAt + 1 }); // without the deletion
       expect(stale.deletedEdges).toEqual({ 'some-fen|d2d4': 1234 });
 
       // A move the stored copy didn't have is stamped with the time it was added; existing moves aren't.
@@ -609,5 +609,29 @@ describe('Dexie persistence, seed loading, backup, and syncClient', () => {
     } finally {
       setLichessToken('');
     }
+  });
+});
+
+describe('saving from an outdated copy', () => {
+  const rep = compilePgnToRepertoire('1. e4 e5 2. Nf3 *', 'Stale', 'w', { id: 'stale' });
+  const root = rep.nodes[rep.rootFen]!;
+  const withCard = (reps: number, lastReviewMs: number) => ({
+    ...rep,
+    nodes: { ...rep.nodes, [rep.rootFen]: { ...root, card: { ...root.card!, reps, lastReviewMs } } },
+  });
+  const storedReps = async () => (await db.repertoires.get('stale'))!.nodes[rep.rootFen]!.card!.reps;
+
+  it('keeps the later review, whichever copy is saved last', async () => {
+    await saveRepertoire(withCard(5, 5000));
+    await saveRepertoire(withCard(1, 1000));
+    expect(await storedReps()).toBe(5);
+    await saveRepertoire(withCard(6, 6000));
+    expect(await storedReps()).toBe(6);
+  });
+
+  it('but restoring a backup brings its own cards back', async () => {
+    await saveRepertoire(withCard(5, 5000));
+    await importBackupJson(JSON.stringify({ repertoires: [withCard(1, 1000)] }));
+    expect(await storedReps()).toBe(1);
   });
 });

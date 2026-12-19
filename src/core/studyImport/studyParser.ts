@@ -13,7 +13,7 @@
  */
 import { Chess } from 'chess.js';
 import type { Side, BoardAnnotation, ParsedMoveNode, ParsedStudy, ParsedStudyChapter } from '../../types/contracts';
-import { normalizeFen, parseComment, STANDARD_START_FEN } from '../pgnCompiler';
+import { normalizeFen, parseComment, STANDARD_START_FEN, withValidCounters } from '../pgnCompiler';
 import type { NormalizedFen } from '../types';
 import { emptyAnnotations, mergeAnnotations, toContractAnnotations } from './annotations';
 import { extractStudyId, studyUrl } from './studyId';
@@ -60,6 +60,9 @@ const FIGURINES: Record<string, string> = {
 
 // The value runs to the last `"]` of the line, so unescaped quotes and brackets inside it are fine.
 const TAG = /\[[ \t]*([A-Za-z0-9_]+)[ \t]+"(.*)"[ \t]*\][ \t]*(?=\r?\n|$)/y;
+/** A well-formed tag with something else behind it on the line: another tag, the move text or a comment. */
+const INLINE_TAG =
+  /\[[ \t]*([A-Za-z0-9_]+)[ \t]+"((?:[^"\\\r\n]|\\.)*)"[ \t]*\][ \t]*(?=\[[ \t]*[A-Za-z0-9_]+[ \t]+"|\d+[ \t]*\.|[{*])/y;
 /** A "pass" move. Positions after it would have the wrong side to move, so it ends the line. */
 const NULL_MOVE = '--';
 
@@ -130,9 +133,9 @@ function tokenize(src: string): Token[] {
       const end = eol < 0 ? src.length : eol;
       if (c === ';') tokens.push({ t: 'comment', text: src.slice(i + 1, end) });
       i = end;
-    } else if (c === '[' && isLineStart(src, i)) {
+    } else if (c === '[' && (isLineStart(src, i) || tokens.at(-1)?.t === 'tag')) {
       const at = i;
-      const m = match(TAG);
+      const m = match(INLINE_TAG) ?? match(TAG);
       if (m) tokens.push({ t: 'tag', at, name: m[1]!.toLowerCase(), value: m[2]!.replace(/\\(["\\])/g, '$1') });
       else i += 1;
     } else if (c === '(' || c === ')') {
@@ -215,6 +218,8 @@ interface Line {
   branch: { fen: string; siblings: ParsedMoveNode[]; ply: number } | null;
   last: ParsedMoveNode | null;
   mainline: boolean;
+  /** Comments of a variation that come before its first move: they belong to that move. */
+  leading?: string[];
 }
 
 function moveTokensToTree(
@@ -247,12 +252,13 @@ function moveTokensToTree(
         if (line.last && token.nag > 0 && !line.last.nags.includes(token.nag)) line.last.nags.push(token.nag);
         break;
       case 'comment': {
-        const { text, annotations } = parseComment(token.text);
-        const marks = toContractAnnotations(annotations);
         if (line.last) {
-          addComment(line.last, text);
-          line.last.annotations = mergeAnnotations(line.last.annotations, marks);
-        } else if (line.mainline && stack.length === 0 && roots.length === 0) {
+          annotate(line.last, token.text);
+        } else if (stack.length > 0) {
+          line.leading = [...(line.leading ?? []), token.text];
+        } else if (line.mainline && roots.length === 0) {
+          const { text, annotations } = parseComment(token.text);
+          const marks = toContractAnnotations(annotations);
           if (text) chapter.introComment = chapter.introComment ? `${chapter.introComment} ${text}` : text;
           chapter.introAnnotations = mergeAnnotations(chapter.introAnnotations ?? emptyAnnotations(), marks);
         }
@@ -293,6 +299,7 @@ function moveTokensToTree(
           count += 1;
           line.siblings.push(node);
         }
+        for (const raw of line.leading ?? []) annotate(node, raw);
         line = {
           siblings: node.children,
           fen: move.after,
@@ -310,10 +317,14 @@ function moveTokensToTree(
   return roots;
 }
 
-function addComment(node: ParsedMoveNode, text: string): void {
+/** Add a raw comment, with its drawings, to a move. */
+function annotate(node: ParsedMoveNode, raw: string): void {
+  const { text, annotations } = parseComment(raw);
+  node.annotations = mergeAnnotations(node.annotations, toContractAnnotations(annotations));
   if (!text || node.comment?.includes(text)) return;
   node.comment = node.comment ? `${node.comment} ${text}` : text;
 }
+
 
 /* -------------------------------------------------------------------------- */
 /* Headers and heuristics                                                     */
@@ -380,10 +391,8 @@ function parseChapter(raw: RawChapter, index: number, src: string, sharedPrefix:
   if (fenTag) {
     startingFen = fenTag;
     try {
-      const fields = fenTag.split(/\s+/);
-      const full = fields.length === 4 ? `${fenTag} 0 1` : fenTag;
-      startKey = normalizeFen(full);
-      startingFen = full;
+      startKey = normalizeFen(fenTag);
+      startingFen = withValidCounters(fenTag);
     } catch {
       startKey = null;
       warnings.push(`Invalid starting position "${fenTag}"`);

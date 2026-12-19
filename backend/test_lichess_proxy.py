@@ -153,12 +153,21 @@ def test_server_token_is_attached_and_wins_over_the_client(setup, monkeypatch):
     assert upstream.requests[0].headers["Authorization"] == "Bearer lip_server"
 
 
-def test_server_token_from_dotenv(setup, tmp_path):
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
+def test_server_token_from_dotenv(setup, tmp_path, encoding):
     upstream = Upstream(ok_pgn())
     client, _ = setup(upstream)
-    (tmp_path / ".env").write_text('# comment\nLICHESS_API_TOKEN="lip_file"\n', encoding="utf-8")
+    (tmp_path / ".env").write_text('LICHESS_API_TOKEN="lip_file"\n# comment\n', encoding=encoding)
     client.get("/api/lichess/study/j43moXo6")
     assert upstream.requests[0].headers["Authorization"] == "Bearer lip_file"
+
+
+def test_unreadable_dotenv_is_ignored(setup, tmp_path):
+    upstream = Upstream(ok_pgn())
+    client, _ = setup(upstream)
+    (tmp_path / ".env").write_bytes(b"LICHESS_API_TOKEN=\xe9\xff\n")
+    assert client.get("/api/lichess/study/j43moXo6").status_code == 200
+    assert "Authorization" not in upstream.requests[0].headers
 
 
 @pytest.mark.parametrize("headers", [{"Authorization": "Bearer lip_client"}, {"X-Lichess-Token": "lip_client"}])

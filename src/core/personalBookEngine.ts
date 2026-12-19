@@ -41,6 +41,7 @@ import type {
   IndexingProgress,
   LichessNdjsonGame,
 } from '../workers/pgnIndexer.worker';
+import { capEvalCp, evalLossBetween } from './evalMath';
 import { applyIndexedBooks, inlineGameIndexer } from './gameIndexer';
 import type { GameBatchIndexer, GameIndexSession } from './gameIndexer';
 import {
@@ -139,6 +140,7 @@ function pickFilters(source: GameFilters): GameFilters {
   return {
     ...(source.minDateMs !== undefined ? { minDateMs: source.minDateMs } : {}),
     ...(source.minRating !== undefined ? { minRating: source.minRating } : {}),
+    ...(source.speeds !== undefined ? { speeds: [...source.speeds].sort() } : {}),
   };
 }
 
@@ -148,7 +150,11 @@ function pickFilters(source: GameFilters): GameFilters {
  */
 export function sameIndexFilters(book: PersonalBook, filters: GameFilters): boolean {
   const built = book.indexFilters ?? {};
-  return built.minDateMs === filters.minDateMs && built.minRating === filters.minRating;
+  return (
+    built.minDateMs === filters.minDateMs &&
+    built.minRating === filters.minRating &&
+    (built.speeds ?? []).join() === [...(filters.speeds ?? [])].sort().join()
+  );
 }
 
 function recordFilters(books: PersonalBook[], filters: GameFilters): void {
@@ -534,23 +540,29 @@ export async function streamLichessPersonalGames(
       const decoder = new TextDecoder();
       let buffer = '';
 
-      for (;;) {
-        if (options.signal?.aborted) {
-          throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
-        }
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+      try {
+        for (;;) {
+          if (options.signal?.aborted) {
+            throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
+          }
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
 
-        let newlineIdx = buffer.indexOf('\n');
-        while (newlineIdx >= 0) {
-          const line = buffer.slice(0, newlineIdx);
-          buffer = buffer.slice(newlineIdx + 1);
-          await processLine(line);
-          newlineIdx = buffer.indexOf('\n');
+          let newlineIdx = buffer.indexOf('\n');
+          while (newlineIdx >= 0) {
+            const line = buffer.slice(0, newlineIdx);
+            buffer = buffer.slice(newlineIdx + 1);
+            await processLine(line);
+            newlineIdx = buffer.indexOf('\n');
+          }
+          // Keep the progress bar moving between full batches on slow streams.
+          await flush();
         }
-        // Keep the progress bar moving between full batches on slow streams.
-        await flush();
+      } catch (err) {
+        // Don't leave the rest of a long download running for nobody.
+        void reader.cancel().catch(() => undefined);
+        throw err;
       }
 
       buffer += decoder.decode();
@@ -644,6 +656,8 @@ export function analyzePositionSymmetryAndTension(fen: string): {
  *   and board tension.
  * - Marks a line `isDry: true` if `drawRate > 0.45` or `|PV[1] - PV[3]| < 15cp` in a
  *   symmetrical pawn structure.
+ * - Mate scores count as "decisive" (see `capEvalCp`): one safe move against two that get mated is a
+ *   cliff of about 1000 cp, and three ways of getting mated are no cliff at all.
  */
 export function computeSharpnessAndCliff(
   multiPvEvalsCp: number[],
@@ -653,9 +667,9 @@ export function computeSharpnessAndCliff(
   const clampedDraw = clamp01(drawRate);
   const decisiveness = clamp01(1 - clampedDraw);
 
-  const pv1 = multiPvEvalsCp[0] ?? 0;
-  const pv2 = multiPvEvalsCp[1] ?? pv1;
-  const pv3 = multiPvEvalsCp[2] ?? pv2;
+  const pv1 = capEvalCp(multiPvEvalsCp[0] ?? 0);
+  const pv2 = capEvalCp(multiPvEvalsCp[1] ?? pv1);
+  const pv3 = capEvalCp(multiPvEvalsCp[2] ?? pv2);
 
   const diff12 = Math.abs(pv1 - pv2);
   const diff13 = Math.abs(pv1 - pv3);
@@ -902,7 +916,7 @@ export function computeAntiDryVenomScore(params: {
     (0.32 * winRate +
       0.22 * (winRate * decisiveness) +
       0.24 * (surprise * winRate * decisiveness) +
-      0.22 * (0.5 * sharpNorm + 0.5 * cliffFactor) * winRate) *
+      0.22 * (config.sharpnessWeight ?? 1) * (0.5 * sharpNorm + 0.5 * cliffFactor) * winRate) *
     soundnessRatio;
 
   if (isDry && config.style !== 'solid') {
@@ -1080,7 +1094,7 @@ export async function scanPersonalBookForVenomTasks(
     const deriveDropCp = (sf: CandidateStockfishAnalysis): number | undefined =>
       sf.evalDropCp ??
       (bestMoverCp !== undefined && sf.evalCp !== undefined
-        ? Math.max(0, Math.round(bestMoverCp + sf.evalCp))
+        ? evalLossBetween(bestMoverCp, -sf.evalCp)
         : undefined);
 
     // Pass 2: score with real eval drop and the Bayesian/Wilson gated win rate.

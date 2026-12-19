@@ -16,6 +16,7 @@ import {
   MIN_CANDIDATE_GAMES_PRESETS,
   rankUserNodeCandidates,
   scanRepertoireGaps,
+  trunkPositions,
 } from '../../core/lichessAutoBuilder';
 import {
   getLichessToken,
@@ -257,7 +258,6 @@ function AutoBuilderDialog({
     initialAntiDryForceSharpness ?? false,
   );
   const [minOpponentCliffCp, setMinOpponentCliffCp] = useState<number>(initialMinOpponentCliffCp);
-  // @MERGE_SWAP_TO_CORE: Forward to core VenomConfig once `sharpnessWeight` merges from feat/overnight-core.
   const [sharpnessWeight, setSharpnessWeight] = useState<number>(1.0);
 
   const [phase, setPhase] = useState<BuilderPhase>('idle');
@@ -292,13 +292,19 @@ function AutoBuilderDialog({
     return undefined;
   }, []);
 
+  // The build is cancelled when the dialog goes away, not whenever the parent re-renders with a new `onClose`
+  // (the app does so every second while a Lichess cooldown counts down).
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
   useEffect(() => {
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         abortRef.current?.abort();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -307,7 +313,7 @@ function AutoBuilderDialog({
       window.removeEventListener('keydown', onKey);
       abortRef.current?.abort();
     };
-  }, [onClose]);
+  }, []);
 
   const activePersonalBook: PersonalBook | null = useMemo(() => {
     if (personalBooks) {
@@ -397,6 +403,7 @@ function AutoBuilderDialog({
       maxEvalDropCp,
       maxDepthPlies,
       minCandidateGames,
+      sharpnessWeight,
       explorerDb,
     }),
     [
@@ -410,8 +417,19 @@ function AutoBuilderDialog({
       maxEvalDropCp,
       maxDepthPlies,
       minCandidateGames,
+      sharpnessWeight,
     ],
   );
+
+  /** Positions of the opening where the recorded move stays the only one of the user's own. */
+  const trunkFens = useMemo(
+    () => trunkPositions(existingRepertoire, lockedStemSlice.length > 0 ? lockedStemSlice : undefined),
+    [existingRepertoire, lockedStemSlice],
+  );
+
+  /** Plies before the search anchor, so lines are numbered from the real move. */
+  const anchorPlyOffset =
+    anchorMode === 'current-board' ? effectiveBoardSanPath.length : lockedStemSlice.length;
 
   const validationError = useMemo(() => {
     if (fenError) return fenError;
@@ -503,12 +521,6 @@ function AutoBuilderDialog({
     const queueItems = [...initialQueue];
     const rootBlackToMove = rep.rootFen.split(' ')[1] === 'b';
 
-    const anchorPlyOffset =
-      anchorMode === 'current-board'
-        ? effectiveBoardSanPath.length
-        : anchorMode === 'tabiya' || anchorMode === 'fill-gaps'
-          ? lockedStemSlice.length
-          : 0;
 
     while (queueItems.length > 0) {
       if (signal.aborted) {
@@ -558,6 +570,21 @@ function AutoBuilderDialog({
         }
         setProgressNodes(Object.keys(rep.nodes).length);
         queueItems.unshift(...childItems);
+        continue;
+      }
+
+      // Another move order led back into the opening: its move is settled, so go on behind it.
+      if (item.ply > 0 && trunkFens.has(item.fen)) {
+        queueItems.unshift(
+          ...node.edges.map((edge) => ({
+            fen: edge.nextFen,
+            ply: item.ply + 1,
+            lineSan: [
+              ...item.lineSan,
+              formatPlySan(node.turn, item.ply + anchorPlyOffset, edge.san, rootBlackToMove),
+            ],
+          })),
+        );
         continue;
       }
 
@@ -618,18 +645,7 @@ function AutoBuilderDialog({
         antiDryForceSharpness,
         minOpponentCliffCp,
       );
-      // @MERGE_SWAP_TO_CORE: Re-rank Cyborg candidates when user tunes Sharpness Weight away from 1.0x
-      const rankedCandidates =
-        Math.abs(sharpnessWeight - 1) > 0.01
-          ? [...filtered].sort((a, b) => {
-              const aSharp = sharpnessByUci[a.uci]?.sharpnessIndex ?? 0;
-              const bSharp = sharpnessByUci[b.uci]?.sharpnessIndex ?? 0;
-              const aScore = (a.venomScore ?? 0) + (sharpnessWeight - 1) * aSharp * 0.3;
-              const bScore = (b.venomScore ?? 0) + (sharpnessWeight - 1) * bSharp * 0.3;
-              return bScore - aScore;
-            })
-          : filtered;
-      const candidates = rankedCandidates.slice(0, 3);
+      const candidates = filtered.slice(0, 3);
       const pickRates = await resolveCandidatePickRates(item.fen, candidates, config, explorerQueue);
       const personalHabit = detectPersonalHabitAtNode(item.fen, effectivePersonalBook);
 
@@ -844,7 +860,10 @@ function AutoBuilderDialog({
       {
         fen: candidate.nextFen,
         ply: decision.ply + 1,
-        lineSan: [...decision.lineSan, formatPlySan(color, decision.ply, candidate.san, rootBlackToMove)],
+        lineSan: [
+          ...decision.lineSan,
+          formatPlySan(color, decision.ply + anchorPlyOffset, candidate.san, rootBlackToMove),
+        ],
       },
       ...pendingQueue,
     ];

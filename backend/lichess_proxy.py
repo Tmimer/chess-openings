@@ -58,7 +58,10 @@ def get_env_lichess_token() -> str | None:
         if not candidate.is_file():
             continue
         try:
-            for raw_line in candidate.read_text(encoding="utf-8").splitlines():
+            # Windows tools like to save with a BOM or as UTF-16 (`echo ... > .env` in PowerShell).
+            raw = candidate.read_bytes()
+            encoding = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+            for raw_line in raw.decode(encoding).splitlines():
                 line = raw_line.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
@@ -67,7 +70,7 @@ def get_env_lichess_token() -> str | None:
                     cleaned = v.strip().strip('"').strip("'").strip()
                     if cleaned:
                         return cleaned
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             continue
     return None
 

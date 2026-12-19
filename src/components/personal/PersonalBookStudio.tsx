@@ -47,6 +47,7 @@ import {
 import { STANDARD_START_FEN, normalizeFen } from '../../core/pgnCompiler';
 import {
   createEmptyPersonalBook,
+  sameIndexFilters,
   scanPersonalBookForVenomTasks,
   streamChessComArchives,
   streamLichessPersonalGames,
@@ -77,7 +78,6 @@ import { NEW_REPERTOIRE_TARGET, newInjectRepertoireName, resolveInjectTarget } f
 
 export type TimeControlOption = 'bullet' | 'blitz' | 'rapid';
 export type TaskFilter = 'all' | RepertoireInsightTask['type'];
-// @MERGE_SWAP_TO_CORE: Replace with shared PersonalBookFilterOptions when feat/overnight-core merges.
 export type PersonalDateRange = '3m' | '6m' | '1y' | '2y' | 'all';
 
 const DATE_RANGE_OPTIONS: ReadonlyArray<{ id: PersonalDateRange; label: string; months: number | null }> = [
@@ -127,11 +127,11 @@ export interface PersonalBookStudioProps {
   explorerQueue?: LichessExplorerQueue;
   /** Optional Stockfish UCI bridge override. */
   stockfishBridge?: StockfishUciBridge;
-  /** Optional custom/mock Chess.com archive streamer. */
+  /** Injectable Chess.com archive streamer (default: the core one). */
   streamChessComFn?: typeof streamChessComArchives;
-  /** Optional custom/mock Lichess NDJSON streamer. */
+  /** Injectable Lichess NDJSON streamer (default: the core one). */
   streamLichessFn?: typeof streamLichessPersonalGames;
-  /** Optional custom/mock insight task scanner. */
+  /** Injectable insight task scanner (default: the core one). */
   scanTasksFn?: typeof scanPersonalBookForVenomTasks;
   /** Game indexer factory per stream (defaults to a Web Worker indexer in browsers). */
   createIndexerFn?: () => GameBatchIndexer;
@@ -384,7 +384,8 @@ export function PersonalBookStudio({
   /** Reference database the explorer and the leak scan compare against. */
   const [compareDb, setCompareDb] = useState<'lichess' | 'masters'>('lichess');
   const compareLabel = compareDb === 'masters' ? 'Masters' : 'Lichess 2000–2200';
-  // @MERGE_SWAP_TO_CORE: Wire directly into core PersonalBook harvester/query filter when merged.
+  // View filters: they narrow the table below. The harvester always indexes every game, so changing them needs
+  // no new download. They work per move, on its last game and its average opponent.
   const [dateRange, setDateRange] = useState<PersonalDateRange>('all');
   const [minRating, setMinRating] = useState<number>(0);
   const [minGames, setMinGames] = useState<number>(1);
@@ -552,12 +553,14 @@ export function PersonalBookStudio({
   // Fetch Lichess 2000-2200 stats whenever Explorer FEN, speed filter, or API token changes.
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     void explorerQueue
       .enqueue({
         fen: explorerFen,
         ratings: [2000, 2200],
         speeds: selectedSpeeds,
         endpoint: compareDb,
+        signal: controller.signal,
       })
       .then((res) => {
         if (!cancelled) {
@@ -588,6 +591,8 @@ export function PersonalBookStudio({
       });
     return () => {
       cancelled = true;
+      // Positions clicked through quickly must not queue up in front of the one finally shown.
+      controller.abort();
     };
   }, [effectiveBridge, explorerFen, explorerQueue, personalBook, selectedSpeeds, compareDb, tokenVersion]);
 
@@ -631,6 +636,16 @@ export function PersonalBookStudio({
         );
         return { white: white!, black: black! };
       };
+      /** Keep what an interrupted download already indexed, so the next one continues from there. */
+      const orSaveProgress = async <T,>(download: Promise<T>, saveProgress: () => Promise<void>): Promise<T> => {
+        try {
+          return await download;
+        } catch (err) {
+          await saveProgress().catch(() => undefined);
+          throw err;
+        }
+      };
+      const partialSpeeds = selectedSpeeds.length < TIME_CONTROL_LABELS.length;
 
       if (trimmedChess) {
         const dual = await loadDualBooks('chesscom', trimmedChess);
@@ -642,25 +657,33 @@ export function PersonalBookStudio({
         const viewBook = color === 'w' ? dual.white : dual.black;
         setCachedMonthsCount(viewBook.sealedArchiveMonths.length);
 
-        const res = await streamChessComFn({
-          username: trimmedChess,
-          book: dual,
-          fetchFn: wrappedFetch,
-          politeDelayMs: 250,
-          now: new Date(now()),
-          indexer,
-          onProgress: (p) => {
-            setProgress(p);
-          },
-        });
-        const updated = toDualResult(res, dual);
         // Only treat archive months as permanently sealed when indexing all time controls.
-        const partialSpeeds = selectedSpeeds.length < TIME_CONTROL_LABELS.length;
+        const storable = (book: PersonalBook, side: 'white' | 'black'): PersonalBook =>
+          partialSpeeds ? { ...book, sealedArchiveMonths: sealedBefore[side] } : book;
+
+        const res = await orSaveProgress(
+          streamChessComFn({
+            username: trimmedChess,
+            book: dual,
+            fetchFn: wrappedFetch,
+            politeDelayMs: 250,
+            now: new Date(now()),
+            indexer,
+            onProgress: (p) => {
+              setProgress(p);
+            },
+          }),
+          async () => {
+            for (const side of ['white', 'black'] as const) {
+              if (dual[side].totalGamesIndexed > 0) {
+                await savePersonalBook(storable(dual[side], side), database);
+              }
+            }
+          },
+        );
+        const updated = toDualResult(res, dual);
         for (const side of ['white', 'black'] as const) {
-          const book = updated[side];
-          const bookToSave: PersonalBook = partialSpeeds
-            ? { ...book, sealedArchiveMonths: sealedBefore[side] }
-            : book;
+          const bookToSave = storable(updated[side], side);
           await savePersonalBook(bookToSave, database);
           if (bookToSave.color === color) {
             syncedBooks.push(bookToSave);
@@ -670,16 +693,34 @@ export function PersonalBookStudio({
       }
 
       if (trimmedLichess) {
-        const dual = await loadDualBooks('lichess', trimmedLichess);
-        const res = await streamLichessFn({
-          username: trimmedLichess,
-          book: dual,
-          fetchFn: wrappedFetch,
-          indexer,
-          onProgress: (p) => {
-            setProgress(p);
+        const speeds = partialSpeeds ? [...selectedSpeeds].sort() : undefined;
+        const loaded = await loadDualBooks('lichess', trimmedLichess);
+        // Lichess continues from the newest indexed game. With other time controls than last time, earlier
+        // games of the added ones would never be asked for: start over.
+        const startOver = [loaded.white, loaded.black].some(
+          (b) => b.totalGamesIndexed > 0 && !sameIndexFilters(b, { speeds }),
+        );
+        const fresh = (b: PersonalBook) =>
+          createEmptyPersonalBook({ id: b.id, username: b.username, platform: b.platform, color: b.color });
+        const dual = startOver ? { white: fresh(loaded.white), black: fresh(loaded.black) } : loaded;
+        const res = await orSaveProgress(
+          streamLichessFn({
+            username: trimmedLichess,
+            book: dual,
+            fetchFn: wrappedFetch,
+            indexer,
+            speeds,
+            onProgress: (p) => {
+              setProgress(p);
+            },
+          }),
+          async () => {
+            if (startOver) return; // the complete older book is worth more than a fragment
+            for (const book of [dual.white, dual.black]) {
+              if (book.totalGamesIndexed > 0) await savePersonalBook(book, database);
+            }
           },
-        });
+        );
         const updated = toDualResult(res, dual);
         for (const side of ['white', 'black'] as const) {
           const book = updated[side];
@@ -782,7 +823,6 @@ export function PersonalBookStudio({
       });
     }
 
-    // @MERGE_SWAP_TO_CORE: Apply client-side Date Range, Min Rating & Min Games filters cleanly to personal rows
     const cutoffMs = dateRangeCutoffMs(dateRange, now());
     const filteredRows = rows.filter((row) => {
       if (!row.personal) {
@@ -1233,7 +1273,7 @@ export function PersonalBookStudio({
           </div>
         </div>
 
-        {/* Personal Book Filters: Date Range, Min Rating, Min Games (// @MERGE_SWAP_TO_CORE) */}
+        {/* View filters: Date Range, Min Rating, Min Games */}
         <div
           data-testid="personal-harvester-filters"
           className="mt-3 flex flex-wrap items-center justify-between gap-2.5 border-t border-white/10 pt-3 text-xs"

@@ -126,21 +126,25 @@ export async function fetchLichessStudy(idOrUrl: string, options: FetchStudyOpti
   if (viaProxy) return viaProxy;
 
   const url = `https://lichess.org/api/study/${studyId}.pgn?comments=true&variations=true&clocks=false&orientation=true`;
-  let response: Response;
-  let pgn: string;
+  let answer: { ok: boolean; status: number; pgn: string };
   try {
-    response = await gate.fetch(
+    answer = await gate.fetch(
       url,
       { headers: { Accept: 'application/x-chess-pgn', ...(token ? { Authorization: `Bearer ${token}` } : {}) } },
       { fetchFn, signal: options.signal, failFast: true },
+      // Big studies take a while to arrive: the next Lichess request waits for the whole body.
+      async (response) => ({
+        ok: response.ok,
+        status: response.status,
+        pgn: response.ok ? await response.text() : '',
+      }),
     );
-    pgn = response.ok ? await response.text() : '';
   } catch (err) {
     if (err instanceof LichessRateLimitError || options.signal?.aborted) throw err;
     throw new StudyFetchError('network', 'Could not reach Lichess. Check your connection and try again.');
   }
-  if (!response.ok) throw errorForStatus(response.status, studyId);
-  return { studyId, pgn, fetchedAt: new Date().toISOString(), cached: false, source: 'direct' };
+  if (!answer.ok) throw errorForStatus(answer.status, studyId);
+  return { studyId, pgn: answer.pgn, fetchedAt: new Date().toISOString(), cached: false, source: 'direct' };
 }
 
 /** {@link fetchLichessStudy} + {@link parseStudyPgn}. */

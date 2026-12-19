@@ -123,6 +123,18 @@ interface ActiveEvaluation {
   reject: (err: unknown) => void;
 }
 
+/** "Mate in N" is stored as `±(10 000 - 10 * N)`. */
+const MATE_SCORE_CP = 10_000;
+
+/** Score of a position without legal moves, from the side to move: checkmated, or a draw by stalemate. */
+function finishedGameScore(fen: string): number {
+  try {
+    return new Chess(fen).isCheck() ? -MATE_SCORE_CP : 0;
+  } catch {
+    return 0;
+  }
+}
+
 /** A request waiting for the previous search to stop. */
 interface PendingEvaluation {
   start: () => void;
@@ -159,7 +171,8 @@ function legalUciMoves(fen: string): Set<string> | null {
  *    waiting for its turn.
  *  - UCI output doesn't say which search it belongs to. Late lines of a stopped search are dropped if their
  *    first move isn't legal in the current position (after one step forward or back it never is, because the
- *    other side is to move).
+ *    other side is to move). If the engine didn't answer `stop` in time, its late `bestmove` is expected and
+ *    discarded along with everything before it.
  *  - If the engine script fails, pending and later requests reject instead of waiting forever.
  */
 export class StockfishUciBridge {
@@ -180,6 +193,8 @@ export class StockfishUciBridge {
   private currentMultiPv: number;
   private failure: Error | null = null;
   private terminated = false;
+  /** Searches we gave up waiting for, whose `bestmove` is still to come. */
+  private overdueBestMoves = 0;
 
   constructor(worker?: UciWorkerLike, multiPv = 3, threads?: number) {
     if (worker) {
@@ -261,10 +276,12 @@ export class StockfishUciBridge {
    * Cancel any currently running search by sending `stop` to the UCI worker.
    */
   stop(): void {
-    if (this.activeEval && !this.activeEval.cancelled) {
-      this.activeEval.cancelled = true;
-      this.send('stop');
-    }
+    const active = this.activeEval;
+    if (!active || active.cancelled) return;
+    active.cancelled = true;
+    // Before `go` there is nothing to stop, and no `bestmove` would ever settle the request.
+    if (active.dispatchedGo) this.send('stop');
+    else this.finishActiveEvaluation('0000');
   }
 
   /**
@@ -372,6 +389,7 @@ export class StockfishUciBridge {
         if (this.activeEval === previous) {
           setTimeout(() => {
             if (this.activeEval === previous && this.pendingNextEval === pending) {
+              this.overdueBestMoves += 1;
               this.finishActiveEvaluation('0000');
             }
           }, 250);
@@ -408,6 +426,17 @@ export class StockfishUciBridge {
       // so only accept `bestmove` once the active search has produced output (every real
       // search prints at least `info depth 0`), or after we cancelled it ourselves.
       const active = this.activeEval;
+      if (this.overdueBestMoves > 0 && !active?.cancelled) {
+        this.overdueBestMoves -= 1;
+        // Unless this search has really finished, the line belongs to the overdue one, and so does
+        // everything that came before it.
+        const finished = [...(active?.linesByMultiPv.values() ?? [])].some((l) => l.depth >= active!.depth);
+        if (active && !finished) {
+          active.linesByMultiPv.clear();
+          active.sawInfo = false;
+          return;
+        }
+      }
       if (!active || (!active.cancelled && (!active.dispatchedGo || !active.sawInfo))) return;
       const token = line.split(/\s+/)[1] ?? '0000';
       const bestMoveUci = token === '(none)' ? '0000' : token;
@@ -424,7 +453,8 @@ export class StockfishUciBridge {
     const lines = [...current.linesByMultiPv.values()].sort((a, b) => a.multipv - b.multipv);
     const primary = lines[0];
     const pv = primary?.pv ?? (bestMoveUci !== '0000' ? [bestMoveUci] : []);
-    const scoreCp = primary?.scoreCp ?? 0;
+    const gameOver = !current.cancelled && current.legalMoves?.size === 0;
+    const scoreCp = primary?.scoreCp ?? (gameOver ? finishedGameScore(current.fen) : 0);
 
     current.resolve({
       bestMoveUci: bestMoveUci !== '0000' ? bestMoveUci : (pv[0] ?? '0000'),
@@ -478,7 +508,8 @@ export function parseUciInfoLine(line: string): UciPvLine | null {
   } else if (mateMatch?.[1] !== undefined) {
     const mateIn = Number(mateMatch[1]);
     mate = mateIn;
-    scoreCp = mateIn >= 0 ? 10_000 - mateIn * 10 : -10_000 - mateIn * 10;
+    // `mate 0` means the side to move is checkmated already.
+    scoreCp = mateIn > 0 ? MATE_SCORE_CP - mateIn * 10 : -MATE_SCORE_CP - mateIn * 10;
   }
 
   const pv = pvMatch[1].trim().split(/\s+/).filter(Boolean);

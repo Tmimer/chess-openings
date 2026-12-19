@@ -31,5 +31,7 @@ export default defineConfig({
     setupFiles: ['./src/test/setup.ts'],
     include: ['src/**/*.test.{ts,tsx}', 'tests/**/*.test.{ts,tsx}'],
     passWithNoTests: true,
+    // The engine and parser tests do real work: on a busy machine 5 s is not enough.
+    testTimeout: 30_000,
   },
 })

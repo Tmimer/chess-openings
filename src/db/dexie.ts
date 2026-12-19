@@ -58,8 +58,16 @@ export class VenomRepDB extends Dexie {
  * - a move that `prev` didn't have gets `addedAt = now`, so a move re-added after a deletion survives sync;
  * - a move both copies have keeps its `addedAt`;
  * - a comment that changed gets `commentAt = now`, so the edit wins over older copies.
+ *
+ * With `keepNewerCards`, a stored FSRS card that was reviewed later than the one in `next` stays: `next` was
+ * then made from a copy that is behind (a review or a sync was saved in between).
  */
-export function withEditHistory(prev: Repertoire | undefined, next: Repertoire, now: number): Repertoire {
+export function withEditHistory(
+  prev: Repertoire | undefined,
+  next: Repertoire,
+  now: number,
+  keepNewerCards = false,
+): Repertoire {
   if (!prev) return next;
   const deletedEdges: Record<string, number> = { ...prev.deletedEdges };
   for (const [key, at] of Object.entries(next.deletedEdges ?? {})) {
@@ -89,6 +97,11 @@ export function withEditHistory(prev: Repertoire | undefined, next: Repertoire, 
       };
     });
     if (changed) nodes[fen] = { ...node, edges };
+    const storedCard = prev.nodes[fen]?.card;
+    const isBehind = storedCard && storedCard.lastReviewMs > (node.card?.lastReviewMs ?? 0);
+    if (keepNewerCards && isBehind && node.edges.length > 0) {
+      nodes[fen] = { ...nodes[fen]!, card: storedCard };
+    }
   }
   const result: Repertoire = { ...next, nodes };
   if (Object.keys(deletedEdges).length > 0) result.deletedEdges = deletedEdges;
@@ -100,7 +113,11 @@ export function withEditHistory(prev: Repertoire | undefined, next: Repertoire, 
  * after it was deleted is treated as re-created: its `updatedAt` moves past the deletion so sync keeps it.
  * Call inside a transaction covering `repertoires` and `deletedRepertoires`.
  */
-async function putWithHistory(reps: Repertoire[], database: VenomRepDB): Promise<Repertoire[]> {
+async function putWithHistory(
+  reps: Repertoire[],
+  database: VenomRepDB,
+  keepNewerCards = false,
+): Promise<Repertoire[]> {
   const now = Date.now();
   const ids = reps.map((r) => r.id);
   const [prevs, tombs] = await Promise.all([
@@ -108,7 +125,7 @@ async function putWithHistory(reps: Repertoire[], database: VenomRepDB): Promise
     database.deletedRepertoires.bulkGet(ids),
   ]);
   const out = reps.map((rep, i) => {
-    let next = withEditHistory(prevs[i], rep, now);
+    let next = withEditHistory(prevs[i], rep, now, keepNewerCards);
     const tomb = tombs[i];
     if (tomb && next.updatedAt <= tomb.deletedAt) {
       next = { ...next, updatedAt: Math.max(now, tomb.deletedAt + 1) };
@@ -135,20 +152,20 @@ export async function getRepertoireById(
 }
 
 /**
- * Create or update a repertoire in IndexedDB, keeping its deletion history for sync
- * (see {@link withEditHistory}). Returns the stored copy.
+ * Create or update a repertoire in IndexedDB, keeping its deletion history for sync and any review that is
+ * newer than the one in `repertoire` (see {@link withEditHistory}). Returns the stored copy.
  */
 export async function saveRepertoire(
   repertoire: Repertoire,
   database: VenomRepDB = db,
 ): Promise<Repertoire> {
   return database.transaction('rw', database.repertoires, database.deletedRepertoires, async () => {
-    const [saved] = await putWithHistory([repertoire], database);
+    const [saved] = await putWithHistory([repertoire], database, true);
     return saved!;
   });
 }
 
-/** Write several repertoires at once, keeping their deletion history. */
+/** Restore several repertoires at once, cards included, keeping their deletion history. */
 export async function saveRepertoires(
   repertoires: Repertoire[],
   database: VenomRepDB = db,

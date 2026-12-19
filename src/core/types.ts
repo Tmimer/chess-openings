@@ -12,6 +12,7 @@
  */
 
 import { Chess } from 'chess.js';
+import type { Square } from 'chess.js';
 import type { Card } from 'ts-fsrs';
 
 /* -------------------------------------------------------------------------- */
@@ -47,9 +48,13 @@ export function toNormalizedFen(fen: string): NormalizedFen {
 
 function hasLegalEnPassant(fourFieldFen: string, square: string): boolean {
   try {
-    return new Chess(`${fourFieldFen} 0 1`).moves({ verbose: true }).some((m) => m.isEnPassant() && m.to === square);
+    const board = new Chess(`${fourFieldFen} 0 1`);
+    // chess.js takes the square at its word and would "capture" thin air if no pawn has just passed it.
+    const victim = board.get(`${square[0]}${board.turn() === 'w' ? 5 : 4}` as Square);
+    if (victim?.type !== 'p' || victim.color === board.turn()) return false;
+    return board.moves({ verbose: true }).some((m) => m.isEnPassant() && m.to === square);
   } catch {
-    return false; // impossible en-passant square (wrong rank or side, no pawn behind it, ...)
+    return false; // impossible en-passant square (wrong rank or side, ...)
   }
 }
 
@@ -244,6 +249,8 @@ export interface VenomConfig {
   maxDepthPlies: number;
   /** Hard minimum of Lichess Explorer games for a candidate user move, at every depth (default `500`). */
   minCandidateGames?: number;
+  /** How much sharpness and the opponent's eval cliff count in the Venom Score. Default `1`, builder range 0.5-2. */
+  sharpnessWeight?: number;
   /**
    * Which Lichess opening database to read: `lichess` (online games, filtered by `ratings`/`speeds`) or
    * `masters` (over-the-board master games; `ratings`/`speeds` are ignored). Default `lichess`.
@@ -417,6 +424,8 @@ export interface GameFilters {
   minDateMs?: number;
   /** Skip games against opponents rated below this. Games without a known rating are kept. */
   minRating?: number;
+  /** Only these time controls were downloaded (sorted). Missing = all of them. */
+  speeds?: string[];
 }
 
 /** Actionable repertoire upgrade recommendation surfaced from scanning a {@link PersonalBook}. */

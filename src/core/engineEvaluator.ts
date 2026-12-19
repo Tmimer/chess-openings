@@ -15,6 +15,7 @@
  */
 import { Chess } from 'chess.js';
 import type { CandidateEngineEval, CandidateMoveEvaluator, LichessExplorerMove } from './lichessAutoBuilder';
+import { evalLossBetween } from './evalMath';
 import type { CandidateStockfishAnalysis } from './personalBookEngine';
 import { normalizeFen } from './pgnCompiler';
 import { StockfishUciBridge } from './stockfishDiffEngine';
@@ -164,7 +165,7 @@ async function scoreAfterMove(
  * Engine view of one move from `fenBefore`:
  * - `moverEvalBeforeCp`: mover's score after the engine's own best move in `fenBefore`.
  * - `moverEvalAfterCp`: mover's score after `uci`.
- * - `evalLossCp`: `max(0, before - after)`.
+ * - `evalLossCp`: `max(0, before - after)`, with both capped at "decisive" (a slower win loses nothing).
  * - `evalCp`: score after the move, White's perspective.
  * - `multiPvEvalsCp`: raw MultiPV scores after the move (opponent to move), best first.
  *
@@ -198,7 +199,7 @@ export async function evaluateMoveWithEngine(
   return {
     moverEvalBeforeCp,
     moverEvalAfterCp,
-    evalLossCp: Math.max(0, Math.round(moverEvalBeforeCp - moverEvalAfterCp)),
+    evalLossCp: evalLossBetween(moverEvalBeforeCp, moverEvalAfterCp),
     evalCp: mover === 'w' ? moverEvalAfterCp : -moverEvalAfterCp,
     multiPvEvalsCp: candidate.multiPvEvalsCp,
   };

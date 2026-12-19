@@ -46,6 +46,17 @@ export function normalizeFen(fen: string): NormalizedFen {
   return normalized;
 }
 
+/**
+ * The FEN with usable move counters. Many tools write `0 0` or `- -` or leave them out, and chess.js refuses
+ * to play a single move from such a position.
+ */
+export function withValidCounters(fen: string): string {
+  const fields = fen.trim().split(/\s+/);
+  const halfmove = /^\d+$/.test(fields[4] ?? '') ? fields[4] : '0';
+  const fullmove = /^0*[1-9]\d*$/.test(fields[5] ?? '') ? fields[5] : '1';
+  return [...fields.slice(0, 4), halfmove, fullmove].join(' ');
+}
+
 /* -------------------------------------------------------------------------- */
 /* PGN tokenizer                                                              */
 /* -------------------------------------------------------------------------- */
@@ -322,7 +333,7 @@ export function compilePgnToRepertoire(
     let startFen = STANDARD_START_FEN;
     if (tags['fen']) {
       try {
-        startFen = new Chess(tags['fen']).fen();
+        startFen = new Chess(withValidCounters(tags['fen'])).fen();
       } catch {
         throw new PgnParseError(`Invalid [FEN] tag: "${tags['fen']}"`);
       }

@@ -49,6 +49,7 @@ import {
   ensureSeedRepertoiresLoaded,
   exportBackupJson,
   getAllPersonalBooks,
+  getAllRepertoires,
   getLastSyncedAt,
   importBackupJson,
   resetSeedRepertoires,
@@ -87,9 +88,45 @@ function readStoredApiUrl(): string {
   }
 }
 
+/**
+ * Loads the stored repertoires, then starts the app. Nothing may run before that: a drill session made from
+ * the untouched starters would ask for every position, due or not, and saving one of them would overwrite the
+ * stored FSRS cards.
+ */
 export default function App() {
-  const [repertoires, setRepertoires] = useState<Repertoire[]>(() => createSeedRepertoires());
-  const [activeRepertoireId, setActiveRepertoireId] = useState<string>(DEFAULT_REPERTOIRE_ID);
+  const [stored, setStored] = useState<Repertoire[] | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void ensureSeedRepertoiresLoaded(db)
+      .catch(() => []) // No IndexedDB (e.g. some private modes): the app works, but nothing is kept.
+      .then((loaded) => {
+        if (!cancelled) setStored(loaded.length > 0 ? loaded : createSeedRepertoires());
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (!stored) {
+    return (
+      <div
+        role="status"
+        data-testid="app-loading"
+        className="flex min-h-screen items-center justify-center gap-2 bg-neutral-950 text-sm text-neutral-300"
+      >
+        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+        Loading your repertoires…
+      </div>
+    );
+  }
+  return <Workspace storedRepertoires={stored} />;
+}
+
+function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
+  const [repertoires, setRepertoires] = useState<Repertoire[]>(storedRepertoires);
+  const [activeRepertoireId, setActiveRepertoireId] = useState<string>(
+    () => (storedRepertoires.find((r) => r.id === DEFAULT_REPERTOIRE_ID) ?? storedRepertoires[0]!).id,
+  );
   const [selectedTreeFen, setSelectedTreeFen] = useState<NormalizedFen | undefined>(undefined);
   const [customDrillNodes, setCustomDrillNodes] = useState<RepertoireNode[] | undefined>(undefined);
   const [drillSessionKey, setDrillSessionKey] = useState<number>(0);
@@ -143,20 +180,10 @@ export default function App() {
   const [backupJsonText, setBackupJsonText] = useState<string>('');
   const [backupStatus, setBackupStatus] = useState<string | null>(null);
 
-  // First-boot IndexedDB seed & hydration
   const [personalBooks, setPersonalBooks] = useState<PersonalBook[]>([]);
 
   useEffect(() => {
     let cancelled = false;
-    void ensureSeedRepertoiresLoaded(db).then((loaded) => {
-      if (cancelled || loaded.length === 0) return;
-      setRepertoires(loaded);
-      setActiveRepertoireId((prevId) => {
-        if (loaded.some((r) => r.id === prevId)) return prevId;
-        const preferred = loaded.find((r) => r.id === DEFAULT_REPERTOIRE_ID);
-        return (preferred ?? loaded[0])!.id;
-      });
-    });
     void getAllPersonalBooks(db).then((books) => {
       if (!cancelled) setPersonalBooks(books);
     });
@@ -465,10 +492,9 @@ export default function App() {
     setSyncState('syncing');
     setSyncMessage(null);
     try {
+      // Every edit is saved when it happens. Saving this component's copy again here could undo a review
+      // made since the button was pressed.
       await ensureSeedRepertoiresLoaded(db);
-      for (const rep of repertoires) {
-        await saveRepertoire(rep, db);
-      }
       const merged = await syncWithServer(apiBaseUrl, { database: db });
       // Every repertoire was deleted somewhere: start again from the starters rather than an empty app.
       const synced =
@@ -493,7 +519,7 @@ export default function App() {
       setSyncState('error');
       setSyncMessage(err instanceof Error ? err.message : 'Sync failed');
     }
-  }, [apiBaseUrl, repertoires, activeRepertoireId]);
+  }, [apiBaseUrl, activeRepertoireId]);
 
   const handleExportBackup = async () => {
     setBackupStatus(null);
@@ -532,7 +558,8 @@ export default function App() {
     try {
       const restored = await importBackupJson(backupJsonText, { database: db });
       if (restored.length > 0) {
-        setRepertoires(restored);
+        // Restoring adds to what is stored: repertoires that aren't in the backup are still there.
+        setRepertoires(await getAllRepertoires(db));
         setActiveRepertoireId(restored[0]!.id);
         setCustomDrillNodes(undefined);
         setTreePreview(null);

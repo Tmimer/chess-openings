@@ -95,25 +95,63 @@ export class LichessRequestGate {
     this.cooldownUntil = Math.max(this.cooldownUntil, this.now() + ms);
   }
 
-  /** Run `task` once every earlier task has settled. */
-  run<T>(task: () => Promise<T>): Promise<T> {
-    const result = this.tail.then(task, task);
+  /**
+   * Run `task` once every earlier task has settled. If `signal` aborts, the caller gets the rejection at once
+   * (not after everybody ahead has finished a 60 s cooldown), and a task that hasn't started never does.
+   */
+  run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const start = async (): Promise<T> => {
+      if (signal?.aborted) throw abortReason(signal);
+      return task();
+    };
+    const result = this.tail.then(start, start);
     this.tail = result.then(
       () => undefined,
       () => undefined,
     );
-    return result;
+    if (!signal) return result;
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(abortReason(signal));
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+      void result.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+    });
   }
 
   /**
    * One HTTP request in its own turn. Resolves with any response except 429.
+   *
+   * The turn ends when the answer *starts*. To keep it until the body has arrived, so that the next request
+   * really only goes out afterwards, read the body in `read`.
    * @throws LichessRateLimitError when still rate-limited after `maxRetries` waits.
    */
-  fetch(url: string, init: RequestInit = {}, options: GateFetchOptions = {}): Promise<Response> {
+  fetch(url: string, init?: RequestInit, options?: GateFetchOptions): Promise<Response>;
+  fetch<T>(
+    url: string,
+    init: RequestInit,
+    options: GateFetchOptions,
+    read: (response: Response) => Promise<T>,
+  ): Promise<T>;
+  fetch<T>(
+    url: string,
+    init: RequestInit = {},
+    options: GateFetchOptions = {},
+    read?: (response: Response) => Promise<T>,
+  ): Promise<Response | T> {
     if (options.failFast && this.cooldownRemainingMs > 0) {
       return Promise.reject(new LichessRateLimitError(this.cooldownRemainingMs));
     }
-    return this.run(() => this.fetchNow(url, init, options));
+    return this.run<Response | T>(async () => {
+      const response = await this.fetchNow(url, init, options);
+      return read ? read(response) : response;
+    }, options.signal);
+  }
+
+  /** Sleep for `ms`. If the cooldown was extended meanwhile, what is left of it stays in force. */
+  private async sleepOut(ms: number, signal?: AbortSignal): Promise<void> {
+    const until = this.cooldownUntil;
+    await this.sleepFn(ms, signal);
+    if (this.cooldownUntil === until) this.cooldownUntil = 0;
   }
 
   /** {@link fetch} without queueing: only call it from inside a {@link run} task. */
@@ -124,11 +162,9 @@ export class LichessRequestGate {
     this.peak = Math.max(this.peak, this.active);
     try {
       for (let attempt = 0; ; attempt += 1) {
-        const wait = this.cooldownRemainingMs;
-        if (wait > 0) {
+        for (let wait = this.cooldownRemainingMs; wait > 0; wait = this.cooldownRemainingMs) {
           if (options.failFast && attempt === 0) throw new LichessRateLimitError(wait);
-          await this.sleepFn(wait, signal);
-          this.cooldownUntil = 0;
+          await this.sleepOut(wait, signal);
         }
         if (signal?.aborted) throw abortReason(signal);
         const response = await fetchFn(url, signal ? { ...init, signal } : init);
@@ -139,8 +175,7 @@ export class LichessRequestGate {
         }
         // Sleep the full cooldown here rather than `cooldownRemainingMs`, which has already shrunk.
         this.noteRateLimited();
-        await this.sleepFn(this.cooldownMs, signal);
-        this.cooldownUntil = 0;
+        await this.sleepOut(this.cooldownMs, signal);
       }
     } finally {
       this.active -= 1;

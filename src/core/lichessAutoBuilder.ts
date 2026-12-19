@@ -22,6 +22,7 @@ import {
   LICHESS_TOKEN_STORAGE_KEY,
   setLichessToken,
 } from './lichessToken';
+import { evalLossBetween } from './evalMath';
 import { LichessRateLimitError, LichessRequestGate, LICHESS_COOLDOWN_MS, sharedLichessGate } from './lichessGate';
 import { computeSharpnessAndCliff } from './personalBookEngine';
 import { normalizeFen, STANDARD_START_FEN } from './pgnCompiler';
@@ -372,7 +373,7 @@ export class LichessExplorerQueue {
       };
       await this.cache.set(cacheKey, normalizedData);
       return normalizedData;
-    });
+    }, params.signal);
     queued.catch(() => undefined); // reported through the returned promise, unless the cache answers first
 
     return cached.then((hit) => (hit !== undefined && !params.signal?.aborted ? hit : queued));
@@ -643,12 +644,11 @@ export function computeVenomScore(
     const cliffCp = moveStats.opponentCliffCp ?? computed?.opponentCliffCp ?? 0;
     const isDry = moveStats.isDry ?? computed?.isDry ?? false;
 
-    if (config.style !== 'solid') {
-      const cliffBoost = 1 + 0.25 * clamp01(cliffCp / 120) + 0.15 * clamp01(sharpness / 100);
-      rawScore *= cliffBoost;
-      if (isDry) {
-        rawScore *= 0.55;
-      }
+    // The weight scales the sharpness part only. Solid play ignores sharpness at the neutral weight of 1.
+    const weight = (config.sharpnessWeight ?? 1) - (config.style === 'solid' ? 1 : 0);
+    rawScore *= 1 + weight * (0.25 * clamp01(cliffCp / 120) + 0.15 * clamp01(sharpness / 100));
+    if (config.style !== 'solid' && isDry) {
+      rawScore *= 0.55;
     }
   }
 
@@ -703,7 +703,7 @@ export function rankCandidates(
         : 0.05;
     const evalAfter = moverEval(edge);
     const evalDrop =
-      bestMoverEval !== undefined && evalAfter !== undefined ? Math.max(0, bestMoverEval - evalAfter) : 0;
+      bestMoverEval !== undefined && evalAfter !== undefined ? evalLossBetween(bestMoverEval, evalAfter) : 0;
     const score =
       edge.venomScore !== undefined
         ? edge.venomScore
@@ -873,9 +873,9 @@ export function selectOpponentReplies(
     const resolved = resolveMoveEdge(fenBefore, item.raw);
     if (!resolved) continue;
 
-    const wins = turn === 'w' ? item.raw.white : item.raw.black;
+    const wins = (turn === 'w' ? item.raw.white : item.raw.black) ?? 0;
     const winRate = wins / item.gameCount;
-    const drawRate = item.raw.draws / item.gameCount;
+    const drawRate = (item.raw.draws ?? 0) / item.gameCount;
 
     selected.push({
       uci: resolved.uci,
@@ -937,9 +937,9 @@ export async function rankUserNodeCandidates(
     const resolved = resolveMoveEdge(fenBefore, raw);
     if (!resolved) continue;
 
-    const wins = userColor === 'w' ? raw.white : raw.black;
+    const wins = (userColor === 'w' ? raw.white : raw.black) ?? 0;
     const winRate = wins / gameCount;
-    const drawRate = raw.draws / gameCount;
+    const drawRate = (raw.draws ?? 0) / gameCount;
     const pickRate = gameCount / totalPositionGames;
 
     const engine =
@@ -1203,6 +1203,26 @@ export function detectOpeningStem(
 }
 
 /**
+ * Positions where the repertoire owner's recorded move must stay their only one, wherever a build starts and
+ * however it gets there (another move order may lead right back into the opening): the root, and the owner's
+ * moves in the stem. The stem is `lockedStem` if the user picked one, else the detected default.
+ */
+export function trunkPositions(
+  repertoire: Repertoire | undefined | null,
+  lockedStem?: OpeningStemPly[],
+): Set<NormalizedFen> {
+  const fens = new Set<NormalizedFen>();
+  if (!repertoire) return fens;
+  const detected = lockedStem ? null : detectOpeningStem(repertoire);
+  const stem = lockedStem ?? detected!.fullTrail.slice(0, detected!.defaultLockedPlyCount);
+  for (const fen of [repertoire.rootFen, ...stem.map((s) => s.fenBefore)]) {
+    const node = repertoire.nodes[fen];
+    if (node && node.turn === repertoire.color && node.edges.length > 0) fens.add(fen);
+  }
+  return fens;
+}
+
+/**
  * Find the shortest SAN/UCI move trail from `repertoire.rootFen` to `targetFen` via BFS.
  */
 export function findSanPathToFen(
@@ -1420,8 +1440,9 @@ export async function scanRepertoireGaps(
  *   for interactive selection.
  *
  * Extending an existing repertoire never changes what is there: recorded moves keep their place, comments,
- * marks and cards; everything before the anchor is locked; and a root position that already has your move
- * gets no second one. Without any anchor, building starts at the repertoire's tabiya.
+ * marks and cards; everything before the anchor is locked; and the opening trunk ({@link trunkPositions}) gets
+ * no second move of yours, even if the build starts there or transposes into it. Without any anchor, building
+ * starts at the repertoire's tabiya.
  */
 export async function autoBuildRepertoireBranch(
   opts: AutoBuildBranchOptions,
@@ -1501,6 +1522,8 @@ export async function autoBuildRepertoireBranch(
   );
   ensureNode(startFen);
   for (const step of findSanPathToFen(opts.repertoire, startFen)) lockedPreAnchorFens.add(step.fenBefore);
+
+  const trunkFens = trunkPositions(opts.repertoire, opts.lockedStem);
 
   let topCandidates: RepertoireEdge[] = [];
   let capturedTopCandidates = false;
@@ -1652,10 +1675,14 @@ export async function autoBuildRepertoireBranch(
         return;
       }
 
-      // The first move of an existing repertoire is the user's choice: build behind it, not next to it.
-      const ownRootMoves = fen === rootFen ? (opts.repertoire?.nodes[rootFen]?.edges ?? []) : [];
-      if (ownRootMoves.length > 0) {
-        for (const move of ownRootMoves) await crawl(move.nextFen, ply + 1);
+      // The opening itself is the user's choice: build behind its moves, not next to them.
+      if (trunkFens.has(fen)) {
+        const trunkMoves = opts.repertoire!.nodes[fen]!.edges;
+        for (const move of trunkMoves) {
+          const ranking = ranked.find((c) => c.uci === move.uci);
+          if (ranking) upsertBuiltEdge(node, ranking);
+        }
+        for (const move of trunkMoves) await crawl(move.nextFen, ply + 1);
         return;
       }
 

@@ -169,11 +169,30 @@ export function ensureNodeOnRepertoire(rep: Repertoire, fen: NormalizedFen): Rep
   return node;
 }
 
+/**
+ * Add `edge` to `node`. If the move is already recorded, what the user has there stays (comment, marks,
+ * drawings, sync times): statistics are refreshed, and only empty spots are filled from `edge`.
+ */
 export function upsertEdgeOnNode(node: RepertoireNode, edge: RepertoireEdge): void {
-  const existingIdx = node.edges.findIndex((e) => e.uci === edge.uci);
+  const index = node.edges.findIndex((e) => e.uci === edge.uci);
+  const existing = node.edges[index];
   const cloned = cloneEdge(edge);
-  if (existingIdx >= 0) node.edges[existingIdx] = cloned;
-  else node.edges.push(cloned);
+  if (!existing) {
+    node.edges.push(cloned);
+    return;
+  }
+  const { gameCount, winRate, drawRate, venomScore, evalCp } = cloned;
+  const stats = Object.fromEntries(
+    Object.entries({ gameCount, winRate, drawRate, venomScore, evalCp }).filter(([, v]) => v !== undefined),
+  );
+  const hasDrawings = existing.annotations.arrows.length + existing.annotations.circles.length > 0;
+  node.edges[index] = {
+    ...existing,
+    ...stats,
+    ...(existing.nags.length === 0 ? { nags: cloned.nags } : {}),
+    ...(hasDrawings ? {} : { annotations: cloned.annotations }),
+    ...(!existing.comment && cloned.comment ? { comment: cloned.comment } : {}),
+  };
 }
 
 export function finalizeRepertoireCards(rep: Repertoire, nowDate: Date): void {
@@ -548,10 +567,12 @@ export function createAntiDryEvalDropGate(options: {
     const multiPv = resolveMultiPvEvals(enrichedMove);
     const metrics = computeSharpnessAndCliff(multiPv, drawRate, nextFen);
 
-    const evalLossCp =
-      metrics.isDry || metrics.opponentCliffCp < minOpponentCliffCp
-        ? maxEvalDropCp + 1000
-        : (engine?.evalLossCp ?? rawMove.evalLossCp ?? 0);
-    return { ...engine, evalLossCp };
+    if (metrics.isDry || metrics.opponentCliffCp < minOpponentCliffCp) {
+      return { ...engine, evalLossCp: maxEvalDropCp + 1000 };
+    }
+    // Without an answer from the engine the move is unverified. Say so (the builder leaves it out) instead of
+    // passing it as sound.
+    const evalLossCp = engine?.evalLossCp ?? rawMove.evalLossCp ?? (baseEvaluateMoveDropCp ? undefined : 0);
+    return evalLossCp === undefined ? engine : { ...engine, evalLossCp };
   };
 }

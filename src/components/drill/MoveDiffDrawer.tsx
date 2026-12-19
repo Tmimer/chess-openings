@@ -22,6 +22,13 @@ export interface MoveDiffDrawerProps {
   onPreviewLine?: (uciMoves: string[]) => void;
 }
 
+/** Beyond this one side is simply winning (or mating), and the exact number means nothing. */
+const DECISIVE_GAP_CP = 1000;
+
+function formatPawnGap(cp: number): string {
+  return cp > DECISIVE_GAP_CP ? 'more than 10' : (cp / 100).toFixed(2);
+}
+
 const LEGEND: SquareHighlightKind[] = ['gained-control', 'lost-control', 'opponent-outpost', 'material-lost'];
 
 /**
@@ -123,7 +130,7 @@ export function MoveDiffDrawer({
             {diff.evalDeltaCp > 0 ? (
               <p data-testid="eval-delta">
                 The book move is{' '}
-                <strong className="text-emerald-300">{(diff.evalDeltaCp / 100).toFixed(2)}</strong> pawns better
+                <strong className="text-emerald-300">{formatPawnGap(diff.evalDeltaCp)}</strong> pawns better
                 for you.
               </p>
             ) : (
@@ -133,7 +140,7 @@ export function MoveDiffDrawer({
                 ) : (
                   <>
                     Stockfish rates your move{' '}
-                    <strong className="text-sky-300">{(-diff.evalDeltaCp / 100).toFixed(2)}</strong> pawns better
+                    <strong className="text-sky-300">{formatPawnGap(-diff.evalDeltaCp)}</strong> pawns better
                     than the book move.
                   </>
                 )}{' '}
