@@ -60,67 +60,14 @@ Also checked by hand:
    your browser can read it while the server runs. It was like that before and phones on the LAN rely on it, so it is unchanged.
    Use a token without scopes.
 
-## Morning merge with `feat/overnight-ui`
+## Merge with `feat/overnight-ui` (done)
 
-1. `git merge feat/overnight-ui`. The only conflict is `src/types/contracts.ts`: keep core's version (`git checkout --ours` when merging
-   into this branch). It works as it is at this point.
-2. Restart the backend. `httpx` moved from the dev requirements to `requirements.txt`.
-3. In `src/hooks/useStudyImporter.ts`, replace the `@MERGE_SWAP_TO_CORE` parts and delete the helpers that become unused:
+`feat/overnight-ui` (`2c8a183`) is merged into this branch, and the study import wizard now uses `src/core/studyImport` instead of its
+own copy. The wizard stored conflict answers by position only, so one answer covered every conflict there; it now stores them per move.
 
-```ts
-import { sharedLichessGate } from '../core/lichessGate';
-import {
-  commitStudyMerge,
-  createEmptyRepertoire,
-  fetchLichessStudy,
-  parseStudyPgn as parseCoreStudyPgn,
-  previewStudyMerge,
-} from '../core/studyImport';
+Merged result: 376 vitest, 94 pytest and 27 Playwright tests passing (7 skipped by the suite itself), production build clean.
 
-export const getLichessCooldownRemainingMs = (): number => sharedLichessGate.cooldownRemainingMs;
-
-export const fetchStudyPgn = (studyId: string, opts: FetchStudyPgnOptions = {}) => fetchLichessStudy(studyId, opts);
-
-export const parseStudyPgn = (rawPgn: string, studyId = 'pasted-pgn', sourceUrl = ''): ParsedStudy => {
-  const parsed = parseCoreStudyPgn(rawPgn, { studyId });
-  return { ...parsed, sourceUrl: sourceUrl || parsed.sourceUrl || 'pasted://pgn' };
-};
-
-const emptyTarget = (options: StudyImportOptions, name = ''): Repertoire =>
-  createEmptyRepertoire({ id: globalThis.crypto.randomUUID(), name, side: options.repertoireSide });
-
-export const computeStudyMergePreview = (
-  study: ParsedStudy,
-  existingRepertoire: Repertoire | null,
-  options: StudyImportOptions,
-  personalBook?: PersonalBook | null,
-): StudyMergePreview =>
-  previewStudyMerge(existingRepertoire ?? emptyTarget(options), study, options, { personalBook });
-
-export function applyStudyMerge(
-  study: ParsedStudy,
-  targetRepertoire: Repertoire | null,
-  newRepertoireName: string,
-  options: StudyImportOptions,
-  resolvedConflicts: readonly RepertoireConflict[],
-  personalBook?: PersonalBook | null,
-  now: Date = new Date(),
-): StudyImportApplyResult {
-  const target = targetRepertoire ?? emptyTarget(options, newRepertoireName.trim() || `Study ${study.studyId}`);
-  const { repertoire, summary, newTrainableNodes } = commitStudyMerge(target, study, options, resolvedConflicts, {
-    personalBook,
-    now,
-  });
-  const { conflicts, studyId: _studyId, ...counts } = summary;
-  return {
-    ...counts,
-    repertoire,
-    newlyAddedTrainableNodes: newTrainableNodes,
-    newCardsQueuedCount: newTrainableNodes.length,
-    conflictsResolvedCount: conflicts.length,
-  };
-}
-```
+Restart the backend after switching to this branch. `httpx` moved from the dev requirements to `requirements.txt`.
 
 Good to know while wiring things up:
 
