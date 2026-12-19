@@ -1,0 +1,2 @@
+# Study exports are compared byte for byte; keep them exactly as Lichess sent them.
+tests/fixtures/studies/*.pgn -text

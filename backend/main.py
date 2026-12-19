@@ -15,7 +15,11 @@ Merge semantics (CRDT-style union; commutative, associative, idempotent):
   * Edges        - union by ``uci``; same-uci edges merged field-wise. Order is kept (the first
                    move is the main line): it comes from the copy whose node has the larger
                    ``edgeOrderAt`` (last "make main line"), moves only the other copy has follow.
+  * Comments     - the last edit wins (``commentAt``); without edit times, the longer one.
   * Cards        - ``FSRSCardState`` conflict: newer ``lastReviewMs`` wins.
+  * Personal books - one whole copy wins (most games, then latest sync), including its
+                   ``sealedArchiveMonths``: a month sealed only in the losing copy was never
+                   counted in the winning one, so it must be fetched again.
   Every tie is broken by canonical JSON comparison, so the result never depends
   on argument order. Output is sorted (repertoires by id, node keys); edges keep their order.
 
@@ -42,6 +46,9 @@ from typing import Any
 from fastapi import Body, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict
+
+from lichess_proxy import get_env_lichess_token
+from lichess_proxy import router as lichess_router
 
 JSON = dict[str, Any]
 
@@ -193,7 +200,21 @@ def merge_annotations(a: JSON | None, b: JSON | None) -> JSON:
 
 
 _STATS = ("gameCount", "winRate", "drawRate", "venomScore", "evalCp")
-_SET_FIELDS = ("nags", "annotations", "addedAt")
+_SET_FIELDS = ("nags", "annotations", "addedAt", "comment", "commentAt")
+
+
+def _merge_comment(a: JSON, b: JSON) -> JSON:
+    """``comment`` + ``commentAt`` of the edge whose comment was edited last (possibly: deleted).
+
+    Without edit times the longer comment wins, so ``"A | B"`` beats the ``"A"`` it grew from.
+    """
+
+    def rank(e: JSON) -> tuple[float, int, str]:
+        text = e.get("comment") or ""
+        return (e.get("commentAt") or 0, len(text), text)
+
+    winner = a if rank(a) >= rank(b) else b
+    return {k: winner[k] for k in ("comment", "commentAt") if winner.get(k) is not None}
 
 
 def merge_edges(a: JSON, b: JSON) -> JSON:
@@ -203,8 +224,9 @@ def merge_edges(a: JSON, b: JSON) -> JSON:
     * ``annotations``  - deduped union of arrows / circles.
     * stats fields     - taken together, as one unit, from the edge with the larger
                          ``gameCount`` (missing = lowest); tie -> larger canonical JSON.
+    * ``comment``      - see :func:`_merge_comment`.
     * everything else  - per field: a non-null value beats null; if both are non-null,
-                         the larger canonical JSON wins (e.g. ``comment``).
+                         the larger canonical JSON wins.
     """
 
     def stats(e: JSON) -> JSON:
@@ -226,6 +248,7 @@ def merge_edges(a: JSON, b: JSON) -> JSON:
         if merged[key] is None:
             del merged[key]
     merged.update(stats(a if rank(a) >= rank(b) else b))
+    merged.update(_merge_comment(a, b))
     merged["nags"] = sorted(set(a.get("nags", [])) | set(b.get("nags", [])))
     merged["annotations"] = merge_annotations(a.get("annotations"), b.get("annotations"))
     added = [t for t in (a.get("addedAt"), b.get("addedAt")) if t is not None]
@@ -360,18 +383,17 @@ def merge_repertoires(a: JSON, b: JSON) -> JSON:
 def merge_personal_books(a: JSON, b: JSON) -> JSON:
     """Merge two PersonalBook dicts sharing the same ``id``.
 
-    * Unions ``sealedArchiveMonths`` (sorted, deduped).
-    * Takes the copy with the higher ``(totalGamesIndexed, lastSyncedTimestampMs)``
-      (tie broken by canonical JSON of the book with normalized ``sealedArchiveMonths``).
+    Takes the whole copy with the higher ``(totalGamesIndexed, lastSyncedTimestampMs)`` (tie:
+    canonical JSON). The other copy's sealed months are *not* added: their games are not in the
+    winning copy, and a sealed month is never fetched again.
     """
-    sealed = sorted(set(a.get("sealedArchiveMonths", [])) | set(b.get("sealedArchiveMonths", [])))
 
     def normalize_book(pb: JSON) -> JSON:
         raw_nodes = pb.get("nodes", {}) or {}
         sorted_nodes = {k: raw_nodes[k] for k in sorted(raw_nodes)}
         return {
             **pb,
-            "sealedArchiveMonths": sealed,
+            "sealedArchiveMonths": sorted(set(pb.get("sealedArchiveMonths", []))),
             "nodes": sorted_nodes,
         }
 
@@ -423,29 +445,6 @@ def merge_payloads(a: JSON, b: JSON) -> JSON:
     return out
 
 
-def get_env_lichess_token() -> str | None:
-    """Resolve `LICHESS_API_TOKEN` from environment or backend/.env / root .env."""
-    direct = os.environ.get("LICHESS_API_TOKEN", "").strip()
-    if direct:
-        return direct
-    for candidate in (Path(__file__).parent / ".env", Path(__file__).parent.parent / ".env"):
-        if not candidate.is_file():
-            continue
-        try:
-            for raw_line in candidate.read_text(encoding="utf-8").splitlines():
-                line = raw_line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                if k.strip() == "LICHESS_API_TOKEN":
-                    cleaned = v.strip().strip('"').strip("'").strip()
-                    if cleaned:
-                        return cleaned
-        except OSError:
-            continue
-    return None
-
-
 # --------------------------------------------------------------------------- #
 # SQLite persistence
 # --------------------------------------------------------------------------- #
@@ -456,7 +455,7 @@ def db_path() -> str:
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path())
+    conn = sqlite3.connect(db_path(), timeout=30)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS repertoires ("
         "id TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at REAL NOT NULL)"
@@ -483,12 +482,16 @@ def _load_deleted(conn: sqlite3.Connection) -> dict[str, float]:
 
 def load_state() -> JSON:
     with closing(_connect()) as conn:
+        # One read transaction: a concurrent POST can't slip in between the SELECTs.
+        conn.isolation_level = None
+        conn.execute("BEGIN")
         rows = conn.execute("SELECT body FROM repertoires ORDER BY id").fetchall()
         pb_rows = conn.execute("SELECT body FROM personal_books ORDER BY id").fetchall()
         tok_row = conn.execute(
             "SELECT value FROM app_settings WHERE key = 'lichess_token'"
         ).fetchone()
         deleted = _load_deleted(conn)
+        conn.execute("COMMIT")
     state: JSON = {
         "repertoires": [json.loads(r[0]) for r in rows],
         "personalBooks": [json.loads(r[0]) for r in pb_rows],
@@ -575,7 +578,9 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Retry-After"],
 )
+app.include_router(lichess_router)
 
 
 def _now_ms() -> int:

@@ -1,0 +1,729 @@
+[Event "Smith-Morra Gambit: Introduction"]
+[Date "2022.07.28"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B21"]
+[Opening "Sicilian Defense: Smith-Morra Gambit Accepted, Paulsen Formation"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Introduction"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/UkIy67fy"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[UTCDate "2022.07.28"]
+[UTCTime "00:46:53"]
+[Orientation "white"]
+
+{ The Smith-Morra Gambit is an aggressive way to fight against the Sicilian where White sacrifices a pawn in favor of quick development. As someone who exclusively plays the Smith-Morra against the Sicilian, I would like to share some analysis and recommended lines against the common setups used against the Smith-Morra. } 1. e4 c5 2. d4 { This study is intended to be self-contained, but many of these ideas are from IM Marc Esserman’s (MassterOfMayhem) book Mayhem in the Morra. For certain positions, I will give some basic continuations, but would recommend you buy and read Mayhem in the Morra for deeper analysis on the opening. } 2... cxd4 3. c3 dxc3 4. Nxc3 { This is the starting position of the Smith-Morra Gambit Accepted. Against the vast majority of setups, we will be completing kingside development with Nf3, Bc4, and 0-0. } { [%cal Gg1f3,Gf1c4,Ge1g1] } 4... Nc6 5. Nf3 e6 6. Bc4 a6 7. O-O { Now that we have completed our kingside development and castled, classical theory states that we should bring the queen to e2 and the rooks to the d and c files.
+As a kid, I was incorrectly taught to play this development scheme against every setup. Against certain setups, this is just too slow and allows Black to castle and safely consolidate into a dull position where they are still up a pawn in material. } { [%cal Ga1c1,Gf1d1,Gd1e2,Gc1e3,Gc1f4,Gc1g5] } 7... d6 { Instead, we must often be thinking about the thematic sacrifice Nd5 if we want to play for an advantage, especially in positions where Black doesn't play d6. } (7... b5 8. Bb3 Nge7 9. Bg5 f6 10. Be3 Ng6 { Position from Chapter 23 } 11. Nd5! { The best move in the position! }) 8. Qe2 Nf6 9. Rd1 Qc7 10. Bf4 { Depending on the variation and opponent's setup, we will develop the dark-squared bishop to either e3, f4, or g5. } 10... Be7 11. Rac1 { We have finally completed the development of all our minor and major pieces, whereas Black hasn't even castled yet. Now that we have a general idea of where we want to develop our pieces, we can look at specific lines and setups. } *
+
+
+[Event "Smith-Morra Gambit: Table of Contents"]
+[Date "2020.08.12"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B21"]
+[Opening "Sicilian Defense: Smith-Morra Gambit Accepted, Paulsen Formation"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Table of Contents"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/Fui4oD2o"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[UTCDate "2020.08.12"]
+[UTCTime "10:11:53"]
+[Orientation "white"]
+
+1. e4 c5 2. d4 cxd4 3. c3 { [%cal Gd4c3,Rd4d3,Rg8f6,Rd7d5] } 3... dxc3 { If Black chooses to decline the gambit, they will usually opt for one of the following 3 moves: } (3... d3 { Push Variation }) (3... Nf6 { Alapin Formation }) (3... d5 { Scandinavian Formation }) 4. Nxc3 { Starting position of the Smith-Morra Gambit Accepted. Here, Black can choose from a variety of different setups. } 4... Nc6 (4... e5? { Early e5: Chapter 10 }) (4... g6 { Dragon Variation: Chapter 11 }) (4... e6 5. Nf3 a6 6. Bc4 b5 7. Bb3 { Kan Formation with b5: Chapters 12-19 } 7... Nc6 (7... Bb7 8. O-O Nc6 (8... b4 9. Nd5! { "Into the Deep" }) (8... d6 9. Ng5!) 9. a4!) (7... d6 8. O-O { Chicago Defense (Ra7 - Rd7 Setups) } { [%cal Ga8a7,Ga7d7] }) 8. O-O Na5) (4... d6 5. Nf3 e6 6. Bc4 Be7 7. O-O Nf6 8. Qe2 { Nbd7 Systems } { [%cal Gb8d7] } 8... a6 9. Rd1 b5 { Finegold Defense }) 5. Nf3 e6 (5... d6 6. Bc4 a6 7. O-O Nf6 { Taylor Defense: Chapters 26-28 }) 6. Bc4 a6 (6... d6 { Scheveningen Formations: Chapters 29-34 }) (6... Qc7 7. O-O Nf6 { Siberian Trap: Chapters 3-9 } { [%csl Gh2][%cal Gf6g4,Gg4h2,Gc7h2,Gc6d4] }) 7. O-O Nge7 { Nge7 Systems: Chapters 20-25 } 8. Bg5 *
+
+
+[Event "Smith-Morra Gambit: Siberian Trap"]
+[Date "2021.05.13"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B21"]
+[Opening "Sicilian Defense: Smith-Morra Gambit Accepted, Siberian Variation, Siberian Trap"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Siberian Trap"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/UpmHD6H3"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "r1b1kb1r/ppqp1ppp/2n1pn2/8/2B1P3/2N2N2/PP3PPP/R1BQ1RK1 w kq - 0 1"]
+[SetUp "1"]
+[UTCDate "2021.05.13"]
+[UTCTime "16:54:15"]
+[Orientation "black"]
+[ChapterMode "gamebook"]
+
+1. Qe2? { If you're familiar with the Smith-Morra, you've probably heard about the infamous Siberian Trap. Unfortunately for me, my first experience against this trap was in an OTB tournament game, which I quickly lost after having to give up my queen for a knight.
+Hopefully for you, this study will prevent you from falling for this trap in a game. } 1... Ng4 { The signature move of the Siberian trap: Ng4!
+Now White cannot move the knight on f3 without getting checkmated by Qxh2#. } 2. h3?? { White falls for the Siberian Trap!
+Find the winning move for Black. } 2... Nd4! { To avoid checkmate, White's best option is to give up the queen and play hxg4. } 3. Qd3 { Find the mate in 2. } (3. Nxd4 Qh2#) (3. hxg4 Nxe2+ 4. Bxe2) 3... Nxf3+ 4. Qxf3 Qh2# *
+
+
+[Event "Smith-Morra Gambit: Beating the Siberian Trap"]
+[Date "2021.05.13"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B21"]
+[Opening "Sicilian Defense: Smith-Morra Gambit Accepted, Siberian Variation"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Beating the Siberian Trap"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/qJEirO5T"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[UTCDate "2021.05.13"]
+[UTCTime "16:22:51"]
+[Orientation "white"]
+
+{ For the Siberian trap, you should be careful if you see an early Qc7 accompanied with Nf6. Make sure to calculate your continuation against Ng4 (usually Nd5 or Nb5) before playing a typical move like Qe2.
+
+For more in-depth analysis, see Mayhem in the Morra (Chapter 1: Siberian Wilderness). } 1. e4 c5 2. d4 cxd4 3. c3 dxc3 { It can be easy to fall into the Siberian Trap, especially since there are several different positions from which it can occur.
+For example, the Siberian Trap can arise from the Smith-Morra Declined: } (3... d3 4. Bxd3 Nc6 5. c4 e6 6. Nf3 Qc7 7. Nc3 a6 8. O-O Nf6 9. Qe2 Ng4 10. Nd5! { Chapter 6 } (10. h3?? Nd4)) 4. Nxc3 e6 5. Nf3 Nc6 { In the standard Siberian Trap position, we play Nb5 as a response to Ng4. For this reason, Black may often first play a6 to prevent Nb5, but then we have the thematic Nd5! } (5... a6 6. Bc4 Qc7 7. Bb3 Nc6 8. O-O Nf6 9. Qe2 Ng4 10. Nd5! { Chapters 5 } (10. h3?? Nd4)) 6. Bc4 Qc7 { If black first plays 6...Nf6 with the idea of meeting 7.0-0 with 7...Nxe4, you can opt for 7.Qe2 as suggested in Mayhem in the Morra. However, I still like 7.0-0 and playing the following continuation against 7...Nxe4: } (6... Nf6 7. O-O Nxe4!? 8. Nxe4 d5 9. Qe2 dxc4 10. Rd1 Qc7 11. Nd4! Nxd4 12. Rxd4 b5? 13. Bg5 $16) 7. O-O Nf6 8. Nb5! (8. Qe2? Ng4 9. h3?? Nd4 { Standard version of the Siberian Trap }) 8... Qb8 { If Black doesn't play Qb8, then we are winning after Bf4. } (8... Qd8?? 9. Bf4 d6 10. Bxd6 Bxd6 11. Nxd6+ Ke7 12. e5 $16) 9. e5! Ng4 { Black's best option is play Ng4 and a6 instead of capturing the pawn. } (9... Nxe5? 10. Nxe5 Qxe5 11. Re1 { Chapter 7 }) 10. Bf4 a6 { If black doesn't play 10...a6, the key sacrifice to look for is Bxe6! } (10... Ngxe5? 11. Nxe5 Nxe5 12. Bxe6! dxe6 (12... fxe6 13. Qh5+) 13. Rc1 f6 14. Nc7+ Kf7 15. Bxe5 fxe5 16. Qh5+ g6 17. Qf3+ Kg7 18. Ne8+ Kg8 19. Rc7 Qxc7 20. Nxc7 $16) (10... f6? 11. Nd6+ Bxd6 12. exd6 O-O (12... b5 13. Bxe6!) 13. Rc1 b5 14. Bxe6+! dxe6 15. Rxc6 Bd7 16. Rc7 $16) 11. Nd6+ Bxd6 12. exd6 O-O { Here, Black has two main moves b5 and 0-0, which are covered in chapters 8 and 9 respectively. } (12... b5? 13. Bd5!) *
+
+
+[Event "Smith-Morra Gambit: Siberian Trap: a6 Variations"]
+[Date "2022.07.28"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B21"]
+[Opening "Sicilian Defense: Smith-Morra Gambit Accepted, Siberian Variation"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Siberian Trap: a6 Variations"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/bufaKEOq"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/pp1ppppp/8/8/4P3/2N5/PP3PPP/R1BQKBNR b KQkq - 0 4"]
+[SetUp "1"]
+[UTCDate "2022.07.28"]
+[UTCTime "04:07:58"]
+[Orientation "white"]
+
+4... e6 5. Nf3 Nc6 { There are various other move orders that lead to the main position. } (5... a6 6. Bc4 Qc7 7. Bb3 Nc6 8. O-O Nf6 9. Qe2 Ng4 10. Nd5!) 6. Bc4 Qc7 7. O-O a6 8. Bb3 { For this main move order, 8.Re1 and 8.Nd5 are strong alternatives. For more in-depth analysis on both, see Mayhem in the Morra (Chapter 8: Early Bishop Out). } (8. Re1 Nf6?! 9. e5! Ng4 10. Bf4 Bc5 11. Ne4 $16) (8. Nd5!? exd5 9. exd5 Nce7 10. Bb3 d6 11. Re1 Nf6?! 12. Bf4 Bg4 13. Rc1 Qd7 14. h3 Bxf3 15. Qxf3 $16) 8... Nf6 9. Qe2 { Nd5 is still a strong alternative option. } (9. Nd5!? exd5 10. exd5 Be7! (10... Ne5? 11. Nxe5 Qxe5 12. Re1 Ne4 13. Qf3 f5 14. Bf4 Qf6 15. d6 Bxd6 16. Bxd6 Qxd6 17. Qxf5 $16)) 9... Ng4 10. Nd5! (10. h3?? Nd4 { Siberian Trap }) 10... Qb8 (10... exd5 11. exd5+ Nce5 (11... Ne7? 12. d6 Qxd6 13. h3 Nf6 14. Ng5! Nd5 15. Rd1 f6 16. Bxd5 Qe5 17. Bf7+ Kd8 18. Qxe5 fxe5 19. Ne6# { pablitoterrores - felinoguaso (1-0), lichess.org/ojQCXJPy }) 12. Nxe5 Qxe5 (12... Nxe5 13. f4) 13. Qxg4 $16) 11. Bf4 Bd6 (11... d6 12. Nb6 Ra7) 12. Bxd6 Qxd6 13. e5! Ngxe5 14. Nxe5 Nxe5 15. Rfd1 Qb8 16. Nb6 Nc6 (16... Ra7?? 17. Nxc8 Qxc8 18. Qxe5 O-O 19. Rac1) *
+
+
+[Event "Smith-Morra Gambit: Siberian Trap: Morra Declined"]
+[Date "2022.07.28"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B21"]
+[Opening "Sicilian Defense: Smith-Morra Gambit Declined, Push Variation"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Siberian Trap: Morra Declined"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/bcc1PCKL"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/pp1ppppp/8/8/3pP3/2P5/PP3PPP/RNBQKBNR b KQkq - 0 3"]
+[SetUp "1"]
+[UTCDate "2022.07.28"]
+[UTCTime "04:38:57"]
+[Orientation "white"]
+
+{ My one time falling for the Siberian Trap was in the Morra Declined: Push Variation. Even though it's this declined variation tends to be more positional, it is still important to play precisely. } 3... d3 4. Bxd3 Nc6 5. c4 e6 6. Nf3 Qc7 7. Nc3 a6 8. O-O Nf6 9. Qe2 Ng4 10. Nd5! (10. h3?? Nd4 { Siberian Trap }) 10... exd5 (10... Qb8 11. Bf4) (10... Qd8 11. e5 exd5 12. cxd5) 11. exd5+ Ne7 (11... Nce5) 12. h3 Nf6 13. Re1 d6 14. Bf4 Bd7 15. Rac1 *
+
+
+[Event "Smith-Morra Gambit: Standard Siberian Trap: 9...Nxe5"]
+[Date "2022.08.05"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Standard Siberian Trap: 9...Nxe5"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/YhDFhtnQ"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rqb1kb1r/pp1p1ppp/2n1pn2/1N2P3/2B5/5N2/PP3PPP/R1BQ1RK1 b kq - 0 9"]
+[SetUp "1"]
+[UTCDate "2022.08.05"]
+[UTCTime "22:25:27"]
+[Orientation "white"]
+
+9... Nxe5? 10. Nxe5 Qxe5 { Most people will play Qxe5 here, but it's worth noting a6 as a move. } (10... a6 11. Bf4! axb5 12. Bxb5 Qa7 13. Rc1 Be7?? 14. Rxc8+! Rxc8 15. Bxd7+ { NM Hangemhigh - rubber007Duck, 1-0, -, https://lichess.org/yFhSVyid }) 11. Re1 Qb8 (11... Qc5 12. Bf1 a6 (12... Nd5 13. Bg5! Be7 14. Rc1 Qb6 15. Bxe7 Nxe7 16. Nc7+) (12... d5 13. Be3 Qe7 14. Rc1) 13. Be3 Qc6 14. Na7? Qc7 15. Rc1 Qd8 16. Qc2! Bb4 17. Nxc8 Bxe1 18. Bb6) 12. Qd4 d6 { The idea here is to centralize our queen and play Bf4. While Nh5 prevents an immediate Bf4, white has multiple options to maintain an advantage. } (12... Nh5!? 13. Bg5 (13. Qh4 a6 14. Qxh5 axb5 15. Rxe6+! dxe6 16. Bxb5+ Bd7 17. Bxd7+ Kxd7 18. Qxf7+) 13... a6 14. Qb6! f6 15. Nc7+ Kf7 16. Rac1 fxg5 17. Nxe6 dxe6 18. Rxe6) (12... a6 13. Bf4 d6 (13... axb5 14. Bxb8 bxc4 15. Bd6 Bxd6 16. Qxd6 Ra6 17. Qb4) 14. Bxd6 Bxd6 15. Nxd6+ Ke7? 16. Nf5+ Kf8 17. Qd8+ Ne8 18. Qe7+ Kg8 19. Qxe8#) 13. Bf4 e5 (13... Be7 14. Nxd6+ Kf8 15. Nb5 { PenguinBlue - Macan_laut, 1-0, -, https://lichess.org/HgAOAOzK }) 14. Rxe5+! dxe5 (14... Be6 15. Bxe6 dxe5 (15... fxe6 16. Rxe6+) 16. Bxe5 Qd8 17. Nc7+ Ke7 18. Qc5+ Qd6 19. Qxd6#) (14... Be7 15. Rxe7+ Kxe7 16. Bxd6+) 15. Bxe5 *
+
+
+[Event "Smith-Morra Gambit: Standard Siberian Trap: 12...b5"]
+[Date "2022.08.05"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Standard Siberian Trap: 12...b5"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/BrqgUh3Y"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rqb1kb1r/pp1p1ppp/2n1pn2/1N2P3/2B5/5N2/PP3PPP/R1BQ1RK1 b kq - 0 9"]
+[SetUp "1"]
+[UTCDate "2022.08.05"]
+[UTCTime "22:25:37"]
+[Orientation "white"]
+
+9... Ng4 10. Bf4 a6 (10... Ngxe5?? 11. Nxe5 Nxe5 12. Bxe6! dxe6 (12... fxe6 13. Qh5+ g6 14. Qxe5 Qxe5 15. Bxe5 Rg8 16. Nc7+) 13. Rc1 f6 14. Nc7+ Kf7 15. Bxe5 fxe5 16. Qh5+ g6 17. Qf3+ Kg8 18. Nxa8 Qxa8 19. Rc7) (10... f6? 11. Nd6+ Bxd6 12. exd6 O-O 13. Rc1) 11. Nd6+ Bxd6 12. exd6 b5 13. Bd5! exd5 (13... Bb7? 14. Bxc6 Bxc6 15. Nd4!) (13... Qb6 14. Rc1 Bb7 (14... exd5 15. Qe2+! Nge5 16. Rxc6!) 15. Bxc6 Bxc6 16. Nd4!) 14. Re1+ Kf8 15. Ng5! Nf6 (15... Nh6 16. Re7) 16. Re7 Qb6 (16... Nd8 17. Qe2 h6?? 18. Re8+ Nxe8 19. Qe7+ Kg8 20. Qxe8#) (16... Nxe7 17. dxe7+ Kxe7 18. Bxb8 Rxb8) 17. Rxf7+ Kg8 18. Qe2! *
+
+
+[Event "Smith-Morra Gambit: Standard Siberian Trap: 12...0-0"]
+[Date "2022.08.05"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Standard Siberian Trap: 12...0-0"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/xyCurcGE"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rqb1kb1r/pp1p1ppp/2n1pn2/1N2P3/2B5/5N2/PP3PPP/R1BQ1RK1 b kq - 0 9"]
+[SetUp "1"]
+[UTCDate "2022.08.05"]
+[UTCTime "22:25:44"]
+[Orientation "white"]
+
+9... Ng4 10. Bf4 a6 11. Nd6+ Bxd6 12. exd6 O-O 13. h3 Nf6 (13... b5? 14. Bd5! exd5 15. hxg4) 14. Ne5 Nb4 (14... Nxe5? 15. Bxe5 Ne8) (14... b5? 15. Nxc6 dxc6 16. d7 Qxf4 17. d8=Q) (14... Ne8) 15. Bb3 Nbd5 16. Bg3 *
+
+
+[Event "Smith-Morra Gambit: Early e5"]
+[Date "2022.07.28"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Early e5"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/7hi8Tigi"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/pp1ppppp/8/8/4P3/2N5/PP3PPP/R1BQKBNR b KQkq - 0 4"]
+[SetUp "1"]
+[UTCDate "2022.07.28"]
+[UTCTime "16:31:12"]
+[Orientation "white"]
+
+{ In this chapter, we will cover 4...e5. From my OTB and online games, this move occurs especially often facing lower rated opponents. } 4... e5? { It's hard to justify 4...e5 but maybe the idea is to allow Black to play Nf6 while preventing e5, which would kick away the knight from f6. } (4... Nf6? 5. e5! Ng8 6. Nf3 $16) 5. Nf3 { The issue with e5 is it leave a massive hole on d5, and it also weakens the f7-square as the a2-g8 diagonal can no longer be blocked by a pawn on e6. We can target this f7 weakness with moves like Ng5, Bc4, and even Qb3 or Qd5. } 5... Nc6 (5... d6 6. Bc4 Nc6 (6... Nf6 7. Ng5! d5 (7... Be6 8. Nxe6 fxe6 9. Bxe6) 8. Nxd5 Nxd5 (8... Be6 9. Nxe6 fxe6 10. Nxf6+ Qxf6 11. Qb3) 9. Bxd5) (6... Be7 7. Qb3!) (6... Be6 7. Bxe6 fxe6 8. Qb3! Qd7 9. Ng5) (6... h6?? 7. Bxf7+! Kxf7 8. Nxe5+ dxe5 9. Qxd8) (6... Bg4?? 7. Bxf7+! Kxf7 8. Nxe5+ Ke8 9. Nxg4) 7. Ng5! { Transposes to Nc6 first }) 6. Bc4 Nf6 (6... d6 7. Ng5 Nh6 8. Qh5 g6 9. Qf3 f6 10. Ne6 Bxe6 11. Bxe6 Nd4 12. Qh3 Nc2+ 13. Kd1 Nxa1 14. Bxh6 Bxh6 15. Qxh6 Qe7 16. Nd5! $16) (6... Bb4 7. Ng5 Nh6 8. O-O O-O) (6... h6 7. Qb3! Qe7 8. Nd5 Qd6 9. O-O Na5 10. Qc3) (6... Be7?? 7. Qd5!) 7. Ng5 d5 *
+
+
+[Event "Smith-Morra Gambit: Dragon Variation"]
+[Date "2022.07.30"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Dragon Variation"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/BPCHGY8Q"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/pp1ppppp/8/8/4P3/2N5/PP3PPP/R1BQKBNR b KQkq - 0 4"]
+[SetUp "1"]
+[UTCDate "2022.07.30"]
+[UTCTime "03:14:49"]
+[Orientation "white"]
+
+{ In this chapter, we will cover the Dragon, which is characterized by the move g6. In terms of frequency, I find this move occurs occasionally.
+
+In this variation, Black will usually try to set up the dragon formation with g6, Bg7, d6, and Nc6 in some order. For more in-depth analysis, see Mayhem in the Morra (Chapter 6: Slaying the Dragon). } 4... g6 5. Nf3 Bg7 (5... Nc6 6. Bc4 d6 7. Qb3 e6 8. Bf4) 6. Bc4 Nc6 (6... d6? 7. Qb3 e6 8. Bf4 Nc6 9. Nb5) (6... e6? 7. Nb5! d5 8. exd5 a6 9. dxe6 Qxd1+ 10. Kxd1 axb5 11. exf7+ Kf8 12. fxg8=Q+ Rxg8 13. Bxg8 Kxg8) 7. e5! Nxe5 (7... e6?! 8. Nb5 Nxe5 9. Qd6 Nxf3+ 10. gxf3 Qe7 11. Nc7+ Kd8 12. Qxe7+ Nxe7 13. Nxa8) (7... Nh6! 8. O-O O-O 9. Bf4 Ng4 (9... Nf5 10. g4 Nh6 11. h3 Kh8 12. Qd2 Ng8) 10. Re1 Qa5 11. Qe2 a6 12. h3 Nh6 13. Rad1 b5 14. Bb3) 8. Nxe5 Bxe5 9. Bxf7+ Kxf7 10. Qd5+ Kg7 (10... e6?? 11. Qxe5 Qf6 (11... Nf6 12. Nb5) 12. Qg3) (10... Kf6?? 11. Bg5+! Kxg5 12. Qxe5+ Kh6 13. Qxh8) 11. Qxe5+ Nf6 12. O-O d6 13. Qe2 *
+
+
+[Event "Smith-Morra Gambit: Overview: Kan Formation with b5"]
+[Date "2022.07.30"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B21"]
+[Opening "Sicilian Defense: Smith-Morra Gambit Accepted, Kan Formation"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Overview: Kan Formation with b5"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/wlxoIs1U"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/pp1ppppp/8/8/4P3/2N5/PP3PPP/R1BQKBNR b KQkq - 0 4"]
+[SetUp "1"]
+[UTCDate "2022.07.30"]
+[UTCTime "03:14:33"]
+[Orientation "white"]
+
+{ In Chapters 12-19, we will cover setups that involve the moves e6, a6, and b5 without Nge7. In terms of the frequency of each variation, the ones in chapter 13 and 14 are much more common compared to the ones in chapters 15-19. } 4... e6 5. Nf3 a6 { Black adopts the Kan formation, placing pawns on e6 and a6. } 6. Bc4 b5 7. Bb3 Bb7 { The only common lines I don't remember being covered in Mayhem in the Morra are these variations with Nc6+Bb7 (chapter 13) and Nc6->Na5 (chapter 14). } (7... Nc6 8. O-O Na5 9. Re1 { Chapter 14: Early Na5 }) (7... d6 8. O-O Nc6 (8... Ra7 9. Be3 Rd7 10. Nd4) 9. Qe2 Ra7 10. Be3 Rd7 11. a4! { Mayhem in the Morra (Chapter 5: Chicago Defense) }) 8. O-O Nc6 { For more details on 8...d6 and 8...b4, see Mayhem in the Morra (Chapter 4: Into the Deep). } (8... b4 9. Nd5! exd5 10. exd5 Bd6 (10... d6 11. Qd4) 11. Re1+) (8... d6 9. Ng5!) 9. a4! $146 b4 10. Nd5 Na5 11. Bg5 f6 12. Ne5! *
+
+
+[Event "Smith-Morra Gambit: Kan Formation: Main Variation"]
+[Date "2022.07.28"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Kan Formation: Main Variation"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/7iQ0q1j1"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/3p1ppp/p3p3/1p6/4P3/1BN2N2/PP3PPP/R1BQK2R b KQkq - 1 7"]
+[SetUp "1"]
+[UTCDate "2022.07.28"]
+[UTCTime "15:46:34"]
+[Orientation "white"]
+
+7... Bb7 { Nc6 first transposes after 8...Bb7. We will cover 8...Na5 in the next chapter. } (7... Nc6 8. O-O Bb7 (8... Na5 9. Re1 Bb7 10. Bd5! Ne7 (10... Nc6 11. Bf4 Nf6 12. Bb3 Be7 13. e5 Nh5 14. Be3 g6 (14... O-O 15. g4) 15. Bh6) (10... Nf6 11. Bxb7 Nxb7 12. e5 Ng8 (12... Ng4 13. h3 Nh6 14. Bxh6 gxh6) 13. Ng5) (10... Be7 11. Bxb7 Nxb7 12. Qd4 f6 13. e5) 11. Bxb7 Nxb7 12. a4 b4 13. Nd5)) 8. O-O Nc6 9. a4! $146 { While Marc usually plays 9.Re1, I prefer 9.a4. Another interesting idea is to play Nd5 immediately. } (9. Re1 Bc5!? (9... Na5 10. Bd5!) 10. Nd5 Nge7 11. Bg5 O-O?? (11... f6?? 12. Bxf6 gxf6 13. Nxf6+ Kf7 14. Nxd7 Ba7 15. Ng5+ { IM MassterofMayhem - FM factorial14, 1-0, lichess.org/vMwfFHqK }) 12. Nf6+! gxf6 13. Bxf6 Qb6 14. Ng5 Bxf2+ 15. Kh1 Bh4 16. Qh5 Bxg5 17. Qxg5+ Ng6 18. Qh6 { IM MassterofMayhem - IM TheMigos, 1-0, https://lichess.org/4QvJdU7v#26 }) (9. Nd5!? Na5 10. Bg5 f6 11. Ne5!) 9... b4 10. Nd5 Na5 (10... exd5 11. exd5 Na5 (11... Nce7 12. d6 Nc6 13. Re1+) 12. Re1+ Be7 13. d6) (10... Nge7 11. Bg5 f6 12. Bf4 (12. Bxf6 exd5 (12... gxf6 13. Nxf6+ Kf7 14. Nxd7)) 12... Rc8 13. Nh4) 11. Bg5 f6 (11... Be7 12. Nxe7 Nxe7 13. Bc2) (11... Ne7? 12. Ne5!) 12. Ne5! { We give Black the option of capturing any one of our minor pieces. Our main idea behind 12.Ne5 is our immediate threat of Qh5. } 12... Bxd5! { Most opponents will not find the sequence of only moves, which starts with Bxd5. } (12... g6?? 13. Nxf6+ Nxf6 14. Bxf6 Be7 (14... Qxf6?? 15. Qxd7#) 15. Bxh8) (12... exd5? 13. Qh5+ g6 14. Nxg6 hxg6 15. Qxg6+! Ke7 16. exd5! Nxb3 17. Rfe1+ Kd6 18. Bf4+ Kc5 19. Be3+ Kd6 20. Rac1! Nxc1 21. Bf4+ Kc5 22. Rxc1+ Kb6 23. Be3+ Ka5 24. d6! Bxd6 25. Qf5+ Be5 26. Rc5+ Kb6 27. a5+ Ka7 28. Rc8+ Qb6 29. axb6#) (12... fxg5? 13. Qh5+ g6 14. Nxg6 Nf6 15. Nxf6+ Qxf6 16. Nxh8+ Kd8 17. Bc2) (12... Ne7?? 13. Qh5+ Ng6 (13... g6?? 14. Nxf6#) 14. Nxg6 fxg5 15. Nxh8+ g6 16. Qxh7 Qe7 17. Nxe7) (12... h5? 13. Rc1! exd5 14. Bxd5 fxg5 15. Bf7+ Ke7 16. Ng6+ Kxf7 17. Nxh8+ Ke7 18. Qxh5 Nh6 19. h4!) 13. exd5 Nxb3 (13... fxg5?? 14. dxe6 dxe6 15. Qf3! Nf6) 14. dxe6 dxe6 15. Qxb3 Qd5 16. Nc4 fxg5 (16... Qxg5? 17. Nb6) 17. Rad1 Qf5 18. Rfe1 Nf6?? 19. Re5 Qg4 20. Ne3 Qh5 21. Qxe6+ Be7 22. Qxe7# *
+
+
+[Event "Smith-Morra Gambit: Kan Formation: Early Na5"]
+[Date "2025.12.24"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Kan Formation: Early Na5"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/CpVSGJnb"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/3p1ppp/p3p3/1p6/4P3/1BN2N2/PP3PPP/R1BQK2R b KQkq - 1 7"]
+[SetUp "1"]
+[UTCDate "2025.12.24"]
+[UTCTime "20:45:22"]
+[Orientation "white"]
+
+7... Nc6 8. O-O Na5 9. Re1 Nxb3 { I thought Bb7 was covered in the book but I can't remember where. } (9... Bb7 10. Bd5! Ne7 (10... Nc6) (10... Nf6) (10... Be7) (10... Bxd5? 11. exd5 Nf6 12. Bg5) (10... exd5?? 11. exd5+ Be7 12. d6)) 10. Qxb3 Bb7 11. a4 b4 12. Nd5 Bd6 13. Bg5 f6 14. Bh4 exd5 15. e5 Be7 16. exf6 gxf6 17. Qxb4 *
+
+
+[Event "Smith-Morra Gambit: Into the Deep: 8...b4 10...d6"]
+[Date "2022.08.05"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Into the Deep: 8...b4 10...d6"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/XVcGJhJs"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rn1qkbnr/1b1p1ppp/p3p3/1p6/4P3/1BN2N2/PP3PPP/R1BQ1RK1 b kq - 3 8"]
+[SetUp "1"]
+[UTCDate "2022.08.05"]
+[UTCTime "22:27:02"]
+[Orientation "white"]
+
+8... b4 9. Nd5 exd5 10. exd5 d6 11. Qd4 (11. Re1+ Be7 12. Nd4 Kf8 (12... Nd7 13. Nf5 Ne5 14. f4 Ng6 15. Qd4 Nf6? 16. Nxg7+ Kf8 17. Nf5) (12... g6?? 13. Qf3) (12... Nf6?? 13. Nf5) 13. Bf4 g6? 14. Qf3 Kg7 15. Nc6 Bxc6 16. dxc6 Ra7? 17. Be3) 11... Nf6 (11... Nd7 12. Re1+ Ne7 13. Qxb4) (11... a5?? 12. Re1+ Ne7 13. Ba4+ Nd7 14. Bf4) 12. Qxb4 Bc8 (12... Qc7 13. Bf4 a5 14. Rfe1+) (12... Bxd5) 13. Be3 *
+
+
+[Event "Smith-Morra Gambit: Into the Deep: 8...b4 10...Bd6"]
+[Date "2022.08.05"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Into the Deep: 8...b4 10...Bd6"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/C5Nsh6N5"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rn1qkbnr/1b1p1ppp/p3p3/1p6/4P3/1BN2N2/PP3PPP/R1BQ1RK1 b kq - 3 8"]
+[SetUp "1"]
+[UTCDate "2022.08.05"]
+[UTCTime "22:27:07"]
+[Orientation "white"]
+
+8... b4 9. Nd5 exd5 10. exd5 Bd6 11. Re1+ Kf8 (11... Ne7?? 12. Ng5! O-O (12... h6 13. Qh5) 13. Qh5 h6 14. Ne4 Qb6 15. Be3 Qc7 16. Bxh6 Bxh2+ (16... gxh6 17. Qxh6 f6 18. Ng5 fxg5 19. Rxe7 Bxe7 20. d6+ Rf7 21. Qg6+ Kh8 22. Bxf7) 17. Kh1 Qe5 18. Bg5!) 12. Qd4 a5 (12... Nf6 13. Nh4 Qc7 (13... Kg8 14. Nf5 Bf8 15. Bh6 g6 16. d6 gxf5 17. Re7 Bxe7 18. dxe7 Qxe7 19. Qh4) 14. Qxf6! gxf6 15. Bh6+ Kg8 16. Re8+ Bf8 17. Rxf8#) (12... Qf6 13. Ne5 (13. Qe4)) 13. Bg5 Nf6 14. Nd2 *
+
+
+[Event "Smith-Morra Gambit: Into the Deep: 8...d6"]
+[Date "2022.07.29"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Into the Deep: 8...d6"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/Iuqz3yHd"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/3p1ppp/p3p3/1p6/4P3/1BN2N2/PP3PPP/R1BQK2R b KQkq - 1 7"]
+[SetUp "1"]
+[UTCDate "2022.07.29"]
+[UTCTime "18:04:11"]
+[Orientation "white"]
+
+7... Bb7 { If Black tries to get tricky with move order, we should just play in standard classical fashion as if against playing the typical Scheveningen setup. } (7... d6 8. O-O Nc6 9. Qe2 { We play Qe2 here to maintain a consistent move order in case our opponent plays the Chicago Defense. } 9... Bb7 (9... Ra7 10. Be3 { Chicago Defense }) 10. Rd1 Qc7 11. Bf4 Nf6 12. Rac1) 8. O-O d6 9. Ng5 Nf6 10. e5! *
+
+
+[Event "Smith-Morra Gambit: Chicago Defense"]
+[Date "2022.07.30"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B21"]
+[Opening "Sicilian Defense: Smith-Morra Gambit Accepted, Chicago Defense"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Chicago Defense"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/07joYzlc"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/3p1ppp/p3p3/1p6/4P3/1BN2N2/PP3PPP/R1BQK2R b KQkq - 1 7"]
+[SetUp "1"]
+[UTCDate "2022.07.30"]
+[UTCTime "03:29:16"]
+[Orientation "white"]
+
+7... d6 8. O-O Nc6 { 8...Ra7 is covered in the next chapter. } (8... Ra7 9. Be3 Rd7) 9. Qe2 Ra7 10. Be3 Rd7 11. a4! { Marc has shown a4 on his stream as an improvement over Rfd1, which was the old move given in Mayhem in the Morra (Chapter 5). } (11. Rfd1 Be7 12. Nxb5 axb5 13. Qxb5 Bb7 14. Ba4 Nf6 15. Nd4 Nxd4 16. Qxb7) 11... b4 12. Nd5 exd5 13. exd5 Ne5 (13... Nce7 14. a5) 14. a5 *
+
+
+[Event "Smith-Morra Gambit: Chicago Defense: Early Ra7"]
+[Date "2022.07.30"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Chicago Defense: Early Ra7"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/5h0mRnhr"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/3p1ppp/p3p3/1p6/4P3/1BN2N2/PP3PPP/R1BQK2R b KQkq - 1 7"]
+[SetUp "1"]
+[UTCDate "2022.07.30"]
+[UTCTime "03:29:19"]
+[Orientation "white"]
+
+7... d6 8. O-O Ra7 9. Be3 Rd7 10. Nd4! Bb7 (10... Nf6 11. f4 e5 12. Nf3) 11. f4 Nf6 (11... Nc6 12. Nxe6! fxe6 13. Bxe6 Re7 14. f5 Nf6 15. Nd5 (15. a4 b4 16. Nd5)) 12. f5 e5 13. Ne6! fxe6 14. fxe6 Rc7 (14... Re7?? 15. Rxf6!) 15. Bb6 Be7 16. Rc1 Rxc3 17. Bxd8 Rxc1 18. Qxc1 *
+
+
+[Event "Smith-Morra Gambit: Overview: Nge7 Systems"]
+[Date "2022.07.29"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B21"]
+[Opening "Sicilian Defense: Smith-Morra Gambit Accepted, Paulsen Formation"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Overview: Nge7 Systems"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/V9yNQKdi"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/pp1ppppp/8/8/4P3/2N5/PP3PPP/R1BQKBNR b KQkq - 0 4"]
+[SetUp "1"]
+[UTCDate "2022.07.29"]
+[UTCTime "02:13:54"]
+[Orientation "white"]
+
+{ In chapters 29-35, we will cover Nge7 systems, where black has a pawn on e6 but not d6, similar to the Kan formation. In terms of frequency, this type of setup seems to occur more frequently among higher rated opponents. } 4... e6 5. Nf3 Nc6 { Black may also instead opt to bring out the dark-squared bishop early. Since 5...Bc5 is much less common than 5...Bb4, I won't be discussing it in this study. For more details on 5...Bc5, see Mayhem in the Morra (Chapter 8). } (5... Bb4 6. Qd4! { Chapter 24 }) (5... Bc5 6. Bc4 Ne7 7. O-O O-O 8. e5) 6. Bc4 a6 { While Black can still opt to bring out the dark-squared bishop, they can also play the immediate Nge7. } (6... Nge7 7. O-O Ng6 8. h4!? $146) (6... Bb4 7. O-O Nge7 8. Qc2!?) (6... Bc5 7. O-O Nge7 8. e5) (6... Nf6 { Transposition to Chapter 4: Beating the Siberian Trap }) 7. O-O Nge7 { Black aims to complete kingside development with Ng6, Be7, and 0-0 while also shutting down the move e5. } 8. Bg5 { To unpin the knight, Black has to damage the kingside pawn structure by committing to either f6 or h6.
+For a more in-depth analysis on both positions, see Mayhem in the Morra (Chapter 7). } 8... h6 (8... f6 9. Be3 b5 (9... Ng6 10. Bb3 Be7 11. Na4!) 10. Bb3 Ng6 11. Nd5!) 9. Be3 b5 (9... Ng6 10. Bb3 Be7 11. Na4!) 10. Bb3 Ng6 11. Nd5! *
+
+
+[Event "Smith-Morra Gambit: Early Nge7"]
+[Date "2022.07.29"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Early Nge7"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/cffpoD3c"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/pp1ppppp/8/8/4P3/2N5/PP3PPP/R1BQKBNR b KQkq - 0 4"]
+[SetUp "1"]
+[UTCDate "2022.07.29"]
+[UTCTime "02:47:50"]
+[Orientation "white"]
+
+4... e6 5. Nf3 Nc6 6. Bc4 Nge7 7. O-O { Mayhem in the Morra gives 7.Bg5, but I recommend 7.0-0 due to the following continuation. For more details on Bg5, see Mayhem in the Morra (Chapter 7). } (7. Bg5 h6! 8. Nb5 d5 9. exd5 (9. Bf4!? Ng6! 10. exd5 (10. Nc7+ Ke7 11. Bg3 dxc4 $15) 10... Nxf4 11. dxc6 Bb4+ 12. Kf1 $15) 9... hxg5 10. dxc6 (10. dxe6!? Bxe6! 11. Nd6+ Qxd6 12. Qxd6 Rd8 13. Qc5 Nf5 14. Qb5?! (14. Bxe6 Bxc5 15. Bxf5 $15) 14... Bb4+ 15. Kf1 Nd6 16. Qxg5 Bxc4+ 17. Kg1 O-O) 10... Nxc6 11. Qxd8+ Kxd8 12. O-O-O+ Ke7 13. Nxg5 g6! $15 { Threatening Rh4 followed by Bh6 } { [%cal Gh8h4,Gf8h6] }) 7... Ng6 { 7...a6 transposes to the main line. } (7... a6 8. Bg5) 8. h4!? $146 { You can also play 8.Nb5 but opponents are more likely to be booked up on this move compared to h4. The idea is to play 9.Nd6+ which wins the bishop pair. } (8. Nb5 { The critical line is where Black does not give up the bishop pair after 8...d6 9.Bg5 Qd7. } 8... d6 (8... a6 9. Nd6+ Bxd6 10. Qxd6 Qe7 11. Qg3 O-O 12. h4) (8... Be7 9. Nd6+ Bxd6 10. Qxd6) (8... d5?? 9. exd5 exd5 10. Qxd5 Be6 11. Qxd8+ Rxd8 12. Nc7+ Kd7 13. Nxe6 fxe6 14. Ng5 $16) 9. Bg5 Qd7! (9... Be7 10. Bxe7 Kxe7 (10... Qxe7? 11. Nxd6+) 11. Qd2 a6 12. Nbd4) (9... f6 10. Be3 a6 11. Nbd4 Nxd4? 12. Nxd4 d5 13. exd5 exd5 14. Bb3 $16) 10. Nbd4 h6 11. Be3 a6 12. Nxc6 bxc6 13. h4 h5 14. Bg5 Be7 15. Bxe7 Qxe7 16. Bb3 Bd7 17. g3 c5 18. Re1 Rd8 19. Re3 Bb5 20. a4 Bc6 21. Qe2 a5 22. Bc4 Qc7 23. b3 Ne5 24. Nxe5 dxe5 25. Rc1 Qb6 26. Bb5 Rd4 27. Bxc6+ Qxc6 28. Qb5 Qxb5 29. axb5 O-O 30. Rxc5 f6 { Yoo, Christopher Woojin - Perez Ponsa, F., 1/2-1/2, St Louis Winter B 2019, https://lichess.org/p9RN64tK }) 8... Nxh4 { If Black doesn't take the pawn, we will usually just march the pawn down to h6 in AlphaZero style. } (8... Be7 9. h5 Nge5 10. Nxe5 Nxe5 11. Be2 O-O 12. h6 (12. Be3 b6 13. f4 Nc6 14. h6) 12... g5 13. a4 b6 14. b4 Bxb4? 15. Qd4) (8... Nge5 9. Nxe5 Nxe5 10. Be2 Qxh4 11. Nb5 Qd8? 12. Bf4 a6 13. Qa4 $16) (8... h5 9. Bg5 Be7 10. Nb5 O-O (10... Bxg5? 11. Nd6+ Ke7 12. Nxg5) 11. Nd6) 9. Nxh4 Qxh4 10. Nb5 Qd8? (10... Qxe4 11. Bd5!? (11. Nc7+ Kd8 12. Bd3 Qh4 13. g3 (13. Nxa8 Bd6 14. g3 Bxg3 15. fxg3 Qxg3+ 16. Kh1 Qh3+ 17. Kg1 Qg3+ $10) 13... Qh3 14. Nxa8 Ne5 15. Re1 Bc5 16. Be3 Bxe3 17. Rxe3 Ng4 18. Rf3) 11... Qe5 12. Re1 Qb8 13. Qf3 Bd6 14. Nxd6+ Qxd6 15. Bf4 Qe7 16. Qg3) 11. Bf4 e5 12. Qd5 Qf6 13. Be3 $16 *
+
+
+[Event "Smith-Morra Gambit: Standard Nge7 Setup: 8...f6"]
+[Date "2022.07.29"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Standard Nge7 Setup: 8...f6"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/MB1am4L7"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "r1bqkb1r/1p1pnppp/p1n1p3/6B1/2B1P3/2N2N2/PP3PPP/R2Q1RK1 b kq - 3 8"]
+[SetUp "1"]
+[UTCDate "2022.07.29"]
+[UTCTime "09:45:58"]
+[Orientation "white"]
+
+8... f6 9. Be3 b5 (9... Ng6 10. Bb3 Be7 (10... b5 11. Nd5! { Transposes }) 11. Na4! O-O (11... b5?? 12. Bb6) 12. Nb6 Rb8 13. Qd3 { Preventing f5 }) 10. Bb3 Ng6 { Here are some sample lines if Black doesn't play Ng6. } (10... Na5 11. Nd4 Nxb3 12. Qxb3 Bb7 13. Rfd1 { Threatening Nxe6 } 13... Qb8 14. Rac1 Ng6 15. Ncxb5! axb5 16. Nxb5 Bc8 { One of the few moves stopping Nc7 } 17. Ba7! (17. Nc7+? Kf7 18. Nxa8 Qxa8) 17... Qb7 18. Nc7+ Kf7 19. Rxd7+!) (10... Bb7 11. a4 b4 12. Nd5 exd5 13. exd5 Ne5 (13... Na5 14. d6) 14. Nxe5 fxe5 15. Qh5+! (15. d6?! { If Black plays Ng6, the position is almost the exact same as the main line theory. } 15... Nf5! (15... Ng6 16. f4 exf4 17. Re1 fxe3 18. Rxe3+ Be7 19. Qd4)) 15... Ng6 16. f4) 11. Nd5! exd5 { While Black's best option is probably to capture the knight, they may try to prevent Bb6 by playing Rb8. } (11... Rb8 12. Rc1 a5 (12... Be7? 13. Nxe7 Qxe7? 14. Bc5) 13. a3! a4 14. Ba2 b4 15. Qxa4 bxa3 16. bxa3 Bd6 17. Rfe1 exd5 18. exd5 Nce5 19. Nd4) 12. exd5 { Black must now play the following sequence of only moves to have a chance of surviving the attack. } 12... Nce5 (12... Na5?? 13. Re1 Be7 14. d6) 13. d6! Bb7 14. Nxe5 fxe5 (14... Nxe5?? 15. Re1 Qb8 16. Bc5 $16) 15. f4 exf4 { In perhaps the most well-known Smith-Morra game, GM Van Wely played Qf6, which is losing. } (15... Nxf4?? 16. Qh5+!) (15... e4?? 16. f5 Ne5 17. Qh5+ g6 18. fxg6 Nxg6 19. Bf7#) (15... Qf6?? 16. fxe5 Qxe5 17. Bg5! Be7 18. Bf7+ Kd8 19. dxe7+ Nxe7 20. Qd2 Kc8 21. Rac1+ Nc6 22. Rfd1 Qf5 23. Bf4 Qxf7 24. Qd6 Kd8 25. Rxc6 Bxc6 26. Qxc6 { Esserman, Marc - Van Wely, Loek, (1-0), https://lichess.org/ONtar2Jk, 112th US Open (2011) }) 16. Re1 fxe3 17. Rxe3+ Be7 18. Qd4 { We play Qd4 to prevent Black from being able to play Qb6 followed by 0-0-0. } 18... Qc8 { Here, Black must find the only defense Qc8 with the idea of the Qc6 threatening Qxg2#. } (18... Qb8? 19. dxe7 Qa7 20. Bf7+! Kxf7 21. e8=Q+ Rhxe8 22. Rf1+ Kg8 23. Rxe8+ Rxe8 24. Qxa7 { Here, White just needs to convert the position. } 24... Bc6 25. Qxa6 h6 26. Qa5 Re2 27. Rf2 Re6 28. Qc3 Re4 29. Qd2 Ne5 30. Re2 Nc4 31. Qd1 Rf4 32. Re8+ Kf7 33. Qh5+ g6 34. Qe2 { Esserman, Marc - Gukesh, Dommaraju, (1-0), https://www.youtube.com/watch?v=911moRbSnI8, Cannes Chess Festival (2017) }) (18... Qa5? 19. dxe7 Nxe7 20. Rxe7+ (20. Rc1!) 20... Kxe7 21. Qxg7+ Kd6 22. Qg3+! Ke7 (22... Kc5?? 23. Rc1+ Kb6 24. Qe3#) 23. Qe5+ Kd8 24. Qxh8+ Kc7 25. Rc1+ Bc6 (25... Kd6?? 26. Qf6#) (25... Kb6?? 26. Qd4#) 26. Qxa8 Qb6+ 27. Kf1! $16 (27. Kh1?? Qe3 28. Rxc6+ dxc6 29. h3 Qe1+ 30. Kh2 Qe5+ 31. Kg1 Qe1+ $10)) 19. Rae1 Qc6 20. Rf3 Kd8 (20... O-O-O?? 21. dxe7 Nxe7 22. Rc3 $16) 21. dxe7+ Nxe7 22. Rxe7 Kxe7 23. Qxg7+ { Black has managed to find a sequence only moves that leads to a theoretical drawn endgame. } 23... Kd8 (23... Kd6? 24. Rf6+ Kc7 25. Rxc6+ Bxc6 26. Bf7 Rac8 27. g4 $16) 24. Qxh8+ Kc7 25. Qe5+ d6 26. Rf7+ Kb6 27. Qd4+ Qc5 28. Qxc5+ dxc5 29. Rxb7+ Kxb7 30. Bd5+ Ka7 31. Bxa8 Kxa8 { We have reached a theoretically drawn pawn endgame. } 32. Kf2 Kb7 33. Ke3 Kc6 34. Ke4 *
+
+
+[Event "Smith-Morra Gambit: Standard Nge7 Setup: 8...h6"]
+[Date "2022.07.30"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Standard Nge7 Setup: 8...h6"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/KwcmVAxi"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "r1bqkb1r/1p1pnppp/p1n1p3/6B1/2B1P3/2N2N2/PP3PPP/R2Q1RK1 b kq - 3 8"]
+[SetUp "1"]
+[UTCDate "2022.07.30"]
+[UTCTime "02:59:53"]
+[Orientation "white"]
+
+{ The h6 lines are similar in nature to the f6 lines. } 8... h6 9. Be3 b5 (9... Ng6 10. Bb3 Be7 (10... b5 11. Nd5! { Transposes }) 11. Na4! O-O (11... b5?? 12. Bb6) 12. Nb6 Rb8 13. Rc1) 10. Bb3 Ng6 (10... Na5) (10... Bb7) 11. Nd5! { This position is similar to the one shown in the previous chapter where Black plays 8...f6 instead of 8...h6. } 11... exd5 12. exd5 Na5 (12... Nce5 13. Nxe5 (13. d6) 13... Nxe5 14. d6 Bb7 (14... Qf6 15. Bd4 Qxd6 16. Re1) 15. f4) 13. d6 Nxb3 14. axb3 Qf6 15. Re1 Be7 16. Qd5! Rb8 17. Bd4! *
+
+
+[Event "Smith-Morra Gambit: Early Bishop Out: 5...Bb4"]
+[Date "2022.07.29"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Early Bishop Out: 5...Bb4"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/2J988ql3"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/pp1ppppp/8/8/4P3/2N5/PP3PPP/R1BQKBNR b KQkq - 0 4"]
+[SetUp "1"]
+[UTCDate "2022.07.29"]
+[UTCTime "02:47:52"]
+[Orientation "white"]
+
+4... e6 5. Nf3 Bb4 6. Qd4! Nc6 (6... Bxc3+ 7. Qxc3 Nf6 8. Bd3 Nc6 (8... O-O 9. e5 Nd5 10. Bxh7+ Kxh7 11. Ng5+ Qxg5 12. Qh3+ Qh6 13. Bxh6 gxh6) 9. O-O O-O 10. e5 Nd5 11. Bxh7+ Kxh7 12. Ng5+ Qxg5 13. Qh3+ Qh6 14. Bxh6 gxh6) 7. Qxg7 Qf6 8. Bh6! Be7 (8... Qxh6 9. Qxh8) (8... Bxc3+ 9. bxc3 Qxh6 (9... Ke7?? 10. Qf8#) 10. Qxh8) 9. e5! Nxe5 (9... Qxh6 10. Qxh8) 10. Ne4 Bb4+ (10... Nxf3+ 11. gxf3) (10... Qg6 11. Qxh8 Qxe4+ 12. Kd1) 11. Nfd2 Bxd2+ 12. Nxd2 Ng6 13. h4! (13. Qxf6 Nxf6 14. Bg7) *
+
+
+[Event "Smith-Morra Gambit: Early Bishop Out: Pin Defense"]
+[Date "2025.12.25"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B21"]
+[Opening "Sicilian Defense: Smith-Morra Gambit Accepted, Pin Defense"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Early Bishop Out: Pin Defense"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/f8PML8ss"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "r1bqkbnr/pp1p1ppp/2n1p3/8/2B1P3/2N2N2/PP3PPP/R1BQK2R b KQkq - 3 6"]
+[SetUp "1"]
+[UTCDate "2025.12.25"]
+[UTCTime "03:21:06"]
+[Orientation "white"]
+
+{ This move seems to be quite common online, and I find it to be one of the drier moves to face as white. For more details on this position, see Mayhem in the Morra (Chapter 8: Early Bishop Out). } 6... Bb4 7. O-O Nge7 (7... Bxc3 8. bxc3 Nge7 { [%cal Gd1d6,Gc1a3] }) 8. Qc2 { The most solid move is probably Qc2, which is also the recommendation in Mayhem in the Morra. The sharpest move is probably Nd5, but is theoretically losing for white. Another option is Nb5, but it seems to let black consolidate too easily. } (8. Nd5!? exd5 9. exd5 Na5 10. Bd3?! Nxd5! (10... O-O?? 11. Bxh7+ Kxh7 12. Ng5+ Kg6 13. Qg4 d6 14. Ne6+ Kh7 15. Qxg7#) (10... Bd6 11. Re1 O-O?? 12. Bxh7+ Kxh7 13. Ng5+ Kg6 14. h4! Rh8 15. g4 Rxh4 16. Rxe7! Qxe7 17. Qd3+ f5 18. Qxf5+ Kh6 19. Qh7#) 11. Bg5 Be7 12. Re1 f6? (12... O-O? 13. Bxe7 Nxe7 14. Bxh7+! Kxh7 15. Ng5+ Kg6? 16. Qd6+ f6 17. Rxe7 Nc6 18. Rae1 Nxe7 19. Rxe7) 13. Bxh7! Rxh7 14. Qxd5 fxg5 15. Qg8#) (8. Nb5?! d5! (8... O-O? 9. a3 Bc5 10. b4 Bb6 11. Nd6 Bc7 12. Bf4) 9. Bf4 (9. exd5 exd5 10. Bxd5 Nxd5 11. Qxd5 O-O 12. Qc4 Be6 13. Qf4 $15) 9... O-O 10. Nc7 Ng6! 11. Bg3 dxc4 $15) 8... O-O { Ng6 first transposes to the same position. } (8... Ng6 9. Rd1 O-O) 9. Rd1 Ng6 (9... Bxc3 10. bxc3 d5 11. Ng5!) (9... a6 10. a3 Ba5 (10... Bxc3 11. Qxc3 b5 12. Ba2 Bb7 13. b4 Rc8? 14. Bb2 f6 15. Ng5!) 11. Nd5!? exd5 12. exd5 Nb8? 13. d6 Ng6 14. Bg5 Qe8 15. b4 Bd8 16. Re1) 10. Bg5 (10. Be3 b6 11. Nb5 Bb7 12. Be2) 10... Be7 (10... Qa5 11. Bd2) 11. Bxe7 Qxe7 12. Nb5 a6 (12... d5 13. exd5 exd5 14. Bxd5 Nb4 15. Qb3 Nxd5 16. Qxd5) 13. Nd6 *
+
+
+[Event "Smith-Morra Gambit: Taylor Defense"]
+[Date "2020.08.18"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B21"]
+[Opening "Sicilian Defense: Smith-Morra Gambit Accepted, Classical Formation"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Taylor Defense"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/Yfwf8jPM"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[UTCDate "2020.08.18"]
+[UTCTime "11:11:02"]
+[Orientation "white"]
+
+1. e4 c5 2. d4 cxd4 3. c3 dxc3 4. Nxc3 Nc6 5. Nf3 d6 6. Bc4 { In the Taylor Defense, Black wants to eventually play Bg4 followed by Bxf3, which would allow Ne5 after Qxf3. } { [%cal Ga7a6,Rg8f6] } 6... a6 { Black cannot play Bg4 without playing Nf6 first. However, Black also cannot play Nf6 in this position without first playing a6. } (6... Nf6? 7. e5!) (6... Bg4?? 7. Bxf7+ Kxf7 8. Ng5+ Ke8 9. Qxg4 $16) (6... e6 { Transposes to Scheveningen }) (6... g6 { Transposes to Dragon }) 7. O-O Nf6 8. Be3!? { This is the main starting position of the Taylor Defense. Here, there are many possible options, but I will recommend 8.Be3 because there is less theory to learn in this line. When streaming, Marc will often play 8.b4.
+The best move (and main move at the Master level) is 8.Bf4, which is also the recommended move in Mayhem in the Morra. For more details on Bf4 and b4, see Mayhem in the Morra (Chapter 9). } (8. Bf4! Bg4 9. h3 Bxf3 10. Qxf3 { We now see the main point of Bf4: it prevents Black from being able to freely play Ne5. }) (8. b4!? Bg4 9. b5 { Chapter 28. }) (8. Nd5!? { Nd5 might be interesting: GM Moulton Ly's video
+https://www.youtube.com/watch?v=vYmLitaZwjY&ab_channel=Molton }) 8... Bg4 { Black's best option is probably 8...e6. You should treat this position similarly to the Scheveningen. } (8... e6 9. Qe2 Be7 10. Rfd1) 9. Qb3 e6 10. Nd4! $146 { In this position, I prefer 10.Nd4 over 10.Qxb7, which was discussed in Mayhem in the Morra. It generally forces the following continuation, which seems roughly equal. } (10. Qxb7 Na5 11. Qb4 Nxc4 12. Qxc4 Bxf3 13. gxf3 Be7 $10) 10... Be7 { While the computer-recommended move is Be7, most opponents will either play Na5 or Nxd4. Here are some sample continuations: } (10... Na5? 11. Qa4+ Nd7 (11... b5?? 12. Bxb5+ axb5 13. Ncxb5 Nd7 14. Rfc1) 12. h3 Nxc4 13. Qxc4 Rc8 14. Qa4 { prevents Nc5 } 14... Bh5 15. f4 h6 16. g4 Bg6 17. f5 exf5 18. exf5 Bh7 19. Nd5 Be7 20. Rac1 Rxc1 21. Rxc1 O-O 22. Rc8! $16) (10... Nxd4? 11. Bxd4 b5 12. Nxb5 axb5 13. Bxb5+ Nd7? 14. Bb6! Qb8 15. Bxd7+ Kxd7 16. Rac1 Be7?? 17. Qb5#) 11. h3 { Any of these other moves are also fine options. } (11. Nxc6 bxc6 12. Qb7) (11. Qxb7 Na5 12. Qb4 Nxc4 13. Qxc4) 11... Bh5 12. Nxe6!? (12. Qxb7 Na5 13. Qb4) 12... fxe6 13. Bb6 Qb8 14. Bxe6 *
+
+
+[Event "Smith-Morra Gambit: Taylor Defense: 6...Nf6?"]
+[Date "2022.07.28"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Taylor Defense: 6...Nf6?"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/bjK7Wmgt"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "r1bqkbnr/pp2pppp/2np4/8/2B1P3/2N2N2/PP3PPP/R1BQK2R b KQkq - 1 6"]
+[SetUp "1"]
+[UTCDate "2022.07.28"]
+[UTCTime "01:49:23"]
+[Orientation "white"]
+
+6... Nf6? 7. e5 Ng4 (7... dxe5? 8. Qxd8+ Nxd8 (8... Kxd8 9. Ng5 Na5! 10. Bb5 Be6 11. Nxe6+ fxe6 12. Be3) 9. Nb5 Rb8 (9... Kd7?? 10. Nxe5+ Ke8 11. Nc7#) 10. Nc7+ Kd7 11. Nb5 Ke8 (11... e6 12. Nxe5+) (11... Nc6? 12. Bf4!) (11... a6?? 12. Nxe5+ Ke8 13. Nc7#) 12. Nxe5) (7... Nxe5?? 8. Nxe5 dxe5 9. Bxf7+ Kxf7 10. Qxd8) 8. exd6 exd6 (8... Qxd6 9. O-O Qxd1 10. Rxd1 Bf5 11. Nb5 Rc8 12. h3 Nge5 13. Nxe5 Nxe5 14. Bd5) 9. O-O Be7 10. h3 Nge5 11. Nxe5 dxe5 (11... Nxe5 12. Bd5 O-O 13. Re1) 12. Qh5 O-O 13. Rd1 Qa5 14. Be3 *
+
+
+[Event "Smith-Morra Gambit: Taylor Defense: 8.b4"]
+[Date "2025.12.25"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Taylor Defense: 8.b4"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/zQIKwXnv"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "r1bqkb1r/1p2pppp/p1np1n2/8/2B1P3/2N2N2/PP3PPP/R1BQ1RK1 w kq - 2 8"]
+[SetUp "1"]
+[UTCDate "2025.12.25"]
+[UTCTime "01:16:46"]
+[Orientation "white"]
+
+8. b4!? Bg4 (8... e6 9. b5 axb5) 9. b5 axb5 (9... Bxf3 10. gxf3 Ne5 11. bxa6 bxa6 (11... Nxc4 12. axb7 Ra7 (12... Rb8 13. Qa4+) 13. Qb3 Nb6 14. a4 Rxb7 15. a5 Nfd7 16. Be3) 12. Bb3 e6 13. f4) 10. Nxb5 Bxf3 (10... e6 11. Bf4 e5 12. Bg5 Be7 13. Bxf6 gxf6 14. h3 Be6 15. Bd5) 11. gxf3 g6 (11... e6 12. Bf4 e5 (12... Ne5 13. Rc1 Be7 14. Bxe5 dxe5 15. Nc7+ Kf8 16. Nxa8 Qxa8 17. Qb3 g6 18. Bxe6 fxe6 19. Qxe6) 13. Qb3 Qd7 14. Bg5 Na5 15. Qa4) 12. Qb3 Ne5 (12... e6?? 13. Bxe6 fxe6 14. Qxe6+ Be7 15. Rd1) 13. Bb2 Nxc4 14. Qxc4 Rc8 15. Qa4 Qd7 16. Rac1 Rc6 17. Rxc6 bxc6 18. Qa8+ Qd8 19. Qxc6+ Qd7 20. Qa8+ Qd8 21. Nc7+! { I believe in Mayhem in the Morra, Marc gives Nxd6+ but now plays Nc7+ as it's forced checkmate. } (21. Nxd6+ exd6 22. Qxd8+ Kxd8 23. Bxf6+) 21... Kd7 22. Qa4+ Kxc7 23. Rc1+ Kb7 24. Bd4 Nd7 25. Qa7# *
+
+
+[Event "Smith-Morra Gambit: Overview: Scheveningen Formation"]
+[Date "2022.07.28"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B21"]
+[Opening "Sicilian Defense: Smith-Morra Gambit Accepted, Scheveningen Formation"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Overview: Scheveningen Formation"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/hVaGM0PL"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/pp1ppppp/8/8/4P3/2N5/PP3PPP/R1BQKBNR b KQkq - 0 4"]
+[SetUp "1"]
+[UTCDate "2022.07.28"]
+[UTCTime "19:08:09"]
+[Orientation "white"]
+
+{ In chapters 20-25, we will cover the Scheveningen Formation, where Black sets up a defensive structure with pawns on e6 and d6. As the classical main line, it occurs quite frequently, and is one of the more solid options for Black. } { [%cal Gd7d6,Ge7e6,Gb8c6] } 4... Nc6 5. Nf3 e6 6. Bc4 d6 { Now that the pawn on d6 prevents us from meeting Nf6 with e5, Black will usually try to develop the kingside pieces and castle. } { [%cal Gg8f6,Gf8e7,Ge8g8,Ba7a6,Bd8c7] } 7. O-O Nf6 { Black will often play an early a6 instead of immediately developing both minor pieces with Be7 and Nf6.
+For more in-depth analysis on this position, see Mayhem in the Morra (Chapter 3). } (7... a6 8. Qe2 Qc7 9. Rd1) 8. Qe2 Be7 9. Rd1 { This is the typical Scheveningen setup. For more in-depth analysis on this position, see Mayhem in the Morra (Chapter 2). } 9... e5 { Since we are threatening to exploit the pinned d6-pawn by playing e5, Black is forced to play e5 themselves. If Black doesn't play e5, we can gain an advantage after Nb5 or e5. } (9... O-O? 10. e5) (9... Qc7? 10. Nb5) (9... a6?? 10. e5) 10. Be3! { While e5 has weakened the d5-square and the f5-square, it also helps support Black's control over our weak d4-square. We play Be3 to prevent Black from exploiting this weakness with Bg4 followed by Nd4. } (10. Bb5!? Bg4 (10... O-O 11. Bxc6 bxc6 12. Nxe5 Qc7 13. Nf3 Bg4 14. h3 Bh5) (10... Bd7 11. Bg5 O-O (11... a6 12. Bxc6 bxc6 13. Bxf6 gxf6 14. Nh4 Rg8 15. Qh5 Rg7 16. Rd3) 12. Bxf6 gxf6 13. Nh4) 11. h3 Bxf3 12. Qxf3 O-O 13. Be3 a6 14. Be2 (14. Bf1)) 10... O-O 11. Rac1 Be6 { Generally, Black will either develop the light-squared bishop to either e6 or g4. } (11... Bg4 12. h3) 12. b4 *
+
+
+[Event "Smith-Morra Gambit: Scheveningen: a6 Qc7 Setups"]
+[Date "2022.07.28"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Scheveningen: a6 Qc7 Setups"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/eKZBbsPQ"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "r1bqkbnr/pp3ppp/2npp3/8/2B1P3/2N2N2/PP3PPP/R1BQ1RK1 b kq - 1 7"]
+[SetUp "1"]
+[UTCDate "2022.07.28"]
+[UTCTime "19:50:53"]
+[Orientation "white"]
+
+7... a6 8. Qe2 Qc7 9. Rd1 Nf6 (9... Be7 10. Bf4) 10. Bf4 *
+
+
+[Event "Smith-Morra Gambit: Scheveningens: 9...0-0?"]
+[Date "2022.07.28"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Scheveningens: 9...0-0?"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/O3zurq6Y"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "r1bqk2r/pp2bppp/2nppn2/8/2B1P3/2N2N2/PP2QPPP/R1BR2K1 b kq - 5 9"]
+[SetUp "1"]
+[UTCDate "2022.07.28"]
+[UTCTime "19:54:34"]
+[Orientation "white"]
+
+9... O-O? 10. e5 Ne8 11. exd6 Bxd6 (11... Nxd6?? 12. Bf4 e5 (12... Qc7 13. Nb5 Nxb5 14. Bxc7 Nxc7) (12... a6 13. Ne4 e5 14. Nxe5 Nxe5 15. Bxe5) 13. Nxe5 Nxe5 14. Bxe5 Qc7 (14... Qb6 15. Nd5) 15. Bb3 Be6 16. Nb5) 12. Nb5 Qe7 13. Bg5 f6 14. Be3 { We are threatening Nxd6 followed by Bc5. } 14... Bb8 (14... a6 15. Nxd6 Nxd6 16. Bc5 Rd8 17. Bb3) 15. Rac1 { We are threatening Bc5 with a potential discovered check Bxe6+. } 15... Kh8 (15... a6 16. Bc5 Qf7 17. Nbd4 Nxd4 18. Nxd4) 16. Bb3 *
+
+
+[Event "Smith-Morra Gambit: Scheveningens: 9...Qc7?"]
+[Date "2022.07.29"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Scheveningens: 9...Qc7?"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/RcKwJDa7"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "r1bqk2r/pp2bppp/2nppn2/8/2B1P3/2N2N2/PP2QPPP/R1BR2K1 b kq - 5 9"]
+[SetUp "1"]
+[UTCDate "2022.07.29"]
+[UTCTime "20:18:34"]
+[Orientation "white"]
+
+9... Qc7? 10. Nb5 Qb8 11. Bf4 e5 (11... Ne5? 12. Nxd6+ Bxd6 13. Rxd6! Qxd6 14. Nxe5 Qe7 (14... O-O 15. Ng6 e5 16. Bxe5 Qc5 17. Rc1) (14... Qb6 15. Bb5+ Bd7 16. Nxd7 Nxd7 17. Rd1 Rd8 18. Qd3 O-O 19. Bxd7) 15. Bb5+ Kf8 16. Rd1 h6?? 17. Ng6+! fxg6 18. Bd6) 12. Bg5 a6 13. Bxf6 gxf6 (13... axb5 14. Bxe7 Kxe7 15. Bd5 Bg4 16. h3 Nd4?? 17. Rxd4 Bxf3 18. Qxf3 exd4 19. Qxf7+ Kd8 20. Rc1 Ra6 21. Be6!) 14. Nc3 Bg4 15. h3 Nd4 16. Rxd4 exd4 (16... Bxf3 17. Qxf3 exd4 18. Nd5 { Transposes }) 17. Nd5 Bxf3 (17... Be6 18. Nxd4) (17... Bh5 18. g4 Bg6 19. Nb6 Ra7?? 20. Bb5+!) 18. Qxf3 *
+
+
+[Event "Smith-Morra Gambit: Scheveningens: 11...Bg4"]
+[Date "2022.07.29"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Scheveningens: 11...Bg4"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/F6icMX4n"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "r1bqk2r/pp2bppp/2nppn2/8/2B1P3/2N2N2/PP2QPPP/R1BR2K1 b kq - 5 9"]
+[SetUp "1"]
+[UTCDate "2022.07.29"]
+[UTCTime "20:18:36"]
+[Orientation "white"]
+
+9... e5 10. Be3 O-O (10... Bg4 11. Rac1 O-O 12. h3 { Transposes }) 11. Rac1 Bg4 12. h3 Bh5 { Against Bg4, we will immediately ask the bishop the question of it wants to capture or not. } (12... Bxf3 13. Qxf3 Rc8 14. Qe2 { We want to take advantage of the weak d5 and f5 squares. We will generally play a6 and b5 to create an escape square on a2 for our bishop. In some lines, we may even play Qa2. } { [%csl Gd5,Gf5][%cal Ga2a3,Gb2b4] } 14... a6 15. a3 b5 16. Ba2 Na5 17. Nd5 Nxd5 18. Bxd5 Qd7 19. b4 Nc6) 13. g4 Bg6 (13... Nxg4? 14. hxg4 Bxg4 15. Kg2! Kh8 16. Rh1 f5? 17. Rxh7+! Kxh7 18. Rh1+ Kg6 19. exf5+ Rxf5 20. Nh4+ Bxh4 21. Qxg4+ Rg5 22. Bxg5 Qxg5 23. Rxh4) 14. Nh4 Rc8 (14... Bxe4?? 15. g5! d5 16. gxf6 Bxf6 17. Nxe4 Bxh4 18. Bxd5) (14... Nxe4?? 15. Nxg6 Nxc3 16. Nxe7+ Qxe7 17. Rxc3) 15. a3 { Nf5 directly is also playable, and often transposes into the position achieved when playing a3 first. } (15. Nf5 Bxf5 16. exf5 h6 17. a3 a6) 15... a6 (15... Ne8 16. Nxg6 hxg6 17. Qd2!) 16. Nf5 Bxf5 17. exf5 h6 *
+
+
+[Event "Smith-Morra Gambit: Scheveningens: 11...Be6"]
+[Date "2022.07.29"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "?"]
+[Opening "?"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Scheveningens: 11...Be6"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/xl2qPHhb"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "r1bqk2r/pp2bppp/2nppn2/8/2B1P3/2N2N2/PP2QPPP/R1BR2K1 b kq - 5 9"]
+[SetUp "1"]
+[UTCDate "2022.07.29"]
+[UTCTime "20:18:38"]
+[Orientation "white"]
+
+9... e5 10. Be3 O-O 11. Rac1 Be6 12. b4 { We can also exchange bishops first. Most of the lines can transpose into those achieved by playing b4 first. } (12. Bxe6 fxe6 13. b4! Ng4 14. Bc5!? (14. Bd2 Nxb4 { Transposes }) 14... b6 15. b5 bxc5 16. bxc6) 12... Bxc4 (12... Nxb4 13. Nxe5 Qa5 14. Bxe6 fxe6 15. Nf3) (12... Ng4 13. Bd2 Nxb4 14. Bxe6 fxe6 15. Qc4 d5 16. exd5 Nxf2! 17. Kxf2 Rc8 18. Qg4 Nd3+ 19. Kf1 Nxc1 20. Qxe6+ Kh8 21. Rxc1) (12... a6 13. a3 Bxc4 (13... Rc8 14. Bxe6 fxe6 15. Qa2! Qd7? 16. Na4! Bd8 (16... Nd4 17. Nxd4 Rxc1 18. Rxc1 exd4 19. Nb6 Qe8 20. Qxe6+ Qf7 21. Qxf7+ Rxf7 22. Bxd4) 17. Nc5! Qf7 18. Ng5 Qg6 19. Qxe6+ Kh8 20. Qxc8) 14. Qxc4 Rc8) (12... Rc8? 13. Bxe6 fxe6 14. b5! Na5 (14... Nd4 15. Nxd4 exd4 16. Bxd4) 15. Nxe5 Qe8 16. Nf3) 13. Qxc4 Rc8 14. Qb3 a6 15. a4 *
+
+
+[Event "Smith-Morra Gambit: Finegold Defense"]
+[Date "2022.07.29"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B21"]
+[Opening "Sicilian Defense: Smith-Morra Gambit Accepted, Finegold Defense"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Finegold Defense"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/dEbYCAvc"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqk2r/pp2bppp/3ppn2/8/2B1P3/2N2N2/PP2QPPP/R1B2RK1 b kq - 5 8"]
+[SetUp "1"]
+[UTCDate "2022.07.29"]
+[UTCTime "22:24:11"]
+[Orientation "white"]
+
+{ In this chapter, we will cover the Finegold Defense and other setups with Nbd7. Given that the original book was published in 2000, these setups don't seem to be very popular currently. } 8... a6 (8... O-O 9. Rd1 Nbd7 10. Nb5!?) 9. Rd1 b5 { In general, we will be breaking with 10.e5 against moves even if Black opts to not play 9...b5, which is the main line of the Finegold Defense. } (9... Nbd7 10. e5! dxe5 11. Nxe5 O-O 12. Bf4 b5? 13. Nc6 Qe8 14. Nxe7+ Qxe7 15. Bd6) (9... Qc7 10. e5! dxe5 11. Nxe5 O-O 12. Bf4) (9... O-O 10. e5! { Treat this position similarly to 9...0-0? in the Scheveningen. } 10... Ne8 11. exd6 Nxd6 12. Bf4 Qb6 13. Bd3 Nc6 14. Bxd6 Bxd6 15. Bxh7+ Kxh7 16. Rxd6) 10. e5! bxc4 11. exf6 Bxf6? { Most opponents here will play Bxf6, despite the Finegold Defense book recommending the best move gxf6. For more details on this position, see Mayhem in the Morra (Chapter 10: Finegold's Final Frontier). } (11... gxf6 12. Nd2!) 12. Bf4 Be7 (12... d5?? 13. Nxd5 O-O 14. Nc7 $18) 13. Bxd6! Bxd6 14. Ne4 O-O 15. Nxd6 Qe7 *
+
+
+[Event "Smith-Morra Gambit: Morra Declined: Push Variation"]
+[Date "2022.07.30"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B21"]
+[Opening "Sicilian Defense: Smith-Morra Gambit Declined, Push Variation"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Morra Declined: Push Variation"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/tIWsMqZX"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/pp1ppppp/8/8/3pP3/2P5/PP3PPP/RNBQKBNR b KQkq - 0 3"]
+[SetUp "1"]
+[UTCDate "2022.07.30"]
+[UTCTime "02:59:41"]
+[Orientation "white"]
+
+3... d3 4. Bxd3 Nc6 (4... d5? 5. Bb5+) 5. c4 g6 (5... d6 6. h3 Nf6 7. Nf3 e6 8. O-O Be7 9. Nc3 O-O 10. Be3) 6. Nf3 (6. Nc3 Bg7 7. Nge2!? d6 8. O-O Nf6) 6... Bg7 7. O-O d6 8. h3 Nf6 9. Nc3 O-O 10. Be3 *
+
+
+[Event "Smith-Morra Gambit: Morra Declined: Alapin Formation"]
+[Date "2022.07.28"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B22"]
+[Opening "Sicilian Defense: Alapin Variation, Smith-Morra Declined"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Morra Declined: Alapin Formation"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/SF0V4wQH"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/pp1ppppp/8/8/3pP3/2P5/PP3PPP/RNBQKBNR b KQkq - 0 3"]
+[SetUp "1"]
+[UTCDate "2022.07.28"]
+[UTCTime "00:45:55"]
+[Orientation "white"]
+
+3... Nf6 4. e5 Nd5 { We have transposed to Alapin territory. Here, the main move is Nf3. For a more in-depth analysis on this Alapin variation, see Mayhem in the Morra (Chapter 14).
+Instead of having to learn all the theory of the several variations in the Alapin, I will recommend Qxd4. } 5. Qxd4 e6 6. Bc4 { Here, I will recommend Bc4 over the more popular alternative Nf3. With Nf3, the general plan is to play g3, Bg2, and 0-0. For more details on this type of approach, see Mayhem in the Morra (Chapter 14). } (6. Nf3 Nc6 7. Qe4 f5 8. Qe2 b5! 9. g3 a5 10. Bg2 Ba6 11. Nh4 g6 12. O-O (12. Nxf5!? b4 13. c4 Nb6 14. Ne3 Nxe5 15. b3 Bg7 16. O-O Nexc4 17. bxc4 Bxa1 18. Bb2 Bxb2 19. Qxb2 O-O 20. Bxa8 Qxa8 21. Ng4) 12... b4 13. c4) 6... Nc6 7. Qe4 Nb6 { Black usually plays either Nb6 or f5, both of which lead to a relatively comfortable position for us. } (7... f5 8. Qe2 Nb6 (8... Nde7) 9. Bb3 Be7 10. Nf3 O-O 11. O-O) 8. Bb3 d5 9. exd6 Bxd6 10. Nf3 O-O 11. O-O h6 { Against most other moves, we get a routine attacking position where the Queen swings to h4. } (11... Qc7? 12. Ng5! g6 13. Qh4 h5) (11... Nd7? 12. Bc2 Nf6 13. Qh4) (11... Nd5 12. Rd1 Nf6 13. Qh4) 12. Rd1 *
+
+
+[Event "Smith-Morra Gambit: Morra Declined: Scandinavian Formation"]
+[Date "2022.07.29"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "B22"]
+[Opening "Sicilian Defense: Alapin Variation, Barmen Defense, Central Exchange"]
+[StudyName "Smith-Morra Gambit"]
+[ChapterName "Morra Declined: Scandinavian Formation"]
+[ChapterURL "https://lichess.org/study/dfohWgXs/T1h6uEwS"]
+[Annotator "https://lichess.org/@/PenguinBlue"]
+[FEN "rnbqkbnr/pp1ppppp/8/8/3pP3/2P5/PP3PPP/RNBQKBNR b KQkq - 0 3"]
+[SetUp "1"]
+[UTCDate "2022.07.29"]
+[UTCTime "04:19:37"]
+[Orientation "white"]
+
+{ The move d5 is a typical counterstrike in the center commonly seen against other e4 gambits such as the Danish Gambit, the Goring Gambit, and the Vienna Gambit. } 3... d5 4. exd5 Qxd5 { After Qxd5, we have transposed into the d5 line of the Alapin but where Black has chosen to play 4...cxd4 instead of the stronger main move 4...Nf6. } (4... Nf6 5. Bb5+ Bd7 (5... Nbd7 6. Qxd4) 6. Bc4 b5 (6... dxc3 7. Nxc3) 7. Bb3 dxc3 (7... a5 8. Qxd4) 8. Nxc3) 5. cxd4 Nc6 (5... e5 6. Nf3 exd4 7. Qxd4 Qxd4 8. Nxd4) 6. Nf3 Bg4 (6... e5 7. Nc3 Bb4 8. Bd2 Bxc3 9. Bxc3 e4 10. Ne5 Nxe5 11. dxe5 Ne7 12. Qe2 (12. Be2 O-O 13. O-O) 12... O-O 13. Rd1 Qxa2 (13... Qc6 14. Rd6 Qa4 15. b3 Qa3 16. Qd2 a5 (16... Qc5)) 14. Bb4 Qe6 15. Qxe4 Re8 16. Bb5 Nc6 17. O-O) 7. Nc3 Bxf3 { Here, Black's only option is Bxf3. Moving the Queen elsewhere will allow White to gain an advantage after pushing d5. } (7... Qa5? 8. d5 O-O-O (8... Ne5 9. Bb5+) 9. Bd2 Nd4 (9... Ne5 10. Nb5 Qb6 11. Qc2+ Kb8 12. Nxe5) (9... Nb4 10. a3 Nxd5 11. Na4 Bxf3 12. gxf3 Qc7 13. Rc1) 10. Nb5 Bxf3 11. Qc1+) (7... Qd8? 8. d5 Ne5 9. Nxe5! Bxd1 10. Bb5+) (7... Qh5? 8. d5 O-O-O 9. Qa4 Bxf3 10. gxf3 Qxf3 11. dxc6 Qxh1 12. cxb7+ Kb8 (12... Qxb7 13. Ba6) 13. Be3 Qxb7 14. Ba6 Qh1+ 15. Ke2 Qxa1 16. Bf4+ e5 17. Bxe5+ Bd6 18. Qb5+ Kc7 19. Qb7#) (7... Qe6+? 8. Be3 O-O-O 9. d5 Qf6 10. Qb3) 8. Nxd5 { Here, we have two strong options: Nxd5 and gxf3. For a more forcing and intuitive approach with less lines, I would recommend gxf3. For more details, see Mayhem in the Morra (Chapter 12). } (8. gxf3 Qxd4 9. Qxd4 Nxd4 10. Nb5 Nc2+ (10... Ne6 11. Nxa7! Rxa7 12. Bb5+ Kd8 13. Be3 Ra6 14. Bxa6 bxa6 15. Ke2) (10... O-O-O 11. Nxd4 Rxd4 12. Be3 Rd6 13. Bxa7 Nf6 14. Bb5!) (10... Nxb5? 11. Bxb5+ Kd8 12. Bf4) 11. Kd1 Nxa1 12. Nc7+ Kd7 13. Nxa8) 8... Bxd1 9. Nc7+ Kd7 { If Black plays Kd8 instead of Kd7, the issue with Bf4 is that after e5, exd6 no longer comes with check which allows our opponent trade light-squared bishops. Therefore, we want to first play f3 before Bf4 to create an escape square for our king. } (9... Kd8 10. Nxa8 Bh5 11. f3! (11. Bf4?! e5 12. dxe5 Bb4+ 13. Bd2 Bxd2+ 14. Kxd2) 11... e6 (11... Nxd4? 12. Bf4 Nc2+ 13. Kf2 Nxa1 14. Bb5 e5 15. Rd1+ Ke7 (15... Kc8 16. Bxe5 Bc5+ 17. Ke2 Nf6 18. Rxa1 Nd7 19. Rc1) 16. Bg5+ f6 17. Rd7+ Ke6 18. Nc7+ Kf5 19. Be3) 12. Bf4 Bb4+ 13. Kf2 Nge7? 14. a3 Ba5 15. b4 Bb6 16. Nxb6) 10. Nxa8 Bh5 11. d5 Nd4 12. Bf4! { The reason Mayhem in the Morra (Chapter 12) suggests gxf3 over Nxd5 is because the Nxd5 line only looks at Be3. While the assessment is correct in that Be3 doesn't necessarily lead to an advantageous position, we have a stronger move in Bf4! } (12. Be3?! Nc2+ 13. Kd2 Nxe3! (13... Nxa1? 14. Bb5+ Kd6 15. Bxa7) 14. fxe3 e5! (14... Nf6? 15. Rc1 Nxd5 16. Bc4 e6 17. Bxd5) 15. dxe6+ fxe6 16. Bb5+ Kd8 17. Rac1 Bb4+ 18. Kc2 Bd6) 12... e5 (12... Nc2+? 13. Kd2 Nxa1 14. Bb5+ Kd8 (14... Kc8?? 15. Rc1+ Kd8 16. Bc7+ Kc8 17. Nb6+ axb6 18. Bxb6+ Kb8 19. Bd7) 15. Bc7+ Kc8 16. Rc1 b6?? 17. Be5+) 13. dxe6+ fxe6 14. Rc1 Bb4+ 15. Bd2 Bxd2+ (15... Bd6 16. Bc3 e5 17. Bxd4 exd4 18. Bb5+ Kd8 19. Rc4) 16. Kxd2 Nc6 17. b4! Nf6 (17... Nge7 18. b5 Ne5 19. Nc7) 18. Nc7 (18. b5? Ne7 19. Nc7 Rc8) *
+
+

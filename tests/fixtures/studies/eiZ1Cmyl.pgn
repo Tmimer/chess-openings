@@ -1,0 +1,136 @@
+[Event "French Defense: Schlechter Variation for White: Schlechter Variation: Intro And Background"]
+[Date "2021.03.19"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "C00"]
+[Opening "French Defense: Schlechter Variation"]
+[StudyName "French Defense: Schlechter Variation for White"]
+[ChapterName "Schlechter Variation: Intro And Background"]
+[ChapterURL "https://lichess.org/study/eiZ1Cmyl/2b7TRaI3"]
+[Annotator "https://lichess.org/@/HendyLi"]
+[UTCDate "2021.03.19"]
+[UTCTime "16:03:30"]
+[Orientation "white"]
+
+1. e4 { [%cal Ge4f5,Ge4d5] } 1... e6 { *shivers* Why on god's green earth would you ever play this drawish, boring mess. You have disrespected me and my family by making chess the boring game normies think it is. } { [%cal Gd7d5] } 2. d4 { [%cal Gd4c5,Gd4e5] } 2... d5 { These two moves are obvious, but once I got to here I didn't have a variation that I liked. Then. I met my first irl titled player, Master (maybe ex-master?) Chuck Diebert, who gave me the suggestion for what to play here when I told him I wanted an open, sharp, non-theoretical game. } 3. Bd3?! { This move starts with a bad engine eval for white, but then consolidates to even after a few moves to the mainline, so listing this as dubious is certainly wrong. You lose no material, and perhaps trade the slightest of positional advantages that you would gather in other lines for a more open game where your bishop can maneuver and take advantage of black's weak light squared control. } { [%csl Ge6,Gc8][%cal Gc8e6] } (3. e5 { Gives white more of an advantage than the Schlechter, but also plays the boring positional game black wants, just where you have more space }) (3. exd5 exd5 { Even more advantage for white, but with a draw percentage of nearly 50%, I wouldn't spit on this opening }) (3. Nc3 { I mean yeah you did the engine move, but back gets to decide now between 3 sub variations, all of which are pretty wildly different, and whichever one they choose, is that French player's specialty against Nc3, as this is the mainline. }) (3. Nd2 { In the same way engine loves Be2/Be7 in every position, so too does it think this is the best move for white. That is because your flexibility is very strong, and while you aren't attacking, you can beat black by playing into his own positional plan with initiative. This is dumb. I want to attack }) *
+
+
+[Event "French Defense: Schlechter Variation for White: 3...Nf6"]
+[Date "2021.03.19"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "C00"]
+[Opening "French Defense: Schlechter Variation"]
+[StudyName "French Defense: Schlechter Variation for White"]
+[ChapterName "3...Nf6"]
+[ChapterURL "https://lichess.org/study/eiZ1Cmyl/SWEDxGs6"]
+[Annotator "https://lichess.org/@/HendyLi"]
+[UTCDate "2021.03.19"]
+[UTCTime "16:45:01"]
+[Orientation "white"]
+
+1. e4 e6 2. d4 d5 3. Bd3 Nf6 { A basic developing move, and hoping to mobilize pieces and force white to overextend. } 4. e5 Nfd7 { The pawn hits the knight forcing it to retreat to the queenside } (4... Ne4 { [%cal Gg1h3,Gf8e7] } 5. Nh3!) 5. f4 c5 6. c3 Nc6 7. Nf3 { [%cal Gd8b6] } 7... Qb6 (7... Be7 8. O-O $16 { [%csl Gc3,Gd4,Ge5][%cal Gf3d4,Gf3e5,Gc1e3,Gb1d2,Gb1a3,Ga3b5] }) 8. Bc2 cxd4 9. cxd4 $16 { Yeah I mean nf6 was a bad move because it lost a tempo, and now white has the initiative, and the position is more messy than the average French player would be combfortable with } { [%cal Ge1g1,Gh1f1,Gc2h7,Gb1c3] } *
+
+
+[Event "French Defense: Schlechter Variation for White: Center Variation: Aggressive Queen Trap"]
+[Date "2021.03.19"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "C00"]
+[Opening "French Defense: Schlechter Variation"]
+[StudyName "French Defense: Schlechter Variation for White"]
+[ChapterName "Center Variation: Aggressive Queen Trap"]
+[ChapterURL "https://lichess.org/study/eiZ1Cmyl/iEoC97Nu"]
+[Annotator "https://lichess.org/@/HendyLi"]
+[UTCDate "2021.03.19"]
+[UTCTime "17:04:10"]
+[Orientation "white"]
+
+1. e4 e6 2. d4 d5 3. Bd3 c5 4. exd5 { We take in the center first, forcing them to take in the center to not have a pushed IQP for no compensation } 4... Qxd5 { Black takes back with the queen. Stockfish doesn't hate it, but Stockfish is a little better at navigating these tricky sharp positions than my opponent. } 5. Nc3 { [%cal Gc3d5] } 5... Qxd4 (5... Qxg2?? 6. Be4! Qxe4+ 7. Nxe4 $18 { Free queen! }) (5... Qd8 6. dxc5 Bxc5 7. Bf4 $14 { For sure the most reasonable line where the queen takes, but also the least natural looking } { [%csl Gc3,Gd3,Gf4,Gc5] }) 6. Nb5 Qe5+ (6... Qd8 7. Bf4 Na6 8. Qe2 $16 { [%csl Gc8][%cal Gd3a6,Ge2a6,Gb5d6,Gd6c8,Gg1f3,Ge1g1,Gh1f1,Gc8e6] }) 7. Ne2 { [%cal Ge5e2,Gc1f4] } 7... Na6 8. Bf4 Qf6 (8... Qxb2 9. Rb1 Qf6 (9... Qxa2 10. Nec3 Qa5 11. Ra1 Qd8 12. Rxa6 bxa6 13. Nc7+ Ke7 $16 { White is down 4 pawns for a rook, and luckily they were all from the same side so it is worth it for white } { [%csl Gc5][%cal Gc7a8,Ge1g1,Gg1f1,Gc3e4] }) 10. Nd6+ Bxd6 11. Bb5+ Bd7 12. Bxd7+ Kxd7 13. Qxd6+ $18) 9. Nd6+ Bxd6 10. Bxd6 $14 { More developed, and white owns the bishop pair } { [%csl Gd3,Gd6][%cal Ge1g1,Gh1f1,Gc2c3] } *
+
+
+[Event "French Defense: Schlechter Variation for White: Center Variation: c5-c4 Variation"]
+[Date "2021.03.19"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "C00"]
+[Opening "French Defense: Schlechter Variation"]
+[StudyName "French Defense: Schlechter Variation for White"]
+[ChapterName "Center Variation: c5-c4 Variation"]
+[ChapterURL "https://lichess.org/study/eiZ1Cmyl/UhkrzsyJ"]
+[Annotator "https://lichess.org/@/HendyLi"]
+[UTCDate "2021.03.19"]
+[UTCTime "17:14:41"]
+[Orientation "white"]
+
+1. e4 e6 2. d4 d5 3. Bd3 c5 4. exd5 exd5 { A little less ambitious then taking with the queen, which is a good thing with black. } 5. Nf3 { White doesn't yet want to take the pawn on c4, leaving black with an IQP (important chess concept). While that will be good, white wants to leave the tension on the square until black moves his bishop, so white does not allow black to develop with tempo } { [%cal Gf3d4,Gc5d4,Gf8c5] } 5... c4 { Other moves her aren't as good as black, as any developing move I'm just going to castle and get developed and wait to take on c5 until the black bishop moves } 6. Be2 Bd6 (6... Nf6 7. O-O Bd6) 7. O-O { This is a typical position of an IQP, where once we can untangle our position will be better as we pressure the c pawn with a b3 push, untangle, and eventually get a pawn up with the weak d-pawn, or trade into a winning endgame. } { [%csl Gd5,Gc4,Gb1,Gc1,Ga1,Gd6][%cal Gb2b3,Gf1e1,Gg8f6] } *
+
+
+[Event "French Defense: Schlechter Variation for White: Main Line: Endgame Variation"]
+[Date "2021.03.19"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "C00"]
+[Opening "French Defense: Schlechter Variation"]
+[StudyName "French Defense: Schlechter Variation for White"]
+[ChapterName "Main Line: Endgame Variation"]
+[ChapterURL "https://lichess.org/study/eiZ1Cmyl/zvpXynNC"]
+[Annotator "https://lichess.org/@/HendyLi"]
+[UTCDate "2021.03.19"]
+[UTCTime "16:24:05"]
+[Orientation "white"]
+
+1. e4 e6 2. d4 d5 3. Bd3 { [%cal Gd3e4] } 3... dxe4 { [%cal Ge4d3,Gd3e4] } 4. Bxe4 { Here blacks take the pawn, forcing us to touch the same piece again, and centralize it so that he can develop Nf6 with tempo. } 4... Nf6 { [%cal Ge4f3] } 5. Bf3 c5 { We pull our bishop back, and then black makes his best move in expanding on the queenside. If we immediately trade, he gets to develop his bishop with the tempo } 6. Ne2 cxd4 7. Qxd4 Qxd4 8. Nxd4 { Black has chose to enter a queenless middlegame, where white controls more space. Obviously there is effort to put in, but this position is completely winning for white imo. } { [%cal Gf3c6,Gd4f5,Gd4b5] } 8... Bd6 9. Nb5 Be5 10. Nd2 O-O 11. Nc4 { White's knights are so good here, threatening to dislodge the bishop from protecting the b2 pawn, or forcing more positional weakness in black's position. } { [%cal Gb5d6,Gc4d6] } *
+
+
+[Event "French Defense: Schlechter Variation for White: Main Line: Bishop Trade Variation"]
+[Date "2021.03.19"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "C00"]
+[Opening "French Defense: Schlechter Variation"]
+[StudyName "French Defense: Schlechter Variation for White"]
+[ChapterName "Main Line: Bishop Trade Variation"]
+[ChapterURL "https://lichess.org/study/eiZ1Cmyl/JrFFuPA5"]
+[Annotator "https://lichess.org/@/HendyLi"]
+[UTCDate "2021.03.19"]
+[UTCTime "22:07:05"]
+[Orientation "white"]
+
+1. e4 e6 2. d4 d5 3. Bd3 dxe4 4. Bxe4 Nf6 5. Bf3 c5 6. Ne2 Nc6 7. Be3 Nd5? 8. Bxd5! Qxd5 9. Nbc3 Qxg2 (9... Qc4) 10. Rg1 Qxh2 11. Bf4 { [%cal Gc3b5,Gb5c7] } 11... Qh5 { This move doesn't really matter } 12. Nb5 { And now the pressure on the c7 square is too great, and black cannot even move his king to a square to escape the fork successfully. Stockfish says its equal, but Black has to play perfectly to earn a draw here. } *
+
+
+[Event "French Defense: Schlechter Variation for White: Main Line: Push Variation"]
+[Date "2021.03.19"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "C00"]
+[Opening "French Defense: Schlechter Variation"]
+[StudyName "French Defense: Schlechter Variation for White"]
+[ChapterName "Main Line: Push Variation"]
+[ChapterURL "https://lichess.org/study/eiZ1Cmyl/MyT9sp4N"]
+[Annotator "https://lichess.org/@/HendyLi"]
+[UTCDate "2021.03.19"]
+[UTCTime "22:16:23"]
+[Orientation "white"]
+
+1. e4 e6 2. d4 d5 3. Bd3 dxe4 4. Bxe4 c5 5. Ne2 Nc6 6. Be3 e5? 7. Bxc6+ bxc6 8. dxe5 Qxd1+ 9. Kxd1 { Black's doubled pawns are weak. So is white's e5 pawn, but white is a pawn up, so if the tempo is needed } { [%csl Gc6,Gc5,Gb1,Ga1,Gf8,Gg8,Gh8,Gh1][%cal Gc8g4] } *
+
+
+[Event "French Defense: Schlechter Variation for White: Main Line"]
+[Date "2021.03.19"]
+[Result "*"]
+[Variant "Standard"]
+[ECO "C00"]
+[Opening "French Defense: Schlechter Variation"]
+[StudyName "French Defense: Schlechter Variation for White"]
+[ChapterName "Main Line"]
+[ChapterURL "https://lichess.org/study/eiZ1Cmyl/PaClbAAH"]
+[Annotator "https://lichess.org/@/HendyLi"]
+[UTCDate "2021.03.19"]
+[UTCTime "22:25:38"]
+[Orientation "white"]
+
+1. e4 e6 2. d4 d5 3. Bd3 dxe4 4. Bxe4 Nf6 5. Bf3 c5 6. Ne2 Nc6 7. Be3 cxd4 8. Nxd4 Ne5 9. Nc3 a6 (9... Nxf3+? 10. Qxf3 { [%csl Gf3,Ge3,Gd4,Gc3,Gf6] }) (9... Bb4? 10. Nb5 { [%csl Gc7][%cal Gd1d8,Gb5c7,Ge3b6] }) 10. Qe2 *
+
+

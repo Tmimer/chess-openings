@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import itertools
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
@@ -120,6 +121,29 @@ def test_edges_merge_by_uci_union_and_conflicting_stats():
     assert merge_edges(eb, ea) == m
 
 
+def test_comment_that_grew_beats_the_old_one():
+    old, grown = edge("x", comment="Plan"), edge("x", comment="Plan | Study: attack f7")
+    assert merge_edges(old, grown) == merge_edges(grown, old)
+    assert merge_edges(old, grown)["comment"] == "Plan | Study: attack f7"
+
+
+def test_last_comment_edit_wins_even_if_shorter_or_deleted():
+    old = edge("x", comment="a long old comment", commentAt=100)
+    short = edge("x", comment="new", commentAt=200)
+    deleted = edge("x", commentAt=300)
+    for a, b in ((old, short), (short, old)):
+        assert merge_edges(a, b)["comment"] == "new" and merge_edges(a, b)["commentAt"] == 200
+    for a, b in ((short, deleted), (deleted, short)):
+        assert "comment" not in merge_edges(a, b)
+
+
+def test_comment_merge_is_associative():
+    edges = [edge("x", comment="b"), edge("x", comment="aa"), edge("x", comment="z", commentAt=5), edge("x"),
+             edge("x", commentAt=5)]
+    for a, b, c in itertools.permutations(edges, 3):
+        assert merge_edges(merge_edges(a, b), c) == merge_edges(a, merge_edges(b, c))
+
+
 def ucis(r: dict, fen: str = FEN_A) -> list[str]:
     return [e["uci"] for e in r["nodes"][fen]["edges"]]
 
@@ -229,7 +253,7 @@ def _samples():
     return p1, p2, p3
 
 
-def test_personal_books_merge_sealed_months_and_pick_higher_games():
+def test_personal_books_pick_higher_games_and_only_its_own_sealed_months():
     pc = pbook(
         total_games=320,
         sealed=["2025/01", "2025/02"],
@@ -245,7 +269,8 @@ def test_personal_books_merge_sealed_months_and_pick_higher_games():
     for x, y in ((pc, phone), (phone, pc)):
         merged = merge_personal_books(x, y)
         assert merged["totalGamesIndexed"] == 320
-        assert merged["sealedArchiveMonths"] == ["2025/01", "2025/02", "2025/03"]
+        # 2025/03 was only counted in the losing copy: it must stay open to be fetched again
+        assert merged["sealedArchiveMonths"] == ["2025/01", "2025/02"]
         assert merged["nodes"][FEN_A]["totalGames"] == 320
 
 
@@ -423,7 +448,7 @@ def test_personal_books_api_sync_round_trip(client):
     pb = merged["personalBooks"][0]
     assert pb["id"] == "chesscom:hikaru:w"
     assert pb["totalGamesIndexed"] == 450
-    assert pb["sealedArchiveMonths"] == ["2025/01", "2025/02", "2025/03"]
+    assert pb["sealedArchiveMonths"] == ["2025/01", "2025/02"]
     got = client.get("/api/sync").json()
     assert got["personalBooks"] == merged["personalBooks"]
 
@@ -438,6 +463,62 @@ def test_post_then_get_round_trip_preserves_extra_fields(client):
     assert n["card"]["difficulty"] == 4.2 and n["card"]["due"] == "2026-01-01T00:00:00.000Z"
     assert n["edges"][0]["gameCount"] == 3
     assert got["repertoires"] == r.json()["repertoires"]
+
+
+def test_study_annotations_round_trip(client):
+    study_edge = edge(
+        "e7e5",
+        nags=[1, 5, 146],
+        comment='Najdorf – "best" 🔥 {f7}',
+        commentAt=1234,
+        annotations={
+            "arrows": [{"orig": "b1", "dest": "c3", "brush": "blue"}, {"orig": "e2", "dest": "e4", "brush": "green"}],
+            "circles": [{"square": "f7", "brush": "red"}],
+        },
+    )
+    n = node(FEN_A, [study_edge], card(FEN_A, 50, difficulty=4.2, reps=7))
+    client.post("/api/sync", json={**payload(rep(nodes={FEN_A: n})), "syncedAt": 1})
+    client.post("/api/sync", json={**payload(rep(nodes={FEN_A: n})), "syncedAt": 2})
+    got = client.get("/api/sync").json()["repertoires"][0]["nodes"][FEN_A]
+    assert got["edges"] == [study_edge]
+    assert got["card"] == n["card"]
+
+
+def test_concurrent_posts_lose_nothing(client):
+    errors = []
+
+    def push(i: int) -> None:
+        try:
+            body = {**payload(rep(nodes={f"fen{i}": node(f"fen{i}")}), rep(f"own{i}")), "syncedAt": i}
+            assert client.post("/api/sync", json=body).status_code == 200
+        except Exception as err:  # surfaced below: an exception in a thread would go unnoticed
+            errors.append(err)
+
+    threads = [threading.Thread(target=push, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    reps = {r["id"]: r for r in client.get("/api/sync").json()["repertoires"]}
+    assert set(reps) == {"r1", *(f"own{i}" for i in range(8))}
+    assert set(reps["r1"]["nodes"]) == {f"fen{i}" for i in range(8)}
+
+
+def test_failed_merge_leaves_the_stored_state_untouched(client, monkeypatch):
+    client.post("/api/sync", json={**payload(rep("keep")), "syncedAt": 1})
+    real = main.canon
+
+    def broken(obj):
+        if isinstance(obj, dict) and obj.get("id") == "new":
+            raise RuntimeError("disk full")
+        return real(obj)
+
+    monkeypatch.setattr(main, "canon", broken)
+    with pytest.raises(RuntimeError):
+        client.post("/api/sync", json={**payload(rep("new")), "syncedAt": 2})
+    monkeypatch.setattr(main, "canon", real)
+    assert [r["id"] for r in client.get("/api/sync").json()["repertoires"]] == ["keep"]
 
 
 def test_two_clients_merge(client):
