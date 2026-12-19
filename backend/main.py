@@ -1,9 +1,12 @@
-﻿"""VenomRep sync server — 1-click JSON merge (GET/POST /api/sync).
+"""VenomRep sync server — 1-click JSON merge (GET/POST /api/sync).
 
 Run (LAN-accessible, so a phone can reach it):
     cd backend
     python -m venv .venv && .venv\\Scripts\\pip install -r requirements.txt
     .venv\\Scripts\\uvicorn main:app --host 0.0.0.0 --port 8000
+
+Access: only the app's own pages (this computer, the home network, the published site). Allow more
+with env ``VENOMREP_ALLOWED_ORIGINS``; see ``origin_guard.py``.
 
 Storage: SQLite (stdlib ``sqlite3``). DB path from env ``VENOMREP_DB``
 (default: ``backend/venomrep.db``, git-ignored).
@@ -49,6 +52,7 @@ from pydantic import BaseModel, ConfigDict
 
 from lichess_proxy import get_env_lichess_token
 from lichess_proxy import router as lichess_router
+from origin_guard import OriginGuard
 
 JSON = dict[str, Any]
 
@@ -571,15 +575,17 @@ def merge_into_db(incoming: JSON) -> JSON:
 
 app = FastAPI(title="VenomRep Sync", version="0.1.0")
 
-# Wildcard origins, no credentials: valid per CORS spec and allows localhost + LAN phones.
+# `OriginGuard` (added last, so it runs first) has already refused every page that isn't ours; the
+# CORS answer names the page instead of `*`, so a cached copy is of no use to anybody else.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=".*",
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["Retry-After"],
 )
+app.add_middleware(OriginGuard)
 app.include_router(lichess_router)
 
 

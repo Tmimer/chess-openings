@@ -565,7 +565,7 @@ def test_cors_preflight_allows_lan_origin(client):
         },
     )
     assert r.status_code == 200
-    assert r.headers["access-control-allow-origin"] == "*"
+    assert r.headers["access-control-allow-origin"] == "http://192.168.1.50:5173"
 
 
 def test_malformed_payload_422(client):
