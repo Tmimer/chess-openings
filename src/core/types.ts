@@ -293,6 +293,8 @@ export interface RepertoireGap {
   opponentPickRate: number;
   recommendedReply?: RepertoireEdge;
   topCandidates: RepertoireEdge[];
+  /** Found without Lichess data: `opponentMoveGames` and `opponentPickRate` are engine estimates. */
+  estimated?: boolean;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -316,7 +318,10 @@ export interface MoveDiffResult {
   userPv: string[];
   /** Principal variation (UCI) after the book move. */
   bookPv: string[];
-  /** Per-square overlay comparing both branches after 4 plies. */
+  /**
+   * Per-square overlay comparing both branches after 4 plies, seen from the user's move: `gained-control` is
+   * control only the user's move gets, `lost-control` is control only the book move gets.
+   */
   squareDiffs: Array<{
     square: string;
     status: 'gained-control' | 'lost-control' | 'opponent-outpost' | 'material-lost';
@@ -381,7 +386,12 @@ export interface PersonalMoveStat {
   losses: number;
   lastPlayedMs: number;
   avgOpponentRating: number;
+  /** The same counts per month the games were played in (`YYYY/MM`, UTC). Missing in books from older versions. */
+  months?: Record<string, MonthTally>;
 }
+
+/** `[games, wins, draws]` */
+export type MonthTally = [number, number, number];
 
 /** A position in the player's personal opening tree, keyed by its {@link NormalizedFen}. */
 export interface PersonalNode {
@@ -416,6 +426,8 @@ export interface PersonalBook {
    * fresh book: compare with `sameIndexFilters`.
    */
   indexFilters?: GameFilters;
+  /** Every move has its counts per month, so the book can be narrowed to a date range exactly. */
+  hasMonthlyCounts?: boolean;
 }
 
 /** Optional limits on which games are indexed. */
@@ -444,5 +456,7 @@ export interface RepertoireInsightTask {
   sharpnessIndex: number;
   opponentCliffCp: number;
   evalDropCp: number;
+  /** Lichess was not available: `lichessWinRate` is an engine estimate. */
+  estimated?: boolean;
 }
 

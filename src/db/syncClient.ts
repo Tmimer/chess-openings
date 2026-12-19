@@ -276,7 +276,7 @@ export async function exportBackupJson(database: VenomRepDB = db): Promise<strin
     repertoires,
     ...(personalBooks.length > 0 ? { personalBooks } : {}),
   };
-  return JSON.stringify(backup, null, 2);
+  return JSON.stringify(backup);
 }
 
 /**

@@ -1,5 +1,35 @@
 @import "tailwindcss";
 
+/*
+ * Touch targets: everything that can be tapped is at least 44 x 44 px on small or touch screens. This sits in the
+ * base layer, so a component can still ask for something else with a utility class.
+ */
+@layer base {
+  @media (width < 64rem), (pointer: coarse) {
+    button,
+    select,
+    input:not([type='checkbox'], [type='radio'], [type='file']),
+    a[target='_blank'],
+    [role='button'],
+    label:has(> input[type='file']),
+    label:has(> input[type='checkbox']) {
+      min-height: 2.75rem;
+    }
+
+    button {
+      min-width: 2.75rem;
+      justify-content: center;
+    }
+
+    /* Icon-only buttons: keep the icon in the middle of the larger area. */
+    button:has(> svg:only-child) {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+  }
+}
+
 /* High-contrast dark theme scrollbars across desktop and mobile */
 :root {
   color-scheme: dark;

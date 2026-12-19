@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { State } from 'ts-fsrs';
 import { compilePgnToRepertoire, exportRepertoireToPgn, normalizeFen } from '../../core/pgnCompiler';
 import type { Repertoire } from '../../core/types';
+import { buildStudyTablePairs, buildTreeModel, previewSideline } from './treeUtils';
 import { VariationTree } from './VariationTree';
 
 afterEach(() => {
@@ -335,5 +336,48 @@ describe('VariationTree move editing', () => {
     const next = onRepertoireChange.mock.calls[0]![0] as Repertoire;
     expect(next.nodes[rep.rootFen]!.edges.map((e) => e.san)).toEqual(['e4']);
     expect(Object.keys(next.nodes)).toHaveLength(Object.keys(rep.nodes).length - 3);
+  });
+});
+
+describe('study notation of nested variations (E2E_BUGS.md P1-10)', () => {
+  const rep = compilePgnToRepertoire(
+    '1. e4 e5 (1... c5 2. Nf3 (2. c3 d5 (2... Nf6 3. e5 Nd5)) 2... d6 3. d4) 2. Nf3 *', 'Nested', 'w', { id: 'n' },
+  );
+  const text = (tokens: Array<{ moveLabel: string } | string>) =>
+    tokens.map((t) => (typeof t === 'string' ? t : t.moveLabel)).join(' ').replaceAll('( ', '(').replaceAll(' )', ')');
+  const block = buildStudyTablePairs(buildTreeModel(rep).rows)[0]!.blackSidelines[0]!;
+
+  it('is in PGN order, with its brackets', () => {
+    expect(text(block.tokens)).toBe('1... c5 2. Nf3 (2. c3 2... d5 (2... Nf6 3. e5 3... Nd5)) 2... d6 3. d4');
+  });
+
+  it('closes the brackets of a shortened preview', () => {
+    expect(text(previewSideline(block.tokens, 1))).toBe('1... c5');
+    expect(text(previewSideline(block.tokens, 2))).toBe('1... c5 2. Nf3');
+    expect(text(previewSideline(block.tokens, 3))).toBe('1... c5 2. Nf3 (2. c3)');
+    expect(text(previewSideline(block.tokens, 5))).toBe('1... c5 2. Nf3 (2. c3 2... d5 (2... Nf6))');
+    expect(previewSideline(block.tokens, 99)).toEqual(block.tokens);
+  });
+
+  it('renders like that', () => {
+    render(<VariationTree repertoire={rep} defaultViewMode="study" />);
+    fireEvent.click(screen.getByTestId('sideline-expand-c7c5'));
+    const line = screen.getByTestId('study-sideline-c7c5').textContent!;
+    expect(line.startsWith('(1... c52. Nf3(2. c32... d5(2... Nf63. e53... Nd5))2... d63. d4)')).toBe(true);
+  });
+});
+
+describe('a concealed tree (P1-2a)', () => {
+  it('shows no move and no comment until the user asks for them', () => {
+    const rep = compilePgnToRepertoire('1. e4 { the answer } e5 2. Nf3 *', 'Secret', 'w', { id: 's' });
+    const onReveal = vi.fn();
+    const { rerender } = render(<VariationTree repertoire={rep} concealed onReveal={onReveal} />);
+    expect(screen.queryByTestId('tree-node-e2e4')).toBeNull();
+    expect(screen.getByTestId('variation-tree').textContent).not.toMatch(/1\. e4|the answer/);
+    expect(screen.getByTestId('fsrs-summary').textContent).toContain('Due: 2');
+    fireEvent.click(screen.getByTestId('reveal-tree-btn'));
+    expect(onReveal).toHaveBeenCalled();
+    rerender(<VariationTree repertoire={rep} />);
+    expect(screen.getByTestId('tree-node-e2e4').textContent).toContain('the answer');
   });
 });

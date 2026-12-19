@@ -2,9 +2,12 @@
  * Drill engine — 3-tier FSRS second-chance protocol (GEMINI.md invariant #5).
  *
  *  Attempt 1 correct -> `cold-pass`:  Rating.Good, or Rating.Easy if solved in < 2500 ms AND the card's
- *                       stability is > 3 days (Easy is never granted during a weak-queue re-drill).
- *                       If the node is in `sessionWeakQueue`, `consecutiveColdHits` is incremented and the
- *                       node leaves the queue once its required cold hits are reached.
+ *                       stability is > 3 days.
+ *                       If the node is in `sessionWeakQueue`, this is a re-drill of a move missed minutes ago:
+ *                       it only releases the session lock (`consecutiveColdHits` is incremented, and the node
+ *                       leaves the queue once its required cold hits are reached). It is not a review, so the
+ *                       schedule set by Rating.Again stays; otherwise missing a move and repeating it would
+ *                       end in a longer interval than knowing it right away.
  *  Attempt 1 wrong   -> `second-chance-hint`: origin square of the primary book move is hinted, board does NOT
  *                       advance, nothing is graded yet. (The Hint button counts as a wrong first attempt:
  *                       call with `playedUci: null`.)
@@ -145,7 +148,7 @@ export interface GradeAttemptInput {
 
 /** Everything the UI needs to render the outcome of one attempt. */
 export interface DrillOutcome extends DrillAttemptResult {
-  /** Updated card; present when the attempt was graded (every status except `second-chance-hint`). */
+  /** Updated card (every status except `second-chance-hint`); a re-drill only changes its `consecutiveColdHits`. */
   card?: FSRSCardState;
   /** The queue after this attempt (new array; the input is untouched). */
   sessionWeakQueue: WeakQueueEntry[];
@@ -306,12 +309,11 @@ export function gradeAttempt(input: GradeAttemptInput): DrillOutcome {
   if (attemptNumber === 1) {
     if (correct) {
       // Tier 1: cold pass.
-      const stability = node.card?.stability ?? 0;
-      const grade = weakEntry
-        ? Rating.Good // re-drills never earn Easy
-        : ratingForFirstTry(true, elapsedMs, stability);
       const hits = (weakEntry?.streakBroken ? 0 : (node.card?.consecutiveColdHits ?? 0)) + 1;
-      const card = review(grade, hits);
+      const isRedrill = weakEntry !== undefined && node.card !== undefined;
+      const grade = isRedrill ? undefined : ratingForFirstTry(true, elapsedMs, node.card?.stability ?? 0);
+      const card: FSRSCardState =
+        grade === undefined ? { ...node.card!, consecutiveColdHits: hits } : review(grade, hits);
       const queue = weakEntry && hits >= weakEntry.requiredColdHits
         ? sessionWeakQueue.filter((e) => !isOwnEntry(e))
         : sessionWeakQueue.map((e) => {
@@ -322,7 +324,7 @@ export function gradeAttempt(input: GradeAttemptInput): DrillOutcome {
       return {
         ...base,
         status: 'cold-pass',
-        fsrsRatingApplied: grade,
+        ...(grade === undefined ? {} : { fsrsRatingApplied: grade }),
         card,
         sessionWeakQueue: queue,
         sessionRemainingWeakCount: queue.length,

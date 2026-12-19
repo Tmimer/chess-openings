@@ -22,7 +22,7 @@ import type {
   StudyMergePreview,
 } from '../types/contracts';
 
-export { conflictKey, extractStudyId, PRESET_LICHESS_STUDIES } from '../core/studyImport';
+export { conflictKey, extractStudyId, PRESET_LICHESS_STUDIES, studyOrientation } from '../core/studyImport';
 
 /* -------------------------------------------------------------------------- */
 /* Helpers & Conversions                                                      */

@@ -364,11 +364,31 @@ describe('sessionWeakQueue lock', () => {
     expect(cleared.sessionWeakQueue.map((e) => e.repertoireId)).toEqual(['rep-2']);
   });
 
-  it('never grants Easy during a re-drill, even when fast and stable', () => {
+  it('a re-drill only releases the lock: the schedule stays as graded at the miss', () => {
     const miss = grade({ attemptNumber: 2 });
-    const node = { ...applied(nodeE4, miss), card: { ...miss.card!, stability: 50 } };
-    const out = grade({ node, queue: miss.sessionWeakQueue, elapsedMs: 100 });
-    expect(out.fsrsRatingApplied).toBe(Rating.Good);
+    const out = grade({ node: applied(nodeE4, miss), queue: miss.sessionWeakQueue, elapsedMs: 100 });
+    expect(out.fsrsRatingApplied).toBeUndefined();
+    expect(out.card).toEqual({ ...miss.card!, consecutiveColdHits: 1 });
+  });
+
+  it('missing a move never leads to a longer interval than knowing it', () => {
+    const known = grade({ node: nodeNf3, playedUci: 'g1f3' }).card!;
+    // P1-3 of E2E_BUGS.md: missed twice, one cold pass, missed again, then two cold passes.
+    let node = nodeBb5;
+    let queue: SessionWeakQueue = [];
+    let clock = NOW.getTime();
+    const step = (attemptNumber: 1 | 2, playedUci: string) => {
+      const out = grade({ node, attemptNumber, playedUci, queue, now: new Date((clock += 5_000)) });
+      node = applied(node, out);
+      queue = out.sessionWeakQueue;
+    };
+    for (const [attempt, uci] of [[1, 'a2a3'], [2, 'a2a3'], [1, 'f1b5'], [1, 'a2a3'], [2, 'a2a3'], [1, 'f1b5'], [1, 'f1b5']] as const) {
+      step(attempt, uci);
+    }
+    expect(isSessionComplete(queue)).toBe(true);
+    expect(node.card!.state).not.toBe(State.Review);
+    expect(new Date(node.card!.due).getTime()).toBeLessThanOrEqual(new Date(known.due).getTime());
+    expect(node.card!.stability).toBeLessThan(known.stability);
   });
 
   it('tracks several weak nodes independently and in order', () => {

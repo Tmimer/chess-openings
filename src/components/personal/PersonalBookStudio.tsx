@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
 import clsx from 'clsx';
 import {
@@ -47,7 +47,8 @@ import {
 import { STANDARD_START_FEN, normalizeFen } from '../../core/pgnCompiler';
 import {
   createEmptyPersonalBook,
-  sameIndexFilters,
+  formatYearMonthUtc,
+  personalBookSince,
   scanPersonalBookForVenomTasks,
   streamChessComArchives,
   streamLichessPersonalGames,
@@ -91,11 +92,18 @@ const DATE_RANGE_OPTIONS: ReadonlyArray<{ id: PersonalDateRange; label: string; 
 const MIN_RATING_OPTIONS = [0, 1400, 1600, 1800, 2000, 2200] as const;
 const MIN_GAMES_OPTIONS = [1, 3, 5, 10, 20] as const;
 
-function dateRangeCutoffMs(range: PersonalDateRange, nowMs: number): number | null {
+/**
+ * Start of a date range, or `null` for all time. Ranges begin with a whole month (UTC): games are downloaded and
+ * counted by month.
+ */
+function dateRangeStartMs(range: PersonalDateRange, nowMs: number): number | null {
   const opt = DATE_RANGE_OPTIONS.find((o) => o.id === range);
   if (!opt || opt.months === null) return null;
-  return nowMs - opt.months * 30 * 24 * 60 * 60 * 1000;
+  const now = new Date(nowMs);
+  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - opt.months, 1);
 }
+
+const isAbort = (err: unknown): boolean => (err as Error | null)?.name === 'AbortError';
 
 const TIME_CONTROL_LABELS: ReadonlyArray<{ id: TimeControlOption; label: string }> = [
   { id: 'bullet', label: 'Bullet' },
@@ -205,6 +213,16 @@ function mergeMoveStatRecord(
         lastPlayedMs: Math.max(existing.lastPlayedMs, stat.lastPlayedMs),
         avgOpponentRating: weightedRating,
       };
+      if (existing.months && stat.months) {
+        const months = { ...existing.months };
+        for (const [month, [games, wins, draws]] of Object.entries(stat.months)) {
+          const [g, w, d] = months[month] ?? [0, 0, 0];
+          months[month] = [g + games, w + wins, d + draws];
+        }
+        target[uci].months = months;
+      } else {
+        delete target[uci].months;
+      }
     }
   }
 }
@@ -266,6 +284,7 @@ function mergePersonalBooksForView(
     totalGamesIndexed,
     sealedArchiveMonths: Array.from(sealedSet),
     lastSyncedTimestampMs,
+    hasMonthlyCounts: books.every((b) => b.hasMonthlyCounts),
     nodes: mergedNodes,
   };
 }
@@ -384,8 +403,8 @@ export function PersonalBookStudio({
   /** Reference database the explorer and the leak scan compare against. */
   const [compareDb, setCompareDb] = useState<'lichess' | 'masters'>('lichess');
   const compareLabel = compareDb === 'masters' ? 'Masters' : 'Lichess 2000–2200';
-  // View filters: they narrow the table below. The harvester always indexes every game, so changing them needs
-  // no new download. They work per move, on its last game and its average opponent.
+  // The date range decides which games are downloaded, and which of the downloaded ones are counted. Rating and
+  // minimum games only narrow the table: they work per move, the rating on its average opponent.
   const [dateRange, setDateRange] = useState<PersonalDateRange>('all');
   const [minRating, setMinRating] = useState<number>(0);
   const [minGames, setMinGames] = useState<number>(1);
@@ -397,7 +416,18 @@ export function PersonalBookStudio({
   const [cachedMonthsCount, setCachedMonthsCount] = useState<number>(0);
   const [streamError, setStreamError] = useState<string | null>(null);
 
-  const [scanningTasks, setScanningTasks] = useState<boolean>(false);
+  const [scanProgress, setScanProgress] = useState<{ scanned: number; total: number } | null>(null);
+  const scanningTasks = scanProgress !== null;
+  const scanAbort = useRef<AbortController | null>(null);
+  const streamAbort = useRef<AbortController | null>(null);
+  // Leaving the view ends its downloads and engine searches.
+  useEffect(
+    () => () => {
+      scanAbort.current?.abort();
+      streamAbort.current?.abort();
+    },
+    [],
+  );
   const [tasks, setTasks] = useState<RepertoireInsightTask[]>([]);
   const [taskFilter, setTaskFilter] = useState<TaskFilter>('all');
   const [injectingTaskId, setInjectingTaskId] = useState<string | null>(null);
@@ -415,6 +445,18 @@ export function PersonalBookStudio({
   const [explorerAuthFallback, setExplorerAuthFallback] = useState<boolean>(false);
   const [hasLichessToken, setHasLichessToken] = useState<boolean>(() => Boolean(getLichessToken()));
   const [tokenVersion, setTokenVersion] = useState<number>(0);
+
+  /** First month of the selected date range (`YYYY/MM`). */
+  const firstMonth = useMemo(() => {
+    const start = dateRangeStartMs(dateRange, now());
+    return start === null ? null : formatYearMonthUtc(new Date(start));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- a new `now` function every render is no new date
+  }, [dateRange]);
+  /** The player's games in the selected date range. */
+  const viewBook = useMemo(
+    () => (personalBook && firstMonth ? personalBookSince(personalBook, firstMonth) : personalBook),
+    [personalBook, firstMonth],
+  );
 
   const explorerLoading = explorerState.fen !== explorerFen;
   const explorerResp = explorerState.fen === explorerFen ? explorerState.resp : null;
@@ -470,7 +512,11 @@ export function PersonalBookStudio({
   // Helper to run the Personal-Biased Venom Scanner against a PersonalBook.
   const runTaskScan = useCallback(
     async (bookToScan: PersonalBook) => {
-      setScanningTasks(true);
+      scanAbort.current?.abort();
+      const controller = new AbortController();
+      scanAbort.current = controller;
+      const { signal } = controller;
+      setScanProgress({ scanned: 0, total: 0 });
       let scanFallbackActive = false;
       try {
         const found = await scanTasksFn(
@@ -483,6 +529,7 @@ export function PersonalBookStudio({
                   ratings: [2000, 2200],
                   speeds: selectedSpeeds,
                   endpoint: compareDb,
+                  signal,
                 });
               } catch (err) {
                 if (isLichessAuthError(err)) {
@@ -497,11 +544,18 @@ export function PersonalBookStudio({
               fen,
               personalBook: bookToScan,
               stockfishBridge: effectiveBridge,
+              signal,
             });
           },
           scanStockfishEvaluator,
           venomConfig,
           {
+            signal,
+            onProgress: ({ scanned, total, tasks: soFar }) => {
+              if (signal.aborted) return;
+              setScanProgress({ scanned, total });
+              setTasks(soFar);
+            },
             fallbackOnAuthError: true,
             onAuthFallback: () => {
               scanFallbackActive = true;
@@ -509,13 +563,17 @@ export function PersonalBookStudio({
             },
           },
         );
-        setTasks(found);
+        if (!signal.aborted) setTasks(found);
       } catch (err) {
-        setStreamError(
-          err instanceof Error ? err.message : 'Failed to scan personal book for Venom tasks.',
-        );
+        // Stopped: the tasks found until then stay.
+        if (!signal.aborted && !isAbort(err)) {
+          setStreamError(
+            err instanceof Error ? err.message : 'Failed to scan personal book for Venom tasks.',
+          );
+        }
       } finally {
-        setScanningTasks(false);
+        // A newer scan has its own progress.
+        if (scanAbort.current === controller) setScanProgress(null);
       }
     },
     [effectiveBridge, explorerQueue, scanStockfishEvaluator, scanTasksFn, selectedSpeeds, compareDb, venomConfig],
@@ -565,6 +623,7 @@ export function PersonalBookStudio({
       .then((res) => {
         if (!cancelled) {
           setExplorerState({ fen: explorerFen, resp: res });
+          setExplorerAuthFallback(false);
         }
       })
       .catch(async (err) => {
@@ -574,8 +633,9 @@ export function PersonalBookStudio({
           try {
             const fallbackRes = await synthesizeFallbackExplorerResponse({
               fen: explorerFen,
-              personalBook,
+              personalBook: viewBook,
               stockfishBridge: effectiveBridge,
+              signal: controller.signal,
             });
             if (!cancelled) {
               setExplorerState({ fen: explorerFen, resp: fallbackRes });
@@ -594,7 +654,7 @@ export function PersonalBookStudio({
       // Positions clicked through quickly must not queue up in front of the one finally shown.
       controller.abort();
     };
-  }, [effectiveBridge, explorerFen, explorerQueue, personalBook, selectedSpeeds, compareDb, tokenVersion]);
+  }, [effectiveBridge, explorerFen, explorerQueue, viewBook, selectedSpeeds, compareDb, tokenVersion]);
 
   const toggleSpeed = (speed: TimeControlOption) => {
     setSelectedSpeeds((prev) => {
@@ -605,6 +665,19 @@ export function PersonalBookStudio({
     });
   };
 
+  /** Tasks belong to one color: never offer White's moves for a Black repertoire. */
+  const changeColor = (next: Color) => {
+    if (next === color) return;
+    scanAbort.current?.abort();
+    setTasks([]);
+    setPreviewTask(null);
+    setPersonalBook(null);
+    setColor(next);
+  };
+
+  const inSelectedRange = (book: PersonalBook): PersonalBook =>
+    firstMonth ? personalBookSince(book, firstMonth) : book;
+
   const handleStreamFullHistory = async () => {
     const trimmedChess = chessComUsername.trim();
     const trimmedLichess = lichessUsername.trim();
@@ -613,6 +686,12 @@ export function PersonalBookStudio({
       return;
     }
 
+    const controller = new AbortController();
+    streamAbort.current = controller;
+    const { signal } = controller;
+    const rangeStartMs = dateRangeStartMs(dateRange, now()) ?? undefined;
+    let scannable: PersonalBook | null = null;
+    scanAbort.current?.abort();
     setStreamError(null);
     setStreaming(true);
     setProgress({ monthsCompleted: 0, totalMonths: 1, gamesIndexed: 0 });
@@ -647,8 +726,16 @@ export function PersonalBookStudio({
       };
       const partialSpeeds = selectedSpeeds.length < TIME_CONTROL_LABELS.length;
 
+      const fresh = (b: PersonalBook) =>
+        createEmptyPersonalBook({ id: b.id, username: b.username, platform: b.platform, color: b.color });
+      /** Books from older versions can't tell when a move was played: a date range needs them indexed again. */
+      const lacksMonths = (b: PersonalBook) =>
+        rangeStartMs !== undefined && b.totalGamesIndexed > 0 && !b.hasMonthlyCounts;
+
       if (trimmedChess) {
-        const dual = await loadDualBooks('chesscom', trimmedChess);
+        const loaded = await loadDualBooks('chesscom', trimmedChess);
+        const reindex = lacksMonths(loaded.white) || lacksMonths(loaded.black);
+        const dual = reindex ? { white: fresh(loaded.white), black: fresh(loaded.black) } : loaded;
         // Snapshot sealed months: the streamer seals months in place.
         const sealedBefore = {
           white: [...dual.white.sealedArchiveMonths],
@@ -669,11 +756,15 @@ export function PersonalBookStudio({
             politeDelayMs: 250,
             now: new Date(now()),
             indexer,
+            signal,
+            // Earlier months are left out but not sealed: a wider range picks them up later.
+            minDateMs: rangeStartMs,
             onProgress: (p) => {
               setProgress(p);
             },
           }),
           async () => {
+            if (reindex) return; // the complete older book is worth more than a fragment
             for (const side of ['white', 'black'] as const) {
               if (dual[side].totalGamesIndexed > 0) {
                 await savePersonalBook(storable(dual[side], side), database);
@@ -695,21 +786,27 @@ export function PersonalBookStudio({
       if (trimmedLichess) {
         const speeds = partialSpeeds ? [...selectedSpeeds].sort() : undefined;
         const loaded = await loadDualBooks('lichess', trimmedLichess);
-        // Lichess continues from the newest indexed game. With other time controls than last time, earlier
-        // games of the added ones would never be asked for: start over.
-        const startOver = [loaded.white, loaded.black].some(
-          (b) => b.totalGamesIndexed > 0 && !sameIndexFilters(b, { speeds }),
+        // Lichess continues from the newest indexed game. Games from before the first indexed one, or of time
+        // controls that were left out so far, would never be asked for: start over if any are wanted now.
+        const indexed = [loaded.white, loaded.black].filter((b) => b.totalGamesIndexed > 0);
+        const startOver = indexed.some(
+          (b) =>
+            lacksMonths(b) ||
+            (b.indexFilters?.speeds ?? []).join() !== (speeds ?? []).join() ||
+            (b.indexFilters?.minDateMs ?? 0) > (rangeStartMs ?? 0),
         );
-        const fresh = (b: PersonalBook) =>
-          createEmptyPersonalBook({ id: b.id, username: b.username, platform: b.platform, color: b.color });
         const dual = startOver ? { white: fresh(loaded.white), black: fresh(loaded.black) } : loaded;
+        /** What the book covers once this download is done. */
+        const minDateMs = startOver || indexed.length === 0 ? rangeStartMs : indexed[0]!.indexFilters?.minDateMs;
         const res = await orSaveProgress(
           streamLichessFn({
             username: trimmedLichess,
             book: dual,
             fetchFn: wrappedFetch,
             indexer,
+            signal,
             speeds,
+            minDateMs,
             onProgress: (p) => {
               setProgress(p);
             },
@@ -733,20 +830,23 @@ export function PersonalBookStudio({
       if (merged) {
         setPersonalBook(merged);
         setCachedMonthsCount(merged.sealedArchiveMonths.length);
-        await runTaskScan(merged);
+        scannable = merged;
       }
     } catch (err) {
-      setStreamError(err instanceof Error ? err.message : 'Failed to stream game history.');
+      if (signal.aborted) setStreamError('Download stopped. The months finished so far are saved.');
+      else setStreamError(err instanceof Error ? err.message : 'Failed to stream game history.');
     } finally {
       indexer.dispose?.();
       setStreaming(false);
     }
+    // The download is done. The scan takes its own time, shows its own progress and can be stopped.
+    if (scannable && !signal.aborted) void runTaskScan(inSelectedRange(scannable));
   };
 
   // Current position node inside PersonalBook.
   const currentPersonalNode: PersonalNode | undefined = useMemo(
-    () => personalBook?.nodes[explorerFen],
-    [personalBook, explorerFen],
+    () => viewBook?.nodes[explorerFen],
+    [viewBook, explorerFen],
   );
 
   // Merge Personal moves + Lichess 2000-2200 moves side-by-side for Explorer table.
@@ -823,17 +923,13 @@ export function PersonalBookStudio({
       });
     }
 
-    const cutoffMs = dateRangeCutoffMs(dateRange, now());
     const filteredRows = rows.filter((row) => {
       if (!row.personal) {
         // Keep Lichess reference moves visible when default filters are active
-        return minGames <= 1 && minRating === 0 && cutoffMs === null;
+        return minGames <= 1 && minRating === 0;
       }
       if (row.personal.games < minGames) return false;
       if (minRating > 0 && row.personal.avgOpponentRating > 0 && row.personal.avgOpponentRating < minRating) {
-        return false;
-      }
-      if (cutoffMs !== null && row.personal.lastPlayedMs > 0 && row.personal.lastPlayedMs < cutoffMs) {
         return false;
       }
       return true;
@@ -846,7 +942,7 @@ export function PersonalBookStudio({
     });
 
     return filteredRows;
-  }, [color, currentPersonalNode, explorerFen, explorerResp, history.length, venomConfig, dateRange, minRating, minGames, now]);
+  }, [color, currentPersonalNode, explorerFen, explorerResp, history.length, venomConfig, minRating, minGames]);
 
   const navigateMove = useCallback(
     (uci: string, san: string, explicitNextFen?: NormalizedFen) => {
@@ -1005,7 +1101,7 @@ export function PersonalBookStudio({
         san: task.recommendedMoveSan || recMove.san,
         nextFen: afterRecFen,
         venomScore: Math.round(task.venomScore),
-        winRate: task.lichessWinRate,
+        ...(task.estimated ? {} : { winRate: task.lichessWinRate }),
         comment: `Venom upgrade: ${task.recommendedMoveSan} (Venom ${Math.round(task.venomScore)}, Cliff +${Math.round(task.opponentCliffCp)}cp)`,
         nags: [],
         annotations: {
@@ -1183,7 +1279,7 @@ export function PersonalBookStudio({
                   type="button"
                   data-testid="color-toggle-w"
                   aria-pressed={color === 'w'}
-                  onClick={() => setColor('w')}
+                  onClick={() => changeColor('w')}
                   className={clsx(
                     'rounded-md px-3 py-1.5 text-xs font-semibold transition',
                     color === 'w'
@@ -1197,7 +1293,7 @@ export function PersonalBookStudio({
                   type="button"
                   data-testid="color-toggle-b"
                   aria-pressed={color === 'b'}
-                  onClick={() => setColor('b')}
+                  onClick={() => changeColor('b')}
                   className={clsx(
                     'rounded-md px-3 py-1.5 text-xs font-semibold transition',
                     color === 'b'
@@ -1240,12 +1336,12 @@ export function PersonalBookStudio({
 
           {/* Stream Action */}
           <div className="flex shrink-0 items-center gap-2">
-            {personalBook && personalBook.totalGamesIndexed > 0 && (
+            {viewBook && viewBook.totalGamesIndexed > 0 && (
               <button
                 type="button"
                 data-testid="rescan-tasks-btn"
                 disabled={streaming || scanningTasks}
-                onClick={() => void runTaskScan(personalBook)}
+                onClick={() => void runTaskScan(viewBook)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-white/5 px-3 py-2 text-xs font-medium text-neutral-200 ring-1 ring-white/10 transition hover:bg-white/10 disabled:opacity-50"
               >
                 <RefreshCw
@@ -1253,6 +1349,17 @@ export function PersonalBookStudio({
                   aria-hidden="true"
                 />
                 <span>{scanningTasks ? 'Scanning...' : 'Rescan Leaks'}</span>
+              </button>
+            )}
+
+            {streaming && (
+              <button
+                type="button"
+                data-testid="cancel-stream-btn"
+                onClick={() => streamAbort.current?.abort()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-white/5 px-3 py-2 text-xs font-medium text-neutral-200 ring-1 ring-white/10 transition hover:bg-white/10"
+              >
+                Cancel
               </button>
             )}
 
@@ -1268,12 +1375,18 @@ export function PersonalBookStudio({
               ) : (
                 <DownloadCloud className="h-4 w-4" aria-hidden="true" />
               )}
-              <span>{streaming ? 'Streaming History...' : 'Stream Full History'}</span>
+              <span>
+                {streaming
+                  ? 'Streaming History...'
+                  : dateRange === 'all'
+                    ? 'Stream Full History'
+                    : `Stream ${DATE_RANGE_OPTIONS.find((o) => o.id === dateRange)!.label}`}
+              </span>
             </button>
           </div>
         </div>
 
-        {/* View filters: Date Range, Min Rating, Min Games */}
+        {/* Date range (download and counts) and table filters (Min Rating, Min Games) */}
         <div
           data-testid="personal-harvester-filters"
           className="mt-3 flex flex-wrap items-center justify-between gap-2.5 border-t border-white/10 pt-3 text-xs"
@@ -1343,6 +1456,13 @@ export function PersonalBookStudio({
             </label>
           </div>
         </div>
+
+        {firstMonth && personalBook && personalBook.totalGamesIndexed > 0 && !personalBook.hasMonthlyCounts && (
+          <p data-testid="date-range-legacy-note" className="mt-2 text-[11px] text-amber-200">
+            These games were indexed by an older version that didn&apos;t keep dates per move. Stream them again for
+            exact numbers in this date range.
+          </p>
+        )}
 
         {/* OpeningTree-style Live Progress Bar */}
         {(streaming || progress || (personalBook && personalBook.totalGamesIndexed > 0)) && (
@@ -1508,7 +1628,8 @@ export function PersonalBookStudio({
                     <span>Score {Math.round(previewTask.venomScore)}</span>
                   </div>
                   <p className="mt-1 text-[11px] text-emerald-200/80">
-                    Green arrow marks recommended {previewTask.recommendedMoveSan} (Lichess Win{' '}
+                    Green arrow marks recommended {previewTask.recommendedMoveSan} (
+                    {previewTask.estimated ? 'Estimated' : 'Lichess'} Win{' '}
                     {Math.round(previewTask.lichessWinRate * 100)}%, Cliff +
                     {Math.round(previewTask.opponentCliffCp)}cp).
                   </p>
@@ -1606,7 +1727,7 @@ export function PersonalBookStudio({
                       <th className="py-2 pr-1.5 sm:pr-2">Games</th>
                       <th className="py-2 pr-1.5 sm:min-w-[115px] sm:pr-2">Your W/D/L</th>
                       <th className="py-2 pr-1.5 sm:min-w-[110px] sm:pr-2">
-                        {explorerAuthFallback ? 'SF + Personal' : compareLabel}
+                        {explorerResp?.estimated ? 'SF + Personal' : compareLabel}
                       </th>
                       <th className="py-2 text-right">Venom</th>
                     </tr>
@@ -1677,7 +1798,9 @@ export function PersonalBookStudio({
                                     {row.lichessWinPct}% W · {row.lichessDrawPct}% D · {row.lichessLossPct}% L
                                   </span>
                                   <span className="text-[10px] text-neutral-500">
-                                    {row.lichessGames.toLocaleString()} games
+                                    {explorerResp?.estimated
+                                      ? 'estimated, no game data'
+                                      : `${row.lichessGames.toLocaleString()} games`}
                                   </span>
                                 </div>
                               ) : (
@@ -1739,9 +1862,20 @@ export function PersonalBookStudio({
               </p>
             </div>
             {scanningTasks && (
-              <span className="inline-flex items-center gap-1.5 text-xs text-amber-300">
+              <span className="inline-flex items-center gap-2 text-xs text-amber-300">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                <span>Analyzing habits...</span>
+                <span data-testid="scan-progress">
+                  Analyzing habits...
+                  {scanProgress.total > 0 && ` ${scanProgress.scanned} / ${scanProgress.total} positions`}
+                </span>
+                <button
+                  type="button"
+                  data-testid="cancel-scan-btn"
+                  onClick={() => scanAbort.current?.abort()}
+                  className="rounded-lg bg-white/5 px-2 py-1 font-medium text-neutral-200 ring-1 ring-white/10 hover:bg-white/10"
+                >
+                  Stop
+                </button>
               </span>
             )}
           </div>
@@ -1824,7 +1958,7 @@ export function PersonalBookStudio({
                 data-testid="empty-tasks-state"
                 className="rounded-lg border border-dashed border-white/10 bg-neutral-950/60 p-6 text-center text-xs text-neutral-400"
               >
-                {personalBook && personalBook.totalGamesIndexed > 0
+                {viewBook && viewBook.totalGamesIndexed > 0
                   ? scanningTasks
                     ? `Scanning your most-reached positions with ${compareLabel} & Stockfish...`
                     : 'No matching leaks or dry habits found for this filter.'
@@ -1916,7 +2050,7 @@ export function PersonalBookStudio({
                         </span>
                       </span>
                       <span className="rounded bg-white/5 px-2 py-0.5 font-medium text-neutral-200 ring-1 ring-white/10">
-                        Lichess Win {Math.round(task.lichessWinRate * 100)}%
+                        {task.estimated ? 'Estimated' : 'Lichess'} Win {Math.round(task.lichessWinRate * 100)}%
                       </span>
                     </div>
 

@@ -64,6 +64,7 @@ function resolveUciSan(
 /**
  * Synthesize a `LichessExplorerResponse`-compatible payload for `fen` by combining
  * the user's `PersonalBook` frequencies/win-rates with local Stockfish `MultiPV 3` analysis.
+ * It is marked `estimated`: its game counts are weights for the ranking, not statistics.
  */
 export async function synthesizeFallbackExplorerResponse(
   opts: ExplorerFallbackOptions,
@@ -218,5 +219,6 @@ export async function synthesizeFallbackExplorerResponse(
     draws: totalDraws,
     black: totalBlack,
     moves,
+    estimated: true,
   };
 }

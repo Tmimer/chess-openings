@@ -68,7 +68,6 @@ export function StudySourceStep({
       if (!newRepertoireName.trim()) {
         onNewRepertoireNameChange(preset.openingGroup);
       }
-      onRepertoireSideChange(preset.side);
     }
     onFetchStudy(preset.id, preset);
   };
@@ -155,10 +154,6 @@ export function StudySourceStep({
               onChange={(e) => {
                 const val = e.target.value;
                 onTargetRepertoireIdChange(val);
-                const found = repertoires.find((r) => r.id === val);
-                if (found) {
-                  onRepertoireSideChange(found.color === 'w' ? 'white' : 'black');
-                }
               }}
               className="w-full rounded-lg bg-neutral-900 px-3 py-2 text-xs font-medium text-neutral-100 ring-1 ring-white/15 focus:outline-none focus:ring-2 focus:ring-violet-400"
             >

@@ -188,13 +188,13 @@ export function LichessTokenConfig({
             data-testid="lichess-token-input"
             autoComplete="off"
             spellCheck={false}
-            className="w-full rounded-lg bg-neutral-900 py-1.5 pr-8 pl-3 font-mono text-xs text-neutral-100 ring-1 ring-white/15 placeholder:text-neutral-400 focus:ring-2 focus:ring-sky-400 focus:outline-none"
+            className="w-full rounded-lg bg-neutral-900 py-1.5 pr-12 pl-3 font-mono lg:pr-8 text-xs text-neutral-100 ring-1 ring-white/15 placeholder:text-neutral-400 focus:ring-2 focus:ring-sky-400 focus:outline-none"
           />
           <button
             type="button"
             onClick={() => setRevealed((r) => !r)}
             aria-label={revealed ? 'Hide Lichess API token' : 'Show Lichess API token'}
-            className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-neutral-400 hover:text-white"
+            className="absolute top-1/2 right-0.5 -translate-y-1/2 rounded p-0.5 lg:right-2 text-neutral-400 hover:text-white"
           >
             {revealed ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
           </button>

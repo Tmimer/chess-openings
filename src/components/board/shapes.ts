@@ -96,7 +96,7 @@ export interface SquareHighlight {
 /** Tailwind classes per highlight kind (yellow `hint` pulses). */
 export const HIGHLIGHT_CLASS: Record<SquareHighlightKind, string> = {
   hint: 'bg-yellow-300/60 ring-4 ring-inset ring-yellow-300 animate-pulse',
-  'gained-control': 'bg-emerald-500/40 ring-2 ring-inset ring-emerald-300/80',
+  'gained-control': 'bg-sky-500/40 ring-2 ring-inset ring-sky-300/80',
   'lost-control': 'bg-orange-500/45 ring-2 ring-inset ring-orange-300/80',
   'opponent-outpost': 'bg-purple-600/45 ring-2 ring-inset ring-purple-300/80',
   'material-lost': 'bg-red-600/50 ring-2 ring-inset ring-red-300',
@@ -104,8 +104,8 @@ export const HIGHLIGHT_CLASS: Record<SquareHighlightKind, string> = {
 
 export const HIGHLIGHT_LABEL: Record<SquareHighlightKind, string> = {
   hint: 'Hint: move this piece',
-  'gained-control': 'Control gained by the book move',
-  'lost-control': 'Control lost after your move',
+  'gained-control': 'Control only your move gets',
+  'lost-control': 'Control you give up (the book move gets it)',
   'opponent-outpost': 'Outpost for the opponent',
   'material-lost': 'Material lost',
 };

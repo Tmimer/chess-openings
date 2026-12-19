@@ -216,11 +216,11 @@ export function createPersonalBookStockfishEvaluator(
 ): (
   fen: string,
   moveUci?: string,
-  context?: { fenBefore?: string },
+  context?: { fenBefore?: string; signal?: AbortSignal },
 ) => Promise<CandidateStockfishAnalysis> {
   return async (fen, moveUci, context) => {
     if (moveUci && context?.fenBefore) {
-      const res = await evaluateMoveWithEngine(evaluate, context.fenBefore, moveUci);
+      const res = await evaluateMoveWithEngine(evaluate, context.fenBefore, moveUci, context.signal);
       if (res) {
         return {
           multiPvEvalsCp: res.multiPvEvalsCp.length > 0 ? res.multiPvEvalsCp : [-res.moverEvalAfterCp],
@@ -229,7 +229,7 @@ export function createPersonalBookStockfishEvaluator(
         };
       }
     }
-    const result = await evaluate(fen);
+    const result = await evaluate(fen, context?.signal);
     if (!result) return { multiPvEvalsCp: [0, 0, 0] };
     const lines = [...result.lines].sort((a, b) => a.multipv - b.multipv).map((l) => l.scoreCp);
     return {

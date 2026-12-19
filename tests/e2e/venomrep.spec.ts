@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test'
-import type { Locator, Page, Route } from '@playwright/test'
+import type { Locator, Page } from '@playwright/test'
 import { Chess } from 'chess.js'
+import { builderButton, revealTree, routeExplorer, syncButton } from './helpers'
 import type { LichessExplorerMove, LichessExplorerResponse } from '../../src/core/lichessAutoBuilder'
 import type { SyncPayload } from '../../src/core/types'
 
@@ -109,21 +110,7 @@ function buildMockExplorerResponse(rawFen: string | null): LichessExplorerRespon
 }
 
 async function mockLichessExplorer(page: Page): Promise<{ getRequestCount: () => number }> {
-  let requests = 0
-  const fulfillExplorer = async (route: Route) => {
-    requests += 1
-    const url = new URL(route.request().url())
-    const body = buildMockExplorerResponse(url.searchParams.get('fen'))
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(body),
-    })
-  }
-
-  await page.route('https://explorer.lichess.ovh/lichess*', fulfillExplorer)
-  await page.route('https://explorer.lichess.ovh/masters*', fulfillExplorer)
-  return { getRequestCount: () => requests }
+  return { getRequestCount: await routeExplorer(page, buildMockExplorerResponse) }
 }
 
 async function mockSyncApi(page: Page): Promise<{
@@ -378,10 +365,7 @@ async function openVariationTreeView(page: Page): Promise<Locator> {
 }
 
 async function openAutoBuilderModal(page: Page): Promise<Locator> {
-  const trigger = page
-    .getByRole('button', { name: /auto-build|venom.*builder|lichess.*builder|builder/i })
-    .or(page.getByTestId('auto-builder-btn'))
-    .first()
+  const trigger = builderButton(page)
   await expect(trigger).toBeVisible()
   await trigger.click()
 
@@ -472,12 +456,12 @@ test.describe('VenomRep E2E Suite', () => {
     const diffDrawer = page
       .getByTestId('move-diff-drawer')
       .or(page.getByRole('dialog', { name: /why was my move bad/i }))
-    await expect(diffDrawer).toHaveAttribute('aria-hidden', 'false')
+    await expect(diffDrawer).toBeVisible()
     await expect(diffDrawer).toContainText(/why was my move bad/i)
 
     const closeBtn = diffDrawer.getByRole('button', { name: 'Close' })
     await closeBtn.click()
-    await expect(diffDrawer).toHaveAttribute('aria-hidden', 'true')
+    await expect(diffDrawer).toBeHidden()
   })
 
   test('c) DAG Variation Tree & PGN Import/Export renders nodes, transposition badges, and imports a variation', async ({
@@ -487,6 +471,7 @@ test.describe('VenomRep E2E Suite', () => {
     await assertInteractiveBoard(page)
 
     const treeContainer = await openVariationTreeView(page)
+    await revealTree(page)
 
     // Verify DAG nodes render
     const treeNodes = treeContainer
@@ -584,10 +569,7 @@ test.describe('VenomRep E2E Suite', () => {
     }
 
     // Trigger 1-Click Sync and assert POST /api/sync payload round-trip
-    const syncBtn = page
-      .getByRole('button', { name: /sync/i })
-      .or(page.getByTestId('sync-btn'))
-      .first()
+    const syncBtn = syncButton(page)
     await expect(syncBtn).toBeVisible()
 
     const syncResponsePromise = page.waitForResponse(
@@ -698,7 +680,7 @@ test.describe('VenomRep E2E Suite', () => {
     await expect(page.getByTestId('personal-book-studio')).toBeHidden({ timeout: 15_000 })
 
     // Trigger 1-Click Sync to inspect the updated active repertoire & personalBooks payload
-    const syncBtn = page.getByTestId('sync-btn').first()
+    const syncBtn = syncButton(page)
     const syncResponsePromise = page.waitForResponse(
       (res) => res.url().includes('/api/sync') && res.request().method() === 'POST',
     )

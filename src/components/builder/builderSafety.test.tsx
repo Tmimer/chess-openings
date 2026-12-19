@@ -1,8 +1,8 @@
 /** What the Venom Builder must not do to a user's repertoire, or to a build that is still running. */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Chess } from 'chess.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { LichessExplorerQueue } from '../../core/lichessAutoBuilder';
+import { DexieExplorerCache, LichessExplorerQueue } from '../../core/lichessAutoBuilder';
 import type { LichessExplorerMove } from '../../core/lichessAutoBuilder';
 import { compilePgnToRepertoire, normalizeFen, STANDARD_START_FEN } from '../../core/pgnCompiler';
 import type { NormalizedFen, RepertoireEdge } from '../../core/types';
@@ -120,5 +120,42 @@ describe('helpers', () => {
     const move = { uci: 'e2e4', san: 'e4', white: 60, draws: 5, black: 35 };
     expect(await gate(() => undefined)(start, 'e2e4', move)).toBeUndefined();
     expect(await gate()(start, 'e2e4', move)).toEqual({ evalLossCp: 0 }); // no engine in use at all
+  });
+});
+
+describe('after a 401 from Lichess (E2E_BUGS.md P0-2, P1-7)', () => {
+  const fenOf = (url: string) => normalizeFen(new URL(url).searchParams.get('fen')!);
+  const lichessRefuses = () => {
+    const asked: string[] = [];
+    const queue = new LichessExplorerQueue({
+      cache: new DexieExplorerCache(`sticky-${Math.random()}`),
+      fetchFn: (async (url: string) => {
+        asked.push(url);
+        if (url.includes('/lichess?')) return new Response('', { status: 401 });
+        const moves = fenOf(url) === normalizeFen(STANDARD_START_FEN) ? [popular('e2e4', 'e4'), popular('d2d4', 'd4')] : [];
+        return new Response(JSON.stringify({ white: 12_000, draws: 4_000, black: 8_000, moves }));
+      }) as unknown as typeof fetch,
+    });
+    return { queue, asked };
+  };
+
+  it('labels estimates, and a Masters build afterwards shows real numbers again', async () => {
+    const { queue, asked } = lichessRefuses();
+    render(<AutoBuilderModal open onClose={() => {}} onComplete={() => {}} queue={queue} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Start Cyborg Mode' }));
+    const panel = await screen.findByTestId('cyborg-panel');
+    expect(within(panel).getAllByText('Estimated (Stockfish fallback)').length).toBeGreaterThan(0);
+    expect(panel.textContent).not.toMatch(/\d games|Pick|Draw|Decisive/);
+    expect(screen.getByTestId('lichess-fallback-badge')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reset Configuration' }));
+    fireEvent.click(screen.getByTestId('explorer-db-masters'));
+    expect(screen.queryByTestId('lichess-fallback-badge')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Start Cyborg Mode' }));
+    const e4 = await screen.findByTestId('cyborg-candidate-e2e4');
+    expect(asked.some((u) => u.includes('/masters?'))).toBe(true);
+    expect(e4.textContent).toContain('10,500 games');
+    expect(e4.textContent).toContain('Pick 43.8%'); // 10,500 of 24,000; used to be over 100 %
+    expect(screen.queryByText('Estimated (Stockfish fallback)')).toBeNull();
   });
 });

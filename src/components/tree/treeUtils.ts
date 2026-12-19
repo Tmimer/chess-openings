@@ -1,4 +1,5 @@
 import { State } from 'ts-fsrs';
+import { dueNodes } from '../../core/drillEngine';
 import { parseComment } from '../../core/pgnCompiler';
 import type {
   ArrowBrush,
@@ -304,10 +305,10 @@ export function mergeImportedIntoRepertoire(current: Repertoire, imported: Reper
   };
 }
 
+/** Counts for the tree header. "Due" means the same as everywhere in the app: what a drill would ask now. */
 export function summarizeFsrsCounts(repertoire: Repertoire, nowDate: Date) {
   let newCount = 0;
   let learningCount = 0;
-  let dueCount = 0;
   let lapsedCount = 0;
 
   for (const node of Object.values(repertoire.nodes)) {
@@ -315,11 +316,10 @@ export function summarizeFsrsCounts(repertoire: Repertoire, nowDate: Date) {
     if (!status) continue;
     if (status.label === 'New') newCount += 1;
     if (status.label === 'Learning') learningCount += 1;
-    if (status.isDue) dueCount += 1;
     if (status.isLapsed) lapsedCount += 1;
   }
 
-  return { newCount, learningCount, dueCount, lapsedCount };
+  return { newCount, learningCount, dueCount: dueNodes(repertoire, nowDate).length, lapsedCount };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -336,10 +336,16 @@ export interface BreadcrumbStep {
   incomingCount: number;
 }
 
+/** A move, or a bracket around a variation inside the sideline. */
+export type SidelineToken = TreeRow | '(' | ')';
+
 export interface StudySidelineBlock {
   key: string;
   rootRow: TreeRow;
+  /** All moves, in the order of `tokens`. */
   moves: TreeRow[];
+  /** The sideline in PGN order, without its outer brackets. */
+  tokens: SidelineToken[];
 }
 
 export interface StudyTurnPair {
@@ -482,17 +488,36 @@ export function findTranspositionRows(rows: TreeRow[]): TreeRow[] {
   return result;
 }
 
-function flattenSideline(row: TreeRow): TreeRow[] {
-  const list: TreeRow[] = [row];
-  if (row.children.length === 0) return list;
-  const mainChild = row.children[0]!;
-  // Include any immediate sub-variations first or follow mainline spine linearly
-  for (const child of row.children) {
-    if (child === mainChild) continue;
-    list.push(...flattenSideline(child));
+/** PGN order: a variation stands in brackets right after the move it replaces, then the line goes on. */
+function sidelineTokens(row: TreeRow): SidelineToken[] {
+  const tokens: SidelineToken[] = [row];
+  for (let siblings = row.children; siblings.length > 0; siblings = siblings[0]!.children) {
+    const [main, ...alternatives] = siblings as [TreeRow, ...TreeRow[]];
+    tokens.push(main);
+    for (const alternative of alternatives) tokens.push('(', ...sidelineTokens(alternative), ')');
   }
-  list.push(...flattenSideline(mainChild));
-  return list;
+  return tokens;
+}
+
+/** The first `count` moves of a sideline, with every bracket that is opened also closed. */
+export function previewSideline(tokens: SidelineToken[], count: number): SidelineToken[] {
+  const preview: SidelineToken[] = [];
+  let moves = 0;
+  let open = 0;
+  for (const token of tokens) {
+    if (token === '(') {
+      if (moves === count) break;
+      open += 1;
+    } else if (token === ')') {
+      open -= 1;
+    } else if (moves === count) {
+      break;
+    } else {
+      moves += 1;
+    }
+    preview.push(token);
+  }
+  return [...preview, ...Array.from({ length: open }, () => ')' as const)];
 }
 
 function moveNumberFromLabel(label: string, fallbackPly: number, rootBlackToMove: boolean): number {
@@ -511,11 +536,10 @@ export function buildStudyTablePairs(rows: TreeRow[], rootBlackToMove = false): 
 
   while (siblings.length > 0) {
     const mainRow = siblings[0]!;
-    const sidelines: StudySidelineBlock[] = siblings.slice(1).map((alt) => ({
-      key: alt.key,
-      rootRow: alt,
-      moves: flattenSideline(alt),
-    }));
+    const sidelines: StudySidelineBlock[] = siblings.slice(1).map((alt) => {
+      const tokens = sidelineTokens(alt);
+      return { key: alt.key, rootRow: alt, tokens, moves: tokens.filter((t): t is TreeRow => typeof t !== 'string') };
+    });
 
     const isBlack = mainRow.moveLabel.includes('...');
     const moveNumber = moveNumberFromLabel(mainRow.moveLabel, mainRow.ply, rootBlackToMove);

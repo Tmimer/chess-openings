@@ -43,9 +43,14 @@ describe('random drill sessions', () => {
         const fen = fens[Math.floor(rand() * fens.length)]!;
         const weak = model.get(fen);
         if (rand() < 0.5) {
+          const before = nodes.get(fen)!;
           const out = attempt(fen, 1, true);
           expect(out.status).toBe('cold-pass');
-          expect([3, 4]).toContain(out.fsrsRatingApplied);
+          // A re-drill is not a review: the schedule stays as it is.
+          if (weak) {
+            expect(out.fsrsRatingApplied).toBeUndefined();
+            expect({ ...out.card, consecutiveColdHits: 0 }).toEqual({ ...before.card, consecutiveColdHits: 0 });
+          } else expect([3, 4]).toContain(out.fsrsRatingApplied);
           if (weak && ++weak.streak >= weak.needs) model.delete(fen);
         } else {
           const first = attempt(fen, 1, false);

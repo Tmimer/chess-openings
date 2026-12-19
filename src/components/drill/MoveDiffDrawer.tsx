@@ -67,21 +67,19 @@ export function MoveDiffDrawer({
     };
   }, [diff, fen]);
 
+  if (!open) return null;
+
   return (
     <aside
       role="dialog"
       aria-label="Why was my move bad?"
-      aria-hidden={!open}
       data-testid="move-diff-drawer"
       className={clsx(
-        'fixed z-40 overflow-y-auto bg-neutral-900 text-neutral-100 shadow-2xl ring-1 ring-white/10 transition-transform duration-200',
-        // mobile: bottom sheet above the action bar
-        'inset-x-0 bottom-[4.5rem] max-h-[60vh] rounded-t-2xl',
+        'fixed z-40 overflow-y-auto bg-neutral-900 text-neutral-100 shadow-2xl ring-1 ring-white/10',
+        // mobile: bottom sheet above the action bar and the tab bar
+        'inset-x-0 bottom-32 max-h-[50vh] rounded-t-2xl',
         // desktop: right-hand drawer
         'lg:inset-x-auto lg:bottom-0 lg:right-0 lg:top-0 lg:max-h-none lg:w-96 lg:rounded-none',
-        open
-          ? 'visible translate-y-0 lg:translate-x-0'
-          : 'invisible pointer-events-none translate-y-[120%] lg:translate-x-full lg:translate-y-0',
       )}
     >
       <header className="sticky top-0 flex items-center justify-between border-b border-white/10 bg-neutral-900 px-4 py-3">
@@ -150,7 +148,8 @@ export function MoveDiffDrawer({
 
             <p>
               <span className="mr-1 inline-block h-2.5 w-2.5 rounded-full bg-red-500" />
-              Refutation: <strong>{view.refutationSan}</strong> — the opponent&apos;s best reply to your move (red arrow).
+              Refutation: <strong>{view.refutationSan}</strong> — the opponent&apos;s best reply (red arrow). The
+              board shows the position after {view.userSan}.
               <br />
               <span className="mr-1 inline-block h-2.5 w-2.5 rounded-full bg-emerald-500" />
               Book move (green arrow).

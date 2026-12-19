@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import type { Locator, Page } from '@playwright/test';
+import { builderButton } from './helpers';
 
 const MULTI_CHAPTER_PGN = [
   '[Event "Morra Study: Introduction"]',
@@ -148,9 +149,17 @@ test.describe('Overnight UI E2E Flows (Study Import, Blitz Drill, Visual Diff, B
     await expect(page.getByTestId('highlight-hint')).toHaveAttribute('data-square', 'e2');
     await expect(page.getByTestId('book-comment')).toHaveCount(0);
 
+    // The comparison would give the answer away: not before the position is revealed or solved.
+    await expect(page.getByRole('button', { name: 'Why Was My Move Bad?' })).toBeDisabled();
+
+    // 2nd wrong attempt (a2 -> a3) -> Forced Replay badge + Weak Queue header pill
+    await playTapMove(page, board, 'a2', 'a3');
+    await expect(page.getByTestId('forced-replay-badge')).toBeVisible();
+    await expect(page.getByTestId('weak-queue-pill')).toContainText('Weak Queue: 1');
+
     // Open 4-Ply Visual Diff Drawer & toggle Square-Diff Overlay
     await page.getByRole('button', { name: 'Why Was My Move Bad?' }).click();
-    await expect(page.getByTestId('move-diff-drawer')).toHaveAttribute('aria-hidden', 'false');
+    await expect(page.getByTestId('move-diff-drawer')).toBeVisible();
     const overlayToggle = page.getByTestId('toggle-square-diff-overlay');
     await expect(overlayToggle).toBeVisible({ timeout: 15_000 });
     await expect(overlayToggle).toHaveAttribute('aria-pressed', 'true');
@@ -158,10 +167,7 @@ test.describe('Overnight UI E2E Flows (Study Import, Blitz Drill, Visual Diff, B
     await expect(overlayToggle).toHaveAttribute('aria-pressed', 'false');
     await page.keyboard.press('Escape');
 
-    // 2nd wrong attempt (a2 -> a3) -> Forced Replay badge + Weak Queue header pill -> physical replay e2->e4
-    await playTapMove(page, board, 'a2', 'a3');
-    await expect(page.getByTestId('forced-replay-badge')).toBeVisible();
-    await expect(page.getByTestId('weak-queue-pill')).toContainText('Weak Queue: 1');
+    // Physical replay e2->e4
     await playTapMove(page, board, 'e2', 'e4');
     await expect(page.getByRole('button', { name: 'Next' })).toBeEnabled();
     expect(pageErrors).toEqual([]);
@@ -177,7 +183,7 @@ test.describe('Overnight UI E2E Flows (Study Import, Blitz Drill, Visual Diff, B
     await expect(page.getByTestId('board-wrapper')).toBeVisible();
 
     // Venom Builder Locked Trunk & Sharpness Weight
-    await page.getByTestId('auto-builder-btn').click();
+    await builderButton(page).click();
     await expect(page.getByTestId('locked-trunk-badge')).toContainText('Locked Trunk');
     await expect(page.getByTestId('sharpness-weight-slider')).toBeVisible();
     await page.keyboard.press('Escape');

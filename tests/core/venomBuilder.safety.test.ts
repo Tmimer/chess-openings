@@ -159,6 +159,6 @@ describe('scores', () => {
 describe('without Lichess', () => {
   it('suggests nothing when neither the engine nor the player\'s games have an answer', async () => {
     const response = await synthesizeFallbackExplorerResponse({ fen: STANDARD_START_FEN, evaluateMultiPv: async () => [] });
-    expect(response).toEqual({ white: 0, draws: 0, black: 0, moves: [] }); // used to make up 1. a3, 1. a4 and 1. b3
+    expect(response).toEqual({ white: 0, draws: 0, black: 0, moves: [], estimated: true }); // used to make up 1. a3, 1. a4 and 1. b3
   });
 });

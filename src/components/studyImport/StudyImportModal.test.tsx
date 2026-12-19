@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { createEmptyCard, Rating, fsrs } from 'ts-fsrs';
 import { compilePgnToRepertoire } from '../../core/pgnCompiler';
 import { fromFsrsCard, toFsrsCard } from '../../core/types';
-import type { NormalizedFen } from '../../core/types';
+import type { NormalizedFen, Repertoire } from '../../core/types';
 import { PRESET_LICHESS_STUDIES } from '../../hooks/useStudyImporter';
 import { StudyImportModal } from './StudyImportModal';
 
@@ -185,5 +185,41 @@ describe('StudyImportModal (4-step Lichess Study Importer)', () => {
     const [result] = onComplete.mock.calls[0]!;
     const sans = result.repertoire.nodes[afterC5Fen]!.edges.map((e: { san: string }) => e.san);
     expect(sans).toEqual(['d4', 'Nf3']);
+  });
+});
+
+describe('importing into a new repertoire (E2E_BUGS.md P1-4, P2-3)', () => {
+  const black = '[Event "S: One"]\n[Orientation "black"]\n\n1. e4 c5 2. Nf3 d6 3. d4 cxd4 *';
+
+  it('takes the side the study is written for, and ends with the summary', async () => {
+    const white = compilePgnToRepertoire('1. e4 *', 'Mine', 'w', { id: 'mine' });
+    const onImportComplete = vi.fn();
+    const modal = (active: Repertoire, all: Repertoire[]) => (
+      <StudyImportModal open onClose={() => {}} repertoires={all} activeRepertoire={active} onImportComplete={onImportComplete} />
+    );
+    const { rerender } = render(modal(white, [white]));
+    fireEvent.change(screen.getByTestId('study-target-repertoire-select'), { target: { value: '__new_study_repertoire__' } });
+    fireEvent.click(screen.getByTestId('source-tab-pgn'));
+    fireEvent.change(screen.getByTestId('study-raw-pgn-textarea'), { target: { value: black } });
+    fireEvent.click(screen.getByTestId('parse-raw-pgn-btn'));
+    expect(screen.getByTestId('triage-continue-btn').textContent).toContain('Create Black Repertoire');
+    fireEvent.click(screen.getByTestId('triage-continue-btn'));
+
+    const created = (onImportComplete.mock.calls[0]![0] as { repertoire: Repertoire }).repertoire;
+    expect(created.color).toBe('b');
+    // The app makes the new repertoire the active one; the dialog must not start over because of it.
+    rerender(modal(created, [white, created]));
+    expect(screen.getByTestId('import-summary-step')).toBeTruthy();
+  });
+
+  it('keeps the side the user picked', () => {
+    const white = compilePgnToRepertoire('1. e4 *', 'Mine', 'w', { id: 'mine' });
+    render(<StudyImportModal open onClose={() => {}} repertoires={[white]} activeRepertoire={white} onImportComplete={() => {}} />);
+    fireEvent.change(screen.getByTestId('study-target-repertoire-select'), { target: { value: '__new_study_repertoire__' } });
+    fireEvent.click(screen.getByTestId('study-side-white'));
+    fireEvent.click(screen.getByTestId('source-tab-pgn'));
+    fireEvent.change(screen.getByTestId('study-raw-pgn-textarea'), { target: { value: black } });
+    fireEvent.click(screen.getByTestId('parse-raw-pgn-btn'));
+    expect(screen.getByTestId('triage-continue-btn').textContent).toContain('Create White Repertoire');
   });
 });

@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import vm from 'node:vm';
 import { describe, expect, it } from 'vitest';
+import { HIGHLIGHT_LABEL } from '../../src/components/board/shapes';
 import {
   StockfishUciBridge,
   analyzePositionMultiPv,
@@ -605,6 +606,7 @@ describe('analyzePositionMultiPv — MultiPV 3 live analysis lines', () => {
     expect(lines).toHaveLength(3);
     expect(lines[0]).toEqual({
       rank: 1,
+      depth: 12,
       evalCp: -145,
       pvUci: ['c7c5', 'd2d4', 'c5d4', 'c2c3', 'd4c3', 'b1c3'],
       pvSan: ['c5', 'd4', 'cxd4', 'c3', 'dxc3', 'Nxc3'],
@@ -614,6 +616,7 @@ describe('analyzePositionMultiPv — MultiPV 3 live analysis lines', () => {
     expect(lines[1]!.pvSan).toEqual(['e5', 'Nf3', 'Nc6', 'Bb5', 'a6', 'Ba4']);
     expect(lines[2]).toEqual({
       rank: 3,
+      depth: 12,
       evalCp: 30,
       pvUci: ['e7e6', 'd2d4', 'd7d5', 'b1c3', 'g8f6', 'c1g5'],
       pvSan: ['e6', 'd4', 'd5', 'Nc3', 'Nf6', 'Bg5'],
@@ -632,5 +635,24 @@ describe('analyzePositionMultiPv — MultiPV 3 live analysis lines', () => {
     expect(lines[0]!.pvSan).toHaveLength(6);
     expect(lines[0]!.pvUci).toHaveLength(6);
     bridge.terminate();
+  });
+});
+
+describe('square control, as shown in the legend (E2E_BUGS.md P1-1)', () => {
+  it('3. Ba6? Nxa6 4. Qxd4 against 3. c3: the queen\'s squares belong to the user\'s move, the knight\'s to the book move', async () => {
+    const fen = 'rnbqkbnr/pp1ppppp/8/8/3pP3/8/PPP2PPP/RNBQKBNR w KQkq - 0 3';
+    const { worker } = createMockUciWorker((position, _go, emit) => {
+      const afterMistake = position.includes('/B7/');
+      emit(`info depth 12 multipv 1 score cp ${afterMistake ? 300 : 0} pv ${afterMistake ? 'b8a6 d1d4 e7e6 b1c3' : 'd4c3 b1c3 b8c6 g1f3'}`);
+      emit(`bestmove ${afterMistake ? 'b8a6' : 'd4c3'}`);
+    });
+    const { squareDiffs } = await compareMoves(fen, 'f1a6', 'c2c3', { bridge: new StockfishUciBridge(worker) });
+    const squares = (status: string) => squareDiffs.filter((d) => d.status === status).map((d) => d.square);
+    // 4. Qxd4 reaches a7 and g7 only after the mistake; 5. Nf3 covers h4 only after the book move.
+    expect(squares('gained-control')).toEqual(expect.arrayContaining(['a7', 'g7']));
+    expect(squares('lost-control')).toContain('h4');
+    expect(HIGHLIGHT_LABEL['gained-control']).toMatch(/your move/);
+    expect(HIGHLIGHT_LABEL['gained-control']).not.toMatch(/book/);
+    expect(HIGHLIGHT_LABEL['lost-control']).toMatch(/give up.*book move gets it/);
   });
 });

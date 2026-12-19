@@ -1,5 +1,6 @@
 /** The second-chance protocol played through the real component: moves, shortcuts, syncs in between. */
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { Chess } from 'chess.js';
 import { Rating } from 'ts-fsrs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { compilePgnToRepertoire } from '../../core/pgnCompiler';
@@ -159,7 +160,7 @@ describe('repertoire changes during a session', () => {
     update({ ...rep, nodes: { ...rep.nodes, [rep.rootFen]: { ...rep.nodes[rep.rootFen]!, card: remote } } });
     next();
     play('e2e4');
-    expect(cards[1]!.reps).toBe(41);
+    expect(cards[1]!.reps).toBe(40);
     expect(cards[1]!.consecutiveColdHits).toBe(1); // the streak belongs to this session
   });
 });
@@ -174,10 +175,10 @@ describe('engine requests', () => {
     });
     arena(rep, { diffFn: diffFn as never });
     play('d2d4');
+    play('e2e4');
     fireEvent.click(screen.getByRole('button', { name: 'Why Was My Move Bad?' }));
     expect(signal?.aborted).toBe(false);
     press('Escape');
-    play('e2e4');
     next();
     expect(signal?.aborted).toBe(true);
   });
@@ -185,4 +186,122 @@ describe('engine requests', () => {
 
 it('Again really is the lowest ts-fsrs grade', () => {
   expect(Rating.Again).toBe(1);
+});
+
+describe('nothing gives the answer away before it was given (E2E_BUGS.md P1-2)', () => {
+  it('tells the rest of the page when to hide it', () => {
+    const onRecallChange = vi.fn();
+    arena(single(), { onRecallChange });
+    const key = onRecallChange.mock.lastCall![0] as string;
+    expect(key).toBeTruthy();
+    play('d2d4');
+    expect(onRecallChange).toHaveBeenLastCalledWith(key); // still hidden on the second try
+    play('c2c4');
+    expect(onRecallChange).toHaveBeenLastCalledWith(null); // revealed
+    play('e2e4');
+    next();
+    expect(onRecallChange.mock.lastCall![0]).toBeTruthy(); // cold re-drill: hidden again
+    expect(onRecallChange.mock.lastCall![0]).not.toBe(key);
+    press('s');
+    expect(onRecallChange).toHaveBeenLastCalledWith(null); // Sandbox
+  });
+
+  it('"Why was my move bad?" waits until the position is solved or revealed', () => {
+    const diffFn = vi.fn(() => new Promise<never>(() => {}));
+    arena(single(), { diffFn: diffFn as never });
+    const why = screen.getByRole('button', { name: 'Why Was My Move Bad?' });
+    play('d2d4');
+    expect(why.hasAttribute('disabled')).toBe(true);
+    press('w');
+    expect(diffFn).not.toHaveBeenCalled();
+    play('c2c4');
+    expect(why.hasAttribute('disabled')).toBe(false);
+    press('w');
+    expect(diffFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('engine lines pause while a move is asked for', async () => {
+    const analyzeMultiPvFn = vi.fn(async () => [
+      { rank: 1 as const, depth: 14, evalCp: 30, pvUci: ['e2e4'], pvSan: ['e4'] },
+    ]);
+    arena(single(), { analyzeMultiPvFn });
+    fireEvent.click(screen.getByTestId('toggle-engine-lines-btn'));
+    expect(screen.getByTestId('toggle-engine-lines-btn').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByTestId('stockfish-analysis-panel')).toBeNull();
+    play('e2e4');
+    expect(await screen.findByTestId('multipv-line-1')).toBeTruthy();
+    expect(screen.getByTestId('engine-depth').textContent).toBe('depth 14');
+    expect(analyzeMultiPvFn).toHaveBeenCalledTimes(1); // only for the position after the answer
+  });
+});
+
+describe('the comparison of two moves (P1-5)', () => {
+  it('shows the board after the mistake, where the refutation is a legal move', async () => {
+    const rep = compilePgnToRepertoire('1. e4 c5 2. d4 cxd4 3. c3 *', 'Morra', 'w', { id: 'r', now: NOW });
+    const position = Object.values(rep.nodes).find((n) => n.edges[0]?.san === 'c3')!;
+    const onBoardFenChange = vi.fn();
+    const diffFn = vi.fn(async () => ({
+      userMoveUci: 'f1a6', bookMoveUci: 'c2c3', userEvalCp: -300, bookEvalCp: 0, evalDeltaCp: 300,
+      refutationMoveUci: 'b8a6', refutationSan: 'Nxa6', userPv: ['b8a6'], bookPv: ['d4c3'], squareDiffs: [], summaryDiffs: [],
+    }));
+    arena(rep, { nodes: [position], diffFn, onBoardFenChange });
+    play('f1a6');
+    play('c2c3');
+    fireEvent.click(screen.getByRole('button', { name: 'Why Was My Move Bad?' }));
+    await screen.findByTestId('eval-delta');
+
+    const shown = new Chess(board.props.fen);
+    expect(shown.get('a6')).toEqual({ type: 'b', color: 'w' });
+    const red = board.props.shapes!.find((s) => s.brush === 'red')!;
+    expect(shown.move({ from: red.orig, to: red.dest! }).san).toBe('Nxa6');
+    expect(board.props.lastMove).toEqual(['f1', 'a6']);
+    expect(board.props.shapes!.some((s) => s.brush === 'green' && s.orig === 'c2' && s.dest === 'c3')).toBe(true);
+    expect(onBoardFenChange.mock.lastCall![0]).toBe(position.fen); // the tree stays at a position it knows
+    press('Escape');
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+});
+
+describe('smaller things', () => {
+  it('says that the opponent moves first', () => {
+    vi.useFakeTimers();
+    try {
+      const rep = compilePgnToRepertoire('1. e4 e5 2. Nf3 *', 'Two', 'w', { id: 'r', now: NOW });
+      const second = Object.values(rep.nodes).find((n) => n.edges[0]?.san === 'Nf3')!;
+      arena(rep, { nodes: [second], leadInMs: 450 });
+      expect(title()).toContain('Opponent to move');
+      act(() => void vi.advanceTimersByTime(450));
+      expect(title()).toBe('Your move');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('steps back along the line of a position picked in the tree', () => {
+    const rep = compilePgnToRepertoire('1. e4 e5 2. Nf3 Nc6 3. Bb5 *', 'Ruy', 'w', { id: 'r', now: NOW });
+    const deep = Object.values(rep.nodes).find((n) => n.edges[0]?.san === 'Bb5')!;
+    const onBoardFenChange = vi.fn();
+    arena(rep, { previewRequest: { fen: deep.fen, token: 1 }, onBoardFenChange });
+    expect(onBoardFenChange).toHaveBeenLastCalledWith(deep.fen);
+    press('ArrowLeft');
+    expect(screen.getByTestId('sandbox-line').textContent).toContain('Nf3');
+    expect(screen.getByTestId('sandbox-line').textContent).not.toContain('Nc6');
+    press('ArrowRight');
+    expect(onBoardFenChange).toHaveBeenLastCalledWith(deep.fen);
+    press('ArrowUp');
+    expect(onBoardFenChange).toHaveBeenLastCalledWith(rep.rootFen);
+  });
+
+  it('counts positions, not attempts', () => {
+    arena(single());
+    play('d2d4');
+    play('c2c4');
+    play('e2e4');
+    next();
+    play('e2e4');
+    next();
+    play('e2e4');
+    next();
+    expect(screen.getByTestId('session-complete').textContent).toMatch(/Reviewed1\D/);
+  });
 });

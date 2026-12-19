@@ -142,6 +142,19 @@ export function opponentChoicePositions(study: ParsedStudy, options: StudyImport
 }
 
 /**
+ * The side most chapters are shown from, or `null` if the PGN doesn't say (the parser then assumes White).
+ * Chapters without moves don't count.
+ */
+export function studyOrientation(study: ParsedStudy): Side | null {
+  const stated = study.chapters.filter(
+    (c) => c.rootNodes.length > 0 && /\[\s*Orientation\s+"(?:white|black)"/i.test(c.rawPgn),
+  );
+  if (stated.length === 0) return null;
+  const black = stated.filter((c) => c.orientation === 'black').length;
+  return black * 2 > stated.length ? 'black' : 'white';
+}
+
+/**
  * Starting options for a study, following the CONTRACTS.md defaults, with these data-driven choices:
  * - chapters that look like intros or model games start unselected;
  * - so do chapters shown from the other side (often quizzes on how to beat this repertoire), unless the whole

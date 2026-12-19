@@ -15,6 +15,7 @@ import {
   computeStudyMergePreview,
   conflictKey,
   getSmartDefaultChapterIndices,
+  studyOrientation,
   useStudyImporter,
 } from '../../hooks/useStudyImporter';
 import type { StudyImportApplyResult } from '../../hooks/useStudyImporter';
@@ -63,6 +64,8 @@ function StudyImportDialog({
   const [repertoireSide, setRepertoireSide] = useState<Side>(() =>
     colorToSide(activeRepertoire.color),
   );
+  /** The user picked the side; until then a new repertoire takes the side the study is written for. */
+  const [sideChosen, setSideChosen] = useState<boolean>(false);
 
   const [importOptions, setImportOptions] = useState<StudyImportOptions>({
     targetRepertoireId: activeRepertoire.id,
@@ -156,10 +159,12 @@ function StudyImportDialog({
         stripModelGames: true,
         minReachProbability: undefined,
       }));
+      const side = preset?.side ?? studyOrientation(study);
+      if (side && !sideChosen) setRepertoireSide(side);
       setConflictResolutions({});
       setStep(2);
     },
-    [],
+    [sideChosen],
   );
 
   const handleFetchStudy = async (urlOrId: string, preset?: PresetLichessStudy) => {
@@ -280,7 +285,7 @@ function StudyImportDialog({
               const isSkipped =
                 item.step === 3 &&
                 step === 4 &&
-                (preview?.conflicts.length ?? 0) === 0;
+                (applyResult?.conflictsResolvedCount ?? 0) === 0;
               return (
                 <li
                   key={item.step}
@@ -324,7 +329,10 @@ function StudyImportDialog({
               newRepertoireName={newRepertoireName}
               onNewRepertoireNameChange={setNewRepertoireName}
               repertoireSide={repertoireSide}
-              onRepertoireSideChange={setRepertoireSide}
+              onRepertoireSideChange={(side) => {
+                setRepertoireSide(side);
+                setSideChosen(true);
+              }}
               loading={importer.loading}
               error={importer.error}
               cooldownSec={importer.cooldownSec}
@@ -399,7 +407,11 @@ function StudyImportDialog({
                   <span>
                     {(preview?.conflicts.length ?? 0) > 0
                       ? `Resolve ${preview!.conflicts.length} Conflict${preview!.conflicts.length === 1 ? '' : 's'}`
-                      : `Merge into Repertoire (+${preview?.newPositionsCount ?? 0} nodes)`}
+                      : `${
+                          targetRepertoire
+                            ? 'Merge into Repertoire'
+                            : `Create ${effectiveSide === 'white' ? 'White' : 'Black'} Repertoire`
+                        } (+${preview?.newPositionsCount ?? 0} nodes)`}
                   </span>
                   <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
@@ -436,7 +448,9 @@ function StudyImportDialog({
 
 export function StudyImportModal(props: StudyImportModalProps) {
   if (!props.open) return null;
-  return <StudyImportDialog key={props.activeRepertoire.id} {...props} />;
+  // Mounted fresh on every open. No key on the active repertoire: importing into a new one makes that the active
+  // one, and the dialog still has its summary to show.
+  return <StudyImportDialog {...props} />;
 }
 
 export type { StudyImportApplyResult, RepertoireNode };

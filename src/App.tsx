@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useState } from 'react';
+import type { ReactNode, SetStateAction } from 'react';
 import { clsx } from 'clsx';
 import {
   BarChart3,
@@ -30,10 +31,12 @@ import { LichessTokenConfig } from './components/shared/LichessTokenConfig';
 import { RepertoireManager } from './components/shared/RepertoireManager';
 import type { StudyImportApplyResult } from './components/studyImport';
 import { createBlankRepertoire, renameRepertoire, VariationTree } from './components/tree';
+import { API_URL_STORAGE_KEY, readStoredApiBaseUrl } from './core/backendProxy';
 import { dueNodes } from './core/drillEngine';
 import { createStockfishCandidateEvaluator, getSharedPositionEvaluator } from './core/engineEvaluator';
 import { findSanPathToFen } from './core/lichessAutoBuilder';
 import { getLichessToken, LICHESS_TOKEN_CHANGE_EVENT } from './core/lichessToken';
+import { useInlinePanel } from './hooks/useInlinePanel';
 import { getLichessCooldownRemainingMs, LICHESS_RATE_LIMIT_EVENT } from './hooks/useStudyImporter';
 import type {
   Color,
@@ -44,15 +47,15 @@ import type {
   RepertoireNode,
 } from './core/types';
 import {
+  createBackup,
   db,
   deleteRepertoire,
   ensureSeedRepertoiresLoaded,
-  exportBackupJson,
   getAllPersonalBooks,
   getAllRepertoires,
   getLastSyncedAt,
-  importBackupJson,
   resetSeedRepertoires,
+  restoreBackup,
   saveRepertoire,
   syncWithServer,
 } from './db';
@@ -73,20 +76,45 @@ const StudyImportModal = lazy(() =>
 /** Real Stockfish soundness gate + MultiPV for Auto-Builder candidates (lazy: no worker until first use). */
 const builderCandidateEvaluator = createStockfishCandidateEvaluator(getSharedPositionEvaluator());
 
-const API_URL_STORAGE_KEY = 'venomrep:apiBaseUrl';
 const DEFAULT_REPERTOIRE_ID = 'seed-smith-morra-gambit';
+/** How often "due" counts are brought up to date while nothing else changes. */
+const CLOCK_TICK_MS = 15_000;
+/** Backups up to this size are shown as text. A text box with more than that locks up the page. */
+const MAX_BACKUP_TEXT_BYTES = 2_000_000;
+
+const formatMegabytes = (bytes: number) => `${(bytes / 1_000_000).toFixed(1)} MB`;
+
+interface RepertoireState {
+  repertoires: Repertoire[];
+  changedAtMs: number;
+}
+
+function updateRepertoires(state: RepertoireState, next: SetStateAction<Repertoire[]>): RepertoireState {
+  return {
+    repertoires: typeof next === 'function' ? next(state.repertoires) : next,
+    changedAtMs: Date.now(),
+  };
+}
+
+/** The backup/server panel, opened from the header. */
+function BackupPanel({ onClose, children }: { onClose: () => void; children: ReactNode }) {
+  const ref = useInlinePanel<HTMLElement>(onClose);
+  return (
+    <section
+      ref={ref}
+      aria-label="Server Configuration and JSON Backup"
+      data-testid="backup-settings-panel"
+      className="mx-auto max-w-[1600px] scroll-mt-32 border-b border-white/10 bg-neutral-900/90 p-4 lg:scroll-mt-16 lg:px-6"
+    >
+      {children}
+    </section>
+  );
+}
 
 type WorkspaceView = 'drill' | 'personal' | 'progress';
 type MobileTab = 'drill' | 'tree' | 'personal' | 'progress' | 'sync';
 type SyncState = 'idle' | 'syncing' | 'synced' | 'error';
 
-function readStoredApiUrl(): string {
-  try {
-    return globalThis.localStorage?.getItem(API_URL_STORAGE_KEY) ?? '';
-  } catch {
-    return '';
-  }
-}
 
 /**
  * Loads the stored repertoires, then starts the app. Nothing may run before that: a drill session made from
@@ -123,7 +151,11 @@ export default function App() {
 }
 
 function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
-  const [repertoires, setRepertoires] = useState<Repertoire[]>(storedRepertoires);
+  const [{ repertoires, changedAtMs }, setRepertoires] = useReducer(updateRepertoires, {
+    repertoires: storedRepertoires,
+    changedAtMs: 0,
+  });
+  const [tickMs, setTickMs] = useState<number>(() => Date.now());
   const [activeRepertoireId, setActiveRepertoireId] = useState<string>(
     () => (storedRepertoires.find((r) => r.id === DEFAULT_REPERTOIRE_ID) ?? storedRepertoires[0]!).id,
   );
@@ -137,6 +169,10 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
   // Layout & navigation states
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('drill');
   const [treeSidebarOpen, setTreeSidebarOpen] = useState<boolean>(true);
+  const [pgnPanelOpen, setPgnPanelOpen] = useState<boolean>(false);
+  /** The drill position whose answer the tree has to hide, and the one the user wanted to see anyway. */
+  const [recallKey, setRecallKey] = useState<string | null>(null);
+  const [revealedKey, setRevealedKey] = useState<string | null>(null);
   const [mobileTab, setMobileTab] = useState<MobileTab>('drill');
   const [builderOpen, setBuilderOpenRaw] = useState<boolean>(false);
   // Mount the (lazy) builder on first open and keep it mounted so its state survives close/reopen.
@@ -173,7 +209,7 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
   }, []);
 
   // Sync & backup states
-  const [apiBaseUrl, setApiBaseUrl] = useState<string>(() => readStoredApiUrl());
+  const [apiBaseUrl, setApiBaseUrl] = useState<string>(() => readStoredApiBaseUrl());
   const [syncState, setSyncState] = useState<SyncState>('idle');
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => getLastSyncedAt());
@@ -228,10 +264,18 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
     return (found ?? repertoires[0])!;
   }, [repertoires, activeRepertoireId]);
 
-  const dueCount = useMemo(() => {
-    if (!activeRepertoire) return 0;
-    return dueNodes(activeRepertoire).length;
-  }, [activeRepertoire]);
+  useEffect(() => {
+    const timer = setInterval(() => setTickMs(Date.now()), CLOCK_TICK_MS);
+    return () => clearInterval(timer);
+  }, []);
+  // One clock for every "due" count on screen (header, tree, progress), so that they always agree. A card added
+  // just now is due at once, so changes move it as well.
+  const clock = useMemo(() => {
+    const date = new Date(Math.max(tickMs, changedAtMs));
+    return { date, now: () => date };
+  }, [tickMs, changedAtMs]);
+
+  const dueCount = useMemo(() => dueNodes(activeRepertoire, clock.date).length, [activeRepertoire, clock]);
 
   const currentBoardFen = selectedTreeFen ?? activeRepertoire.rootFen;
 
@@ -311,7 +355,7 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
           if (!existingNode) return rep;
           const updatedRep: Repertoire = {
             ...rep,
-            updatedAt: card.lastReviewMs || rep.updatedAt,
+            updatedAt: Math.max(card.lastReviewMs, rep.updatedAt),
             nodes: {
               ...rep.nodes,
               [card.nodeFen]: {
@@ -522,11 +566,16 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
   }, [apiBaseUrl, activeRepertoireId]);
 
   const handleExportBackup = async () => {
-    setBackupStatus(null);
+    setBackupStatus('Creating backup…');
     try {
-      await ensureSeedRepertoiresLoaded(db);
-      const json = await exportBackupJson(db);
-      setBackupJsonText(json);
+      const backup = await createBackup();
+      if (backup.size > MAX_BACKUP_TEXT_BYTES) {
+        setBackupStatus(
+          `The backup is ${formatMegabytes(backup.size)}, too much to show as text. Use "Download .json" instead.`,
+        );
+        return;
+      }
+      setBackupJsonText(await backup.text());
       setBackupStatus('Exported local repertoires to JSON.');
     } catch (err) {
       setBackupStatus(err instanceof Error ? err.message : 'Failed to export backup');
@@ -534,33 +583,30 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
   };
 
   const handleDownloadBackupFile = async () => {
+    setBackupStatus('Creating backup…');
     try {
-      const json = backupJsonText.trim() || (await exportBackupJson(db));
-      setBackupJsonText(json);
-      const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
+      const backup = await createBackup();
+      const url = URL.createObjectURL(backup);
       const a = document.createElement('a');
       a.href = url;
       a.download = 'venomrep-backup.json';
       a.click();
       URL.revokeObjectURL(url);
-      setBackupStatus('Downloaded venomrep-backup.json');
+      setBackupStatus(`Downloaded venomrep-backup.json (${formatMegabytes(backup.size)})`);
     } catch (err) {
       setBackupStatus(err instanceof Error ? err.message : 'Download failed');
     }
   };
 
-  const handleImportBackup = async () => {
-    if (!backupJsonText.trim()) {
-      setBackupStatus('Paste backup JSON before restoring.');
-      return;
-    }
+  const handleImportBackup = async (source: Blob) => {
+    setBackupStatus('Restoring backup…');
     try {
-      const restored = await importBackupJson(backupJsonText, { database: db });
+      const restored = await restoreBackup(source);
       if (restored.length > 0) {
         // Restoring adds to what is stored: repertoires that aren't in the backup are still there.
         setRepertoires(await getAllRepertoires(db));
-        setActiveRepertoireId(restored[0]!.id);
+        setPersonalBooks(await getAllPersonalBooks(db));
+        setActiveRepertoireId(restored[0]!);
         setCustomDrillNodes(undefined);
         setTreePreview(null);
         setDrillSessionKey((k) => k + 1);
@@ -571,10 +617,18 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
     }
   };
 
-  const openTreeAndPgn = () => {
+  const handleRecallChange = useCallback((key: string | null) => {
+    setRecallKey(key);
+    if (key === null) setRevealedKey(null);
+  }, []);
+
+  const pgnVisible = workspaceView === 'drill' && treeSidebarOpen && pgnPanelOpen;
+  /** Desktop toolbar button: shows the tree with its PGN panel, or closes the panel again. */
+  const toggleTreeAndPgn = () => {
     setWorkspaceView('drill');
-    setMobileTab('tree');
+    if (mobileTab === 'personal' || mobileTab === 'progress') setMobileTab('drill');
     setTreeSidebarOpen(true);
+    setPgnPanelOpen(!pgnVisible);
   };
 
   return (
@@ -583,8 +637,6 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
         'min-h-screen bg-neutral-950 text-neutral-100',
         // Shift mobile ActionBar & open MoveDiffDrawer above the 3.5rem mobile bottom navigation bar
         'max-lg:[&_nav[data-testid="action-bar"]]:bottom-14',
-        'max-lg:[&_aside[data-testid="move-diff-drawer"][aria-hidden="false"]]:bottom-32',
-        'max-lg:[&_aside[data-testid="move-diff-drawer"][aria-hidden="true"]]:translate-y-[300%]',
       )}
     >
       {/* Top Navigation Header */}
@@ -604,7 +656,11 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
                 aria-label="Select Repertoire"
                 data-testid="repertoire-selector"
                 value={activeRepertoire.id}
-                onChange={(e) => handleSelectRepertoire(e.target.value)}
+                onChange={(e) => {
+                  handleSelectRepertoire(e.target.value);
+                  // Otherwise the arrow keys would keep changing the repertoire instead of stepping on the board.
+                  e.target.blur();
+                }}
                 className="min-w-0 max-w-[160px] truncate rounded-lg bg-neutral-950 px-2 py-1 text-xs font-medium text-neutral-100 ring-1 ring-white/15 focus:outline-none focus:ring-2 focus:ring-violet-400 sm:max-w-xs sm:px-3 sm:py-1.5 sm:text-sm"
               >
                 {repertoires.map((rep) => (
@@ -728,7 +784,7 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
               type="button"
               data-testid="auto-builder-btn"
               onClick={() => setBuilderOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-2.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-violet-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-300 sm:px-3"
+              className="hidden lg:inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-2.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-violet-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-300 sm:px-3"
             >
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Venom Builder</span>
@@ -737,8 +793,14 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
             <button
               type="button"
               data-testid="tree-view-btn"
-              onClick={openTreeAndPgn}
-              className="hidden items-center gap-1.5 rounded-lg bg-white/5 px-2.5 py-1.5 text-xs font-medium text-neutral-200 ring-1 ring-white/10 transition hover:bg-white/10 lg:inline-flex"
+              aria-pressed={pgnVisible}
+              onClick={toggleTreeAndPgn}
+              className={clsx(
+                'hidden items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium ring-1 transition lg:inline-flex',
+                pgnVisible
+                  ? 'bg-violet-600/30 text-violet-100 ring-violet-400/50'
+                  : 'bg-white/5 text-neutral-200 ring-white/10 hover:bg-white/10',
+              )}
             >
               <FileText className="h-3.5 w-3.5 text-violet-300" aria-hidden="true" />
               <span className="hidden sm:inline">Variation Tree &amp; PGN</span>
@@ -751,7 +813,7 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
               disabled={syncState === 'syncing'}
               onClick={() => void handleSync()}
               className={clsx(
-                'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ring-1 transition',
+                'hidden items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ring-1 transition lg:inline-flex',
                 syncState === 'synced'
                   ? 'bg-emerald-600/25 text-emerald-100 ring-emerald-400/50 hover:bg-emerald-600/35'
                   : syncState === 'error'
@@ -873,11 +935,7 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
 
       {/* Server Config & JSON Backup Drawer / Panel */}
       {(settingsOpen || mobileTab === 'sync') && (
-        <section
-          aria-label="Server Configuration and JSON Backup"
-          data-testid="backup-settings-panel"
-          className="mx-auto max-w-[1600px] border-b border-white/10 bg-neutral-900/90 p-4 lg:px-6"
-        >
+        <BackupPanel onClose={() => setSettingsOpen(false)}>
           <div className="flex items-center justify-between pb-3">
             <div className="flex items-center gap-2">
               <Database className="h-4 w-4 text-sky-400" />
@@ -962,10 +1020,26 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
                     <Download className="h-3 w-3" />
                     Download .json
                   </button>
+                  <label className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white focus-within:outline focus-within:outline-2 focus-within:outline-emerald-300 hover:bg-emerald-500 lg:min-h-0">
+                    <Upload className="h-3 w-3" aria-hidden="true" />
+                    Restore from file
+                    <input
+                      type="file"
+                      accept=".json,application/json"
+                      data-testid="backup-file-input"
+                      className="sr-only"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (file) void handleImportBackup(file);
+                      }}
+                    />
+                  </label>
                   <button
                     type="button"
-                    onClick={() => void handleImportBackup()}
-                    className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-500"
+                    disabled={!backupJsonText.trim()}
+                    onClick={() => void handleImportBackup(new Blob([backupJsonText]))}
+                    className="inline-flex items-center gap-1 rounded-md bg-emerald-600/25 px-2.5 py-1 text-xs font-semibold text-emerald-100 ring-1 ring-emerald-400/45 hover:bg-emerald-600/35 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <Upload className="h-3 w-3" />
                     Restore JSON
@@ -987,7 +1061,7 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
               )}
             </div>
           </div>
-        </section>
+        </BackupPanel>
       )}
 
       {/* Main Split-Pane Workspace (Desktop: DrillArena | VariationTree or PersonalBookStudio, Mobile: Tabbed) */}
@@ -999,6 +1073,7 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
               activeRepertoireId={activeRepertoire.id}
               onDrillPosition={handleDrillPosition}
               onShowPosition={handleShowPosition}
+              now={clock.now}
             />
           </div>
         ) : workspaceView === 'personal' || mobileTab === 'personal' ? (
@@ -1038,6 +1113,7 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
                 onBoardFenChange={setSelectedTreeFen}
                 previewRequest={treePreview}
                 onRepertoireEdit={handleRepertoireEdit}
+                onRecallChange={handleRecallChange}
               />
             </div>
 
@@ -1056,6 +1132,11 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
                 onSelectNode={handleTreeSelect}
                 onDrillSubtree={handleDrillSubtree}
                 onRepertoireChange={handleRepertoireChange}
+                concealed={recallKey !== null && recallKey !== revealedKey}
+                onReveal={() => setRevealedKey(recallKey)}
+                pgnOpen={pgnPanelOpen}
+                onPgnOpenChange={setPgnPanelOpen}
+                now={clock.now}
               />
             </aside>
           </>
@@ -1155,6 +1236,7 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
         <button
           type="button"
           role="tab"
+          data-testid="mobile-builder-tab"
           aria-selected={builderOpen}
           onClick={() => setBuilderOpen(true)}
           className={clsx(
@@ -1169,6 +1251,7 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
         <button
           type="button"
           role="tab"
+          data-testid="mobile-sync-tab"
           aria-selected={mobileTab === 'sync'}
           onClick={() => {
             setMobileTab('sync');

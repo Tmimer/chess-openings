@@ -37,6 +37,7 @@ EXPLORER_URL = "https://explorer.lichess.ovh/{endpoint}"
 COOLDOWN_S = 60.0
 MAX_COOLDOWN_S = 600.0
 MIN_INTERVAL_S = 1.0
+EXPLORER_INTERVAL_S = 0.2  # small answers; the app asks for dozens of positions in a row
 STUDY_TTL_S = 15 * 60.0
 MAX_CACHED_STUDIES = 64
 USER_AGENT = "chess-opening-trainer-proxy/1.0"
@@ -163,8 +164,9 @@ class LichessGate:
         params: dict[str, str],
         headers: dict[str, str],
         recheck: Callable[[], Any] | None = None,
+        min_interval_s: float | None = None,
     ) -> Any:
-        """GET ``url``. ``recheck`` runs once the request's turn comes: if it returns something
+        """GET ``url``, then keep the line quiet for ``min_interval_s``. ``recheck`` runs once the request's turn comes: if it returns something
         (another request filled the cache meanwhile), that is returned and nothing is sent.
 
         Raises :class:`CooldownActive` while rate-limited, also for the request that hit the 429.
@@ -185,7 +187,8 @@ class LichessGate:
                         url, params=params, headers={"User-Agent": USER_AGENT, **headers}
                     )
             finally:
-                self._next_allowed_at = self._clock() + self._min_interval_s
+                pause = self._min_interval_s if min_interval_s is None else min_interval_s
+                self._next_allowed_at = self._clock() + pause
             if response.status_code == 429:
                 self._start_cooldown(response)
                 self._check_cooldown()
@@ -269,6 +272,7 @@ class LichessProxy:
             accept="application/json",
             token=get_env_lichess_token() or client_token,
             what="Opening explorer",
+            min_interval_s=EXPLORER_INTERVAL_S,
         )
         try:
             return response.json()
@@ -284,12 +288,15 @@ class LichessProxy:
         token: str | None,
         what: str,
         recheck: Callable[[], Any] | None = None,
+        min_interval_s: float | None = None,
     ) -> Any:
         headers = {"Accept": accept}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         try:
-            response = await self.gate.get(url, params=params, headers=headers, recheck=recheck)
+            response = await self.gate.get(
+                url, params=params, headers=headers, recheck=recheck, min_interval_s=min_interval_s
+            )
         except CooldownActive as err:
             retry_after = str(math.ceil(err.retry_after))
             raise HTTPException(

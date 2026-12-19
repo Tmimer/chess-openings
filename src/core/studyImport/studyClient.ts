@@ -8,6 +8,7 @@
  * The saved token only goes to the backend once it has answered 401 or 403: before that, "the backend" may
  * just as well be the static host the app is served from.
  */
+import { askBackend, retryAfterMs } from '../backendProxy';
 import { LichessRateLimitError, sharedLichessGate } from '../lichessGate';
 import type { LichessRequestGate } from '../lichessGate';
 import { getLichessToken } from '../lichessToken';
@@ -61,7 +62,6 @@ function errorForStatus(status: number, studyId: string): StudyFetchError {
   }
 }
 
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 
 /** `null` = no usable backend here; try Lichess directly. */
 async function fetchViaProxy(
@@ -70,24 +70,16 @@ async function fetchViaProxy(
   fetchFn: typeof fetch,
   token: string | undefined,
   gate: LichessRequestGate,
-  sendToken = false,
 ): Promise<FetchedStudy | null> {
-  const base = (options.apiBaseUrl ?? '').trim().replace(/\/+$/, '');
-  let response: Response;
-  let body: unknown;
-  try {
-    response = await fetchFn(`${base}/api/lichess/study/${studyId}`, {
-      headers: { Accept: 'application/json', ...(token && sendToken ? { 'X-Lichess-Token': token } : {}) },
-      signal: options.signal,
-    });
-    // A static host answers unknown paths with an HTML page, often even with status 200.
-    body = await response.json();
-  } catch (err) {
-    if (options.signal?.aborted) throw err;
-    return null;
-  }
-  if (!isRecord(body)) return null;
-  if (response.ok) {
+  const answer = await askBackend(`/api/lichess/study/${studyId}`, {
+    baseUrl: options.apiBaseUrl,
+    fetchFn,
+    token,
+    signal: options.signal,
+  });
+  if (!answer || answer.status >= 500) return null;
+  const { body } = answer;
+  if (answer.ok) {
     if (typeof body.pgn !== 'string') return null;
     return {
       studyId,
@@ -97,17 +89,12 @@ async function fetchViaProxy(
       source: 'proxy',
     };
   }
-  const isOurs = 'detail' in body && body.detail !== 'Not Found'; // FastAPI's answer for a route it doesn't have
-  if (!isOurs || response.status >= 500) return null;
-  if (token && !sendToken && (response.status === 401 || response.status === 403)) {
-    return fetchViaProxy(studyId, options, fetchFn, token, gate, true);
+  if (answer.status === 429) {
+    const ms = retryAfterMs(answer.headers);
+    gate.noteRateLimited(ms);
+    throw new LichessRateLimitError(ms);
   }
-  if (response.status === 429) {
-    const seconds = Number(response.headers.get('Retry-After')) || 60;
-    gate.noteRateLimited(seconds * 1000);
-    throw new LichessRateLimitError(seconds * 1000);
-  }
-  throw errorForStatus(response.status, studyId);
+  throw errorForStatus(answer.status, studyId);
 }
 
 /**

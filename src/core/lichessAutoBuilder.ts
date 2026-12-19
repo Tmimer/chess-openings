@@ -12,6 +12,7 @@
 import { Chess } from 'chess.js';
 import Dexie from 'dexie';
 import { createEmptyCard } from 'ts-fsrs';
+import { askBackend, readStoredApiBaseUrl } from './backendProxy';
 import { synthesizeFallbackExplorerResponse } from './explorerFallback';
 import {
   buildLichessAuthHeaders,
@@ -119,6 +120,11 @@ export interface LichessExplorerResponse {
   draws: number;
   black: number;
   moves: LichessExplorerMove[];
+  /**
+   * Made up locally because Lichess was not available: the game counts only express the engine's order of
+   * preference. They may be used for ranking, but must not be shown or stored as statistics.
+   */
+  estimated?: boolean;
 }
 
 /** Pluggable cache hook for Lichess Explorer responses (memory and/or IndexedDB). */
@@ -225,7 +231,16 @@ export interface LichessExplorerQueueOptions {
    * downloads and the game export, as {@link defaultExplorerQueue} does. Default: a private one.
    */
   gate?: LichessRequestGate;
+  /**
+   * Ask our own backend first: returns its origin (`''` = same origin). It adds the server's
+   * `LICHESS_API_TOKEN` and shares one queue and cooldown with study downloads. Without a backend the request
+   * goes to Lichess directly. Default: never ask a backend.
+   */
+  backendUrl?: () => string;
 }
+
+/** After finding no backend, wait this long before looking for one again. */
+const BACKEND_RECHECK_MS = 5 * 60_000;
 
 export interface ExplorerQueryParams {
   fen: string;
@@ -294,6 +309,9 @@ export class LichessExplorerQueue {
   private readonly maxRetries: number;
   private readonly tokenOrGetter?: string | (() => string | undefined);
   private readonly storage?: Pick<Storage, 'getItem'> | null;
+  private readonly backendUrl?: () => string;
+  private noBackend: { url: string; until: number } | null = null;
+  private backendNeedsToken = false;
 
   constructor(options: LichessExplorerQueueOptions = {}) {
     this.fetchFn = options.fetchFn ?? ((...args) => globalThis.fetch(...args));
@@ -308,6 +326,35 @@ export class LichessExplorerQueue {
     this.maxRetries = options.maxRetries ?? 3;
     this.tokenOrGetter = options.token;
     this.storage = options.storage;
+    this.backendUrl = options.backendUrl;
+  }
+
+  /** The backend's answer, or `null` if the request has to go to Lichess directly. */
+  private async viaBackend(
+    params: ExplorerQueryParams,
+    directUrl: string,
+    token: string | undefined,
+  ): Promise<Response | null> {
+    if (!this.backendUrl) return null;
+    const url = this.backendUrl();
+    if (this.noBackend?.url === url && Date.now() < this.noBackend.until) return null;
+
+    const answer = await askBackend(`/api/lichess/explorer/${params.endpoint ?? 'lichess'}${new URL(directUrl).search}`, {
+      baseUrl: url,
+      fetchFn: this.fetchFn,
+      token,
+      tokenKnownToBeNeeded: this.backendNeedsToken,
+      signal: params.signal,
+    });
+    const usable = answer !== null && (!answer.ok || Array.isArray(answer.body.moves));
+    this.noBackend = usable ? null : { url, until: Date.now() + BACKEND_RECHECK_MS };
+    if (!usable || answer.status >= 500) return null; // none, or it can't reach Lichess itself
+    this.backendNeedsToken = answer.neededToken;
+    const retryAfter = answer.headers.get('Retry-After');
+    return new Response(JSON.stringify(answer.body), {
+      status: answer.status,
+      headers: retryAfter ? { 'Retry-After': retryAfter } : {},
+    });
   }
 
   /** Number of currently active in-flight network tasks (0 or 1). */
@@ -345,10 +392,13 @@ export class LichessExplorerQueue {
       const headers = buildLichessAuthHeaders(explicitToken, this.storage, { Accept: 'application/json' });
       let response: Response;
       try {
+        const token = getLichessToken(explicitToken, this.storage);
+        const fetchFn: typeof fetch = async (input, init) =>
+          (await this.viaBackend(params, url, token)) ?? this.fetchFn(input, init);
         response = await this.gate.fetchNow(
           url,
           { method: 'GET', headers },
-          { fetchFn: this.fetchFn, signal: params.signal, maxRetries: this.maxRetries },
+          { fetchFn, signal: params.signal, maxRetries: this.maxRetries },
         );
       } catch (err) {
         if (!(err instanceof LichessRateLimitError)) throw err;
@@ -381,7 +431,10 @@ export class LichessExplorerQueue {
 }
 
 /** Shared singleton queue used when no custom queue is passed. */
-export const defaultExplorerQueue = new LichessExplorerQueue({ gate: sharedLichessGate });
+export const defaultExplorerQueue = new LichessExplorerQueue({
+  gate: sharedLichessGate,
+  backendUrl: readStoredApiBaseUrl,
+});
 
 /* -------------------------------------------------------------------------- */
 /* Part 1.2: Venom Score Calculation                                          */
@@ -883,9 +936,7 @@ export function selectOpponentReplies(
       nextFen: resolved.nextFen,
       nags: [],
       annotations: { arrows: [], circles: [] },
-      gameCount: item.gameCount,
-      winRate,
-      drawRate,
+      ...(response.estimated ? {} : { gameCount: item.gameCount, winRate, drawRate }),
       evalCp: item.raw.evalCp,
     });
 
@@ -990,9 +1041,7 @@ export async function rankUserNodeCandidates(
         arrows: [{ orig, dest, brush: 'green' }],
         circles: [],
       },
-      gameCount,
-      winRate,
-      drawRate,
+      ...(response.estimated ? {} : { gameCount, winRate, drawRate }),
       venomScore,
       evalCp: raw.evalCp,
     });
@@ -1373,7 +1422,8 @@ export async function scanRepertoireGaps(
     for (const reply of commonReplies) {
       if (gaps.length >= maxGaps) break;
       const oppGames = reply.gameCount ?? 0;
-      if (oppGames < minOppGames) continue;
+      if (!response.estimated && oppGames < minOppGames) continue;
+      const estimated = response.estimated ? { estimated: true } : {};
 
       const recordedOppEdge = node.edges.find((e) => e.uci === reply.uci);
       const childUserNode = rep.nodes[reply.nextFen];
@@ -1393,6 +1443,7 @@ export async function scanRepertoireGaps(
           opponentPickRate: oppGames / totalPositionGames,
           recommendedReply: childUserNode.edges[0],
           topCandidates: childUserNode.edges.slice(0, 3),
+          ...estimated,
         });
         continue;
       }
@@ -1421,6 +1472,7 @@ export async function scanRepertoireGaps(
         opponentPickRate: oppGames / totalPositionGames,
         recommendedReply: rankedReplies[0],
         topCandidates: rankedReplies.slice(0, 3),
+        ...estimated,
       });
     }
   }
@@ -1562,7 +1614,7 @@ export async function autoBuildRepertoireBranch(
           nextFen: gap.userTargetFen,
           nags: [],
           annotations: { arrows: [], circles: [] },
-          gameCount: gap.opponentMoveGames,
+          ...(gap.estimated ? {} : { gameCount: gap.opponentMoveGames }),
         });
       }
       ensureNode(gap.recommendedReply.nextFen);

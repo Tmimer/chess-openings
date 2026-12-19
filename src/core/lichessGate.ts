@@ -169,13 +169,13 @@ export class LichessRequestGate {
         if (signal?.aborted) throw abortReason(signal);
         const response = await fetchFn(url, signal ? { ...init, signal } : init);
         if (response.status !== 429) return response;
-        if (attempt >= maxRetries) {
-          this.noteRateLimited();
-          throw new LichessRateLimitError(this.cooldownMs);
-        }
+        // 60 s, or longer if the answer asks for it (our backend passes on what is left of its cooldown).
+        const asked = (Number(response.headers?.get?.('Retry-After')) || 0) * 1000;
+        const cooldown = Math.max(this.cooldownMs, asked);
+        this.noteRateLimited(cooldown);
+        if (attempt >= maxRetries) throw new LichessRateLimitError(cooldown);
         // Sleep the full cooldown here rather than `cooldownRemainingMs`, which has already shrunk.
-        this.noteRateLimited();
-        await this.sleepOut(this.cooldownMs, signal);
+        await this.sleepOut(cooldown, signal);
       }
     } finally {
       this.active -= 1;

@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  EyeOff,
   FileText,
   GitBranch,
   GitMerge,
@@ -41,6 +42,7 @@ import {
   LETTER_BY_BRUSH,
   mergeImportedIntoRepertoire,
   NAG_SUFFIX,
+  previewSideline,
   summarizeFsrsCounts,
   updateRepertoireEdgeAnnotation,
 } from './treeUtils';
@@ -65,6 +67,12 @@ export interface VariationTreeProps {
   onDrillSubtree?: (nodes: RepertoireNode[], startFen: NormalizedFen) => void;
   /** Called when PGN import or inline comment/annotation editing updates the repertoire. */
   onRepertoireChange?: (repertoire: Repertoire) => void;
+  /** Hide every move and comment (the board next to the tree is asking for one), until `onReveal`. */
+  concealed?: boolean;
+  onReveal?: () => void;
+  /** Whether the PGN panel is open. Omit to let the tree manage it. */
+  pgnOpen?: boolean;
+  onPgnOpenChange?: (open: boolean) => void;
   /** Clock used for FSRS `Due` evaluation (defaults to `() => new Date()`). */
   now?: () => Date;
   className?: string;
@@ -373,6 +381,10 @@ export function VariationTree({
   onSelectNode,
   onDrillSubtree,
   onRepertoireChange,
+  concealed = false,
+  onReveal,
+  pgnOpen: pgnOpenProp,
+  onPgnOpenChange,
   now = () => new Date(),
   className,
 }: VariationTreeProps) {
@@ -383,7 +395,12 @@ export function VariationTree({
   const [editingEdge, setEditingEdge] = useState<{ repId: string; key: string } | null>(null);
   const [pendingDelete, setPendingDelete] = useState<{ repId: string; key: string } | null>(null);
 
-  const [pgnOpen, setPgnOpen] = useState(false);
+  const [pgnOpenState, setPgnOpenState] = useState(false);
+  const pgnOpen = pgnOpenProp ?? pgnOpenState;
+  const setPgnOpen = (open: boolean) => {
+    setPgnOpenState(open);
+    onPgnOpenChange?.(open);
+  };
   const [importPgn, setImportPgn] = useState('');
   const [importNameDraft, setImportNameDraft] = useState<{ repId: string; value: string } | null>(null);
   const [importColorDraft, setImportColorDraft] = useState<{ repId: string; value: Color } | null>(null);
@@ -880,11 +897,11 @@ export function VariationTree({
     const isExpanded = expandedSidelines.has(block.key);
     const totalMoves = block.moves.length;
     const canCollapse = totalMoves > COLLAPSED_SIDELINE_PREVIEW_MOVES;
-    const visibleMoves =
-      canCollapse && !isExpanded
-        ? block.moves.slice(0, COLLAPSED_SIDELINE_PREVIEW_MOVES)
-        : block.moves;
-    const hiddenCount = totalMoves - visibleMoves.length;
+    const isPreview = canCollapse && !isExpanded;
+    const visibleTokens = isPreview
+      ? previewSideline(block.tokens, COLLAPSED_SIDELINE_PREVIEW_MOVES)
+      : block.tokens;
+    const hiddenCount = isPreview ? totalMoves - COLLAPSED_SIDELINE_PREVIEW_MOVES : 0;
 
     return (
       <div
@@ -893,7 +910,14 @@ export function VariationTree({
         className="flex flex-wrap items-center gap-1 rounded-lg bg-neutral-950/90 px-2 py-1 text-[11px] text-neutral-300 ring-1 ring-white/10"
       >
         <span className="font-mono text-neutral-500">(</span>
-        {visibleMoves.map((m) => {
+        {visibleTokens.map((m, index) => {
+          if (typeof m === 'string') {
+            return (
+              <span key={`${index}${m}`} className="font-mono text-neutral-500">
+                {m}
+              </span>
+            );
+          }
           const isSelected = activeFen === m.edge.nextFen;
           const editId = `${m.parentFen}::${m.edge.uci}`;
           const subtreeTrainable = collectSubtreeTrainableNodes(repertoire, m.edge.nextFen);
@@ -1033,7 +1057,12 @@ export function VariationTree({
             <span className="rounded bg-amber-500/15 px-2 py-0.5 text-amber-200">
               Learning: {fsrsSummary.learningCount}
             </span>
-            <span className="rounded bg-red-500/15 px-2 py-0.5 text-red-200">Due: {fsrsSummary.dueCount}</span>
+            <span
+              className="rounded bg-red-500/15 px-2 py-0.5 text-red-200"
+              title="Positions a drill would ask now, new ones included"
+            >
+              Due: {fsrsSummary.dueCount}
+            </span>
             <span className="rounded bg-orange-500/15 px-2 py-0.5 text-orange-200">
               Lapsed: {fsrsSummary.lapsedCount}
             </span>
@@ -1098,7 +1127,7 @@ export function VariationTree({
           <button
             type="button"
             aria-expanded={pgnOpen}
-            onClick={() => setPgnOpen((v) => !v)}
+            onClick={() => setPgnOpen(!pgnOpen)}
             className={clsx(
               'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold ring-1 transition',
               pgnOpen
@@ -1116,7 +1145,7 @@ export function VariationTree({
         <section
           aria-label="PGN Import and Export"
           data-testid="pgn-panel"
-          className="grid grid-cols-1 gap-4 rounded-xl bg-neutral-950 p-3.5 ring-1 ring-white/10 lg:grid-cols-2"
+          className="grid grid-cols-1 gap-4 rounded-xl bg-neutral-950 p-3.5 ring-1 ring-white/10"
         >
           <div className="space-y-2">
             <div className="flex items-center justify-between">
@@ -1223,6 +1252,24 @@ export function VariationTree({
         </section>
       )}
 
+      {concealed ? (
+        <div
+          data-testid="tree-concealed"
+          className="flex flex-col items-center gap-3 rounded-xl bg-neutral-950/70 p-6 text-center text-xs text-neutral-400 ring-1 ring-white/10"
+        >
+          <EyeOff className="h-5 w-5 text-emerald-300" aria-hidden="true" />
+          <p>The moves are hidden while you recall this position.</p>
+          <button
+            type="button"
+            data-testid="reveal-tree-btn"
+            onClick={onReveal}
+            className="rounded-lg px-3 py-1.5 font-medium text-neutral-200 ring-1 ring-white/15 hover:bg-white/10"
+          >
+            Show them anyway
+          </button>
+        </div>
+      ) : (
+        <>
       {/* Root Position Bar */}
       <div
         role="button"
@@ -1457,6 +1504,8 @@ export function VariationTree({
           </div>
         )}
       </div>
+        </>
+      )}
     </section>
   );
 }

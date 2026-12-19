@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { clsx } from 'clsx';
 import {
   AlertCircle,
@@ -41,6 +41,7 @@ import { ChessgroundBoard } from '../board/ChessgroundBoard';
 import { applyUci, destsForUci, isPromotionMove, legalDests, pvToSan, toFullFen } from '../board/chessUtils';
 import { buildAutoShapes, diffToHighlights, hintHighlight } from '../board/shapes';
 import type { SquareHighlight } from '../board/shapes';
+import { findSanPathToFen } from '../../core/lichessAutoBuilder';
 import { addLineToRepertoire } from '../tree/repertoireEdits';
 import { ActionBar } from './ActionBar';
 import {
@@ -83,6 +84,11 @@ export interface DrillArenaProps {
   previewRequest?: { fen: NormalizedFen; token: number } | null;
   /** Called when the user adds a Sandbox line to the repertoire. Omit to hide the "Add line" action. */
   onRepertoireEdit?: (repertoire: Repertoire) => void;
+  /**
+   * Called with a key of the current position while its answer must not be shown anywhere (zero-hint recall),
+   * and with `null` once it may. The tree next to the board hides its moves accordingly.
+   */
+  onRecallChange?: (key: string | null) => void;
   /** How long the opponent's lead-in move is shown before each drill position (ms). `0` disables it. */
   leadInMs?: number;
   /** Clock for FSRS reviews. */
@@ -104,6 +110,19 @@ interface SandboxState {
 function sandboxAt(fen: string, origin: SandboxState['origin']): SandboxState {
   const full = toFullFen(fen);
   return { startFen: full, moves: [], redoMoves: [], fen: full, origin };
+}
+
+/**
+ * Sandbox at a position picked in the tree. It starts at the repertoire's root with the moves that lead to the
+ * position already played, so stepping back follows the line.
+ */
+function sandboxFromTree(repertoire: Repertoire, fen: NormalizedFen): SandboxState {
+  const path = findSanPathToFen(repertoire, fen).map((step) => step.uci);
+  const startFen = drillBoardFen(repertoire, repertoire.rootFen);
+  const replayed = replaySandbox(startFen, path);
+  return normalizeFen(replayed.fen) === fen
+    ? { startFen, ...replayed, redoMoves: [], origin: 'tree' }
+    : sandboxAt(drillBoardFen(repertoire, fen), 'tree'); // not connected to the root
 }
 
 /** Replay `moves` from `startFen`, keeping only the legal prefix. */
@@ -246,6 +265,7 @@ export function DrillArena({
   onBoardFenChange,
   previewRequest,
   onRepertoireEdit,
+  onRecallChange,
   leadInMs = 450,
   now = () => new Date(),
 }: DrillArenaProps) {
@@ -286,7 +306,7 @@ export function DrillArena({
   const [orientation, setOrientation] = useState<Color>(repertoire.color);
   const [sandbox, setSandbox] = useState<SandboxState | null>(() =>
     previewRequest && repertoire.nodes[previewRequest.fen]
-      ? sandboxAt(drillBoardFen(repertoire, previewRequest.fen), 'tree')
+      ? sandboxFromTree(repertoire, previewRequest.fen)
       : null,
   );
   const [seenPreviewToken, setSeenPreviewToken] = useState<number | null>(previewRequest?.token ?? null);
@@ -294,10 +314,11 @@ export function DrillArena({
   if (previewRequest && previewRequest.token !== seenPreviewToken) {
     setSeenPreviewToken(previewRequest.token);
     if (repertoire.nodes[previewRequest.fen]) {
-      setSandbox(sandboxAt(drillBoardFen(repertoire, previewRequest.fen), 'tree'));
+      setSandbox(sandboxFromTree(repertoire, previewRequest.fen));
     }
   }
   const sandboxFen = sandbox?.fen ?? null;
+  const inSandbox = sandbox !== null;
   const [sandboxBounce, setSandboxBounce] = useState(0);
   const [addLineNote, setAddLineNote] = useState<{ fen: string; text: string } | null>(null);
   const [muted, setMuted] = useState<boolean>(() => readSoundMuted());
@@ -410,6 +431,8 @@ export function DrillArena({
     setSession((s) => {
       const cards = out.card && s.currentFen ? { ...s.cards, [s.currentFen]: out.card } : s.cards;
       const common = { ...s, cards, weak: out.sessionWeakQueue, outcome: out };
+      // Positions, not attempts: a re-drill of the same one doesn't count again.
+      const reviewed = Object.keys(cards).length;
       const wrongUci = playedUci && !out.correct ? playedUci : s.lastWrongUci;
       switch (out.status) {
         case 'cold-pass':
@@ -424,7 +447,7 @@ export function DrillArena({
             lastElapsedMs: elapsedMs,
             stats: {
               ...s.stats,
-              reviewed: s.stats.reviewed + 1,
+              reviewed,
               coldPasses: s.stats.coldPasses + (out.status === 'cold-pass' ? 1 : 0),
               assistedPasses: s.stats.assistedPasses + (out.status === 'assisted-pass' ? 1 : 0),
             },
@@ -446,7 +469,7 @@ export function DrillArena({
             lastWrongUci: wrongUci,
             wrongFlashToken: s.wrongFlashToken + 1,
             bounce: s.bounce + 1,
-            stats: { ...s.stats, reviewed: s.stats.reviewed + 1, fullMisses: s.stats.fullMisses + 1 },
+            stats: { ...s.stats, reviewed, fullMisses: s.stats.fullMisses + 1 },
           };
       }
     });
@@ -569,8 +592,12 @@ export function DrillArena({
     setSession((s) => advance(s, toBoard, canDrill));
   };
 
+  // The comparison names the book move, so it has to wait until the position is solved or given away.
+  const whyDisabled =
+    inSandbox || session.lastWrongUci === null || (session.phase !== 'forced' && session.phase !== 'resolved');
+
   const onWhy = async () => {
-    if (!node || !session.lastWrongUci) return;
+    if (!node || !session.lastWrongUci || whyDisabled) return;
     const book = primaryEdge(node).uci;
     const user = session.lastWrongUci;
     const key = `${node.fen}|${user}|${book}`;
@@ -650,20 +677,29 @@ export function DrillArena({
   /* ------------------------------ derived view ------------------------------ */
 
   const outcome = session.outcome;
-  const inSandbox = sandbox !== null;
   const sessionComplete = session.phase === 'complete';
-  const displayFen = inSandbox ? sandbox.fen : diffOpen && node ? drillBoardFen(repertoire, node.fen) : session.boardFen;
+  /** The drilled position is still to be solved: nothing on screen may give the move away. */
+  const isRecalling = !inSandbox && (session.phase === 'awaiting' || session.phase === 'hint');
+  const drillFen = diffOpen && node ? drillBoardFen(repertoire, node.fen) : session.boardFen;
+  // The comparison shows the board after the mistake: that is where the red refutation arrow is a legal move.
+  const mistakeFen = diffOpen && session.lastWrongUci ? applyUci(drillFen, session.lastWrongUci) : null;
+  const displayFen = inSandbox ? sandbox.fen : (mistakeFen ?? drillFen);
+  /** What the tree follows: always a position of the repertoire while drilling. */
+  const trackedFen = useMemo(
+    () => normalizeFen(inSandbox ? displayFen : drillFen),
+    [inSandbox, displayFen, drillFen],
+  );
   const leadInShown = !inSandbox && !diffOpen && session.leadInFen !== null;
   const boardFenShown = leadInShown ? session.leadInFen! : displayFen;
   const normalizedDisplayFen = useMemo(() => normalizeFen(displayFen), [displayFen]);
-  const showEnginePanel = inSandbox || engineLinesEnabled;
+  const showEnginePanel = inSandbox || (engineLinesEnabled && !isRecalling);
   const boardActive = inSandbox || !sessionComplete;
 
   // Notify parent (VariationTree) when board FEN changes so tree follows active moves.
   useEffect(() => {
     if (!boardActive) return;
-    onBoardFenChange?.(normalizedDisplayFen);
-  }, [normalizedDisplayFen, boardActive, onBoardFenChange]);
+    onBoardFenChange?.(trackedFen);
+  }, [trackedFen, boardActive, onBoardFenChange]);
 
   // Run live Stockfish Multi-PV (3 lines) whenever Sandbox Mode or Engine Lines is active.
   // Cancels any in-flight search cleanly on rapid arrow-key navigation with zero flicker.
@@ -794,7 +830,7 @@ export function DrillArena({
         onHint();
       } else if (key === 'f') {
         setOrientation((o) => (o === 'w' ? 'b' : 'w'));
-      } else if (key === 'w' && !inSandbox && session.lastWrongUci) {
+      } else if (key === 'w' && !whyDisabled) {
         void onWhy();
       } else if (key === 's') {
         onSandbox();
@@ -827,11 +863,13 @@ export function DrillArena({
   const showingDiff = diffOpen && !inSandbox;
 
   // Blitz Zero-Hint Drill Mode: strip legal move dots & hover guides during active recall by default
-  const isZeroHintActive =
-    !inSandbox &&
-    !showingDiff &&
-    (session.phase === 'awaiting' || session.phase === 'hint') &&
-    !showLegalMoveHints;
+  const isZeroHintActive = isRecalling && !showingDiff && !showLegalMoveHints;
+
+  const recallKey = isZeroHintActive ? `${repertoire.id}:${session.currentFen}:${session.serial}` : null;
+  // Before the browser paints: not even one frame may show the new position with its answer next to it.
+  useLayoutEffect(() => {
+    onRecallChange?.(recallKey);
+  }, [recallKey, onRecallChange]);
 
   // Resolve active annotation edge ONLY in Sandbox/Explorer OR Drill Reveal (forced) / Review (resolved) — NEVER before answering
   const sandboxAnnotationEdge = useMemo(() => {
@@ -998,7 +1036,13 @@ export function DrillArena({
             fen={boardFenShown}
             orientation={orientation}
             dests={dests}
-            lastMove={showingDiff || inSandbox || leadInShown ? undefined : session.lastMove}
+            lastMove={
+              showingDiff && mistakeFen && session.lastWrongUci
+                ? [session.lastWrongUci.slice(0, 2), session.lastWrongUci.slice(2, 4)]
+                : showingDiff || inSandbox || leadInShown
+                  ? undefined
+                  : session.lastMove
+            }
             shapes={shapes}
             highlights={highlights}
             showDests={!isZeroHintActive}
@@ -1051,11 +1095,12 @@ export function DrillArena({
               <button
                 type="button"
                 data-testid="toggle-engine-lines-btn"
-                aria-pressed={showEnginePanel}
+                aria-pressed={inSandbox || engineLinesEnabled}
+                title={engineLinesEnabled && isRecalling ? 'Engine lines appear once you have answered' : undefined}
                 onClick={() => setEngineLinesEnabled((v) => !v)}
                 className={clsx(
                   'inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 transition',
-                  showEnginePanel
+                  inSandbox || engineLinesEnabled
                     ? 'bg-sky-600/25 text-sky-200 ring-sky-400/50'
                     : 'bg-white/5 text-neutral-300 ring-white/10 hover:bg-white/10',
                 )}
@@ -1332,7 +1377,7 @@ export function DrillArena({
             onFlip={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
             onNext={onNext}
             hintDisabled={inSandbox || session.phase !== 'awaiting'}
-            whyDisabled={inSandbox || session.lastWrongUci === null}
+            whyDisabled={whyDisabled}
             nextDisabled={inSandbox || session.phase !== 'resolved'}
             nextPrimary={!inSandbox && session.phase === 'resolved'}
             sandboxActive={inSandbox}
@@ -1445,6 +1490,11 @@ function StockfishAnalysisPanel({
           >
             {loading && lines.length === 0 ? '…' : topLabel}
           </span>
+          {topLine?.depth !== undefined && (
+            <span data-testid="engine-depth" className="font-mono text-[11px] text-neutral-400">
+              depth {topLine.depth}
+            </span>
+          )}
           {loading && (
             <span
               data-testid="multipv-updating-pill"
@@ -1577,6 +1627,7 @@ function describe(s: Session, sandbox: boolean): StatusView {
   const o = s.outcome;
   switch (s.phase) {
     case 'awaiting':
+      if (s.leadInFen) return { title: 'Opponent to move…', detail: 'Watch their move, then answer it.', tone: 'info' };
       return {
         title: s.weak.some((e) => e.nodeFen === s.currentFen) ? 'Cold re-drill — play it from memory' : 'Your move',
         detail: 'Play the book move. Drag a piece or tap it, then tap its destination.',
@@ -1603,7 +1654,14 @@ function describe(s: Session, sandbox: boolean): StatusView {
         };
       }
       if (o?.status === 'cold-pass') {
-        return { title: o.fsrsRatingApplied === 4 ? 'Correct — Easy!' : 'Correct!', detail: 'Cold first-try pass.', tone: 'good' };
+        return {
+          title: o.fsrsRatingApplied === 4 ? 'Correct — Easy!' : 'Correct!',
+          detail:
+            o.fsrsRatingApplied === undefined
+              ? 'Cold re-drill passed. The schedule stays as graded when you missed it.'
+              : 'Cold first-try pass.',
+          tone: 'good',
+        };
       }
       return { title: 'Done', detail: 'Press Next to continue.', tone: 'info' };
     default:

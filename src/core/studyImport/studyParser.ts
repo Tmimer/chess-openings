@@ -409,8 +409,10 @@ function parseChapter(raw: RawChapter, index: number, src: string, sharedPrefix:
   const orientation: Side = /^\s*black\s*$/i.test(tags['orientation'] ?? '') ? 'black' : 'white';
   const hasPlayers = known(tags['white']) && known(tags['black']);
   const decided = /^(?:1-0|0-1|1\/2-1\/2)$/.test((tags['result'] ?? '').trim());
-  const longAndLinear =
-    stats.mainlinePlies > MODEL_GAME_MIN_PLIES && stats.branchCount <= MODEL_GAME_MAX_BRANCHES;
+  const linear = stats.branchCount <= MODEL_GAME_MAX_BRANCHES;
+  const longAndLinear = stats.mainlinePlies > MODEL_GAME_MIN_PLIES && linear;
+  // Many tools fill in player names for analysis too. Without a result, branching theory is not a game.
+  const playedGame = decided || (hasPlayers && linear);
   // "Fewer than 2 moves": from a custom position even 2 plies can be a trap worth keeping.
   const tooShort = stats.mainlinePlies < (isCustomStartFen ? 2 : 4);
 
@@ -423,7 +425,7 @@ function parseChapter(raw: RawChapter, index: number, src: string, sharedPrefix:
     totalPlies: stats.totalPlies,
     maxDepthPly: stats.maxDepthPly,
     branchCount: stats.branchCount,
-    likelyModelGame: rootNodes.length > 0 && (hasPlayers || decided || longAndLinear),
+    likelyModelGame: rootNodes.length > 0 && (playedGame || longAndLinear),
     likelyIntroOnly: tooShort || (INTRO_TITLE.test(title) && stats.totalPlies <= INTRO_TITLE_MAX_PLIES),
     rootNodes,
     rawPgn: src.slice(raw.start, raw.end).trim(),

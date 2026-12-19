@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test'
-import type { Page, Route, TestInfo } from '@playwright/test'
+import type { Page, TestInfo } from '@playwright/test'
 import { Chess } from 'chess.js'
+import { builderButton, revealTree, routeExplorer, syncButton } from './helpers'
 import type { LichessExplorerMove, LichessExplorerResponse } from '../../src/core/lichessAutoBuilder'
 import type { Repertoire, SyncPayload } from '../../src/core/types'
 
@@ -82,16 +83,7 @@ function mockExplorerFor(rawFen: string | null): LichessExplorerResponse {
 }
 
 async function mockLichessExplorer(page: Page): Promise<void> {
-  const fulfill = async (route: Route) => {
-    const url = new URL(route.request().url())
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(mockExplorerFor(url.searchParams.get('fen'))),
-    })
-  }
-  await page.route('https://explorer.lichess.ovh/lichess*', fulfill)
-  await page.route('https://explorer.lichess.ovh/masters*', fulfill)
+  await routeExplorer(page, mockExplorerFor)
 }
 
 /** Mock `/api/sync`; `sync()` clicks the Sync button and returns the posted repertoires. */
@@ -107,7 +99,7 @@ async function mockSync(page: Page): Promise<{ sync: () => Promise<Repertoire[]>
   return {
     async sync() {
       const posted = page.waitForRequest((r) => r.url().includes('/api/sync') && r.method() === 'POST')
-      await page.getByTestId('sync-btn').first().click()
+      await syncButton(page).click()
       return ((await posted).postDataJSON() as SyncPayload).repertoires
     },
   }
@@ -146,7 +138,7 @@ async function playMove(page: Page, from: string, to: string): Promise<void> {
 }
 
 async function openBuilder(page: Page) {
-  await page.getByTestId('auto-builder-btn').click()
+  await builderButton(page).click()
   const modal = page.getByTestId('auto-builder-modal')
   await expect(modal).toBeVisible()
   return modal
@@ -197,6 +189,7 @@ test.describe('Venom Auto-Builder anchor modes', () => {
 
   test('Mode B: anchors at the position selected in the Variation Tree', async ({ page }) => {
     await page.goto('/')
+    await revealTree(page)
     await page.getByTestId('tree-node-d2d4').first().click()
 
     const modal = await openBuilder(page)
@@ -264,10 +257,15 @@ test.describe('Drill Arena with real Stockfish', () => {
     // A strong non-book move: 2.Nf3 (Stockfish rates it at least as well as the Morra).
     await playMove(page, 'g1', 'f3')
     await expect(status).toContainText(/one more try/i)
-    await page.getByRole('button', { name: 'Why Was My Move Bad?' }).click()
+    // The comparison names the book move: only once the position is solved.
+    const why = page.getByRole('button', { name: 'Why Was My Move Bad?' })
+    await expect(why).toBeDisabled()
+    await playMove(page, 'd2', 'd4')
+    await expect(status).toContainText(/correct/i)
+    await why.click()
 
     const drawer = page.getByTestId('move-diff-drawer')
-    await expect(drawer).toHaveAttribute('aria-hidden', 'false')
+    await expect(drawer).toBeVisible()
     const userEval = drawer.getByTestId('user-eval')
     await expect(userEval).toBeVisible({ timeout: 60_000 })
     // Non-inverted perspective: 2.Nf3 is good for White (the old bug showed about -0.52).
@@ -276,7 +274,7 @@ test.describe('Drill Arena with real Stockfish', () => {
     await expect(drawer.getByTestId('user-line')).toHaveText(/^2\.\.\./)
     await expect(drawer.getByTestId('book-line')).toHaveText(/^2\.\.\./)
     await drawer.getByRole('button', { name: 'Close' }).click()
-    await expect(drawer).toHaveAttribute('aria-hidden', 'true')
+    await expect(drawer).toBeHidden()
 
     // Sandbox: live MultiPV 3 from the drill position, then play a PV move on the board.
     await page.getByRole('button', { name: 'Sandbox Mode' }).click()
@@ -303,6 +301,7 @@ test.describe('Variation Tree', () => {
     const { sync } = await mockSync(page)
     await page.goto('/')
 
+    await revealTree(page)
     await page.getByTestId('tree-mode-study').click()
     await expect(page.getByTestId('study-notation-table')).toBeVisible()
     await page.getByTestId('tree-mode-context').click()
@@ -430,8 +429,12 @@ test.describe('Repertoire management', () => {
     // Clicking a position in the tree shows it on the board.
     await page.getByTestId('tree-root-node').click({ position: { x: 12, y: 12 } })
     await expect(page.getByTestId('status-title')).toHaveText('Sandbox mode')
+    await revealTree(page)
     await expect(page.getByTestId('tree-node-e2e4').first()).toBeVisible()
     await page.getByTestId('tree-node-e2e4').first().click()
+    // The sandbox knows how the position came about, so the line can be stepped back.
+    await expect(page.getByTestId('sandbox-line')).toContainText('e4')
+    await page.keyboard.press('ArrowLeft')
     await expect(page.getByTestId('sandbox-line')).toContainText('Play moves on the board')
 
     // Rename, then delete with confirmation.

@@ -12,6 +12,7 @@ import { normalizeFen, STANDARD_START_FEN } from '../core/pgnCompiler';
 import type {
   Color,
   GameFilters,
+  MonthTally,
   NormalizedFen,
   PersonalBook,
   PersonalMoveStat,
@@ -105,6 +106,7 @@ export function createEmptyPersonalBook(params: {
     totalGamesIndexed: 0,
     sealedArchiveMonths: params.sealedArchiveMonths ? [...params.sealedArchiveMonths] : [],
     lastSyncedTimestampMs: params.lastSyncedTimestampMs ?? 0,
+    hasMonthlyCounts: true,
     nodes: {
       [rootFen]: rootNode,
     } as Record<NormalizedFen, PersonalNode>,
@@ -383,6 +385,23 @@ function ensurePersonalNode(book: PersonalBook, fen: NormalizedFen): PersonalNod
   return node;
 }
 
+/** Month (`YYYY/MM`, UTC) of a game. Games without a date get one that is before any date range. */
+export function monthOf(playedAtMs: number): string {
+  return playedAtMs > 0 ? new Date(playedAtMs).toISOString().slice(0, 7).replace('-', '/') : '0000/00';
+}
+
+function tallyMonth(
+  months: Record<string, MonthTally>,
+  playedAtMs: number,
+  winInc: number,
+  drawInc: number,
+): Record<string, MonthTally> {
+  const month = monthOf(playedAtMs);
+  const [games, wins, draws] = months[month] ?? [0, 0, 0];
+  months[month] = [games + 1, wins + winInc, draws + drawInc];
+  return months;
+}
+
 function updateMoveStatMap(
   map: Record<string, PersonalMoveStat>,
   uci: string,
@@ -406,6 +425,7 @@ function updateMoveStatMap(
       losses: lossInc,
       lastPlayedMs: playedAtMs,
       avgOpponentRating: opponentRating,
+      months: tallyMonth({}, playedAtMs, winInc, drawInc),
     };
     return;
   }
@@ -415,6 +435,7 @@ function updateMoveStatMap(
   existing.wins += winInc;
   existing.draws += drawInc;
   existing.losses += lossInc;
+  if (existing.months) tallyMonth(existing.months, playedAtMs, winInc, drawInc);
   existing.lastPlayedMs = Math.max(existing.lastPlayedMs, playedAtMs);
   existing.avgOpponentRating = Number((totalRating / existing.games).toFixed(1));
 }

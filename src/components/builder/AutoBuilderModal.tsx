@@ -5,8 +5,6 @@ import { Bot, Check, Flame, GitBranch, KeyRound, Loader2, Lock, MapPin, Minus, P
 import { synthesizeFallbackExplorerResponse } from '../../core/explorerFallback';
 import {
   autoBuildRepertoireBranch,
-  buildExplorerRequestUrl,
-  computeEffectiveMinGames,
   DEFAULT_MIN_CANDIDATE_GAMES,
   defaultExplorerQueue,
   detectOpeningStem,
@@ -122,6 +120,8 @@ interface CyborgDecision {
   ply: number;
   lineSan: string[];
   candidates: RepertoireEdge[];
+  /** Lichess was not available: there are no game statistics, only engine data. */
+  estimated: boolean;
   pickRates: Record<string, number>;
   sharpnessByUci: Record<string, SharpnessAndCliffResult>;
   filteredDryCount: number;
@@ -136,43 +136,18 @@ function formatPlySan(turn: Color, ply: number, san: string, rootBlackToMove: bo
   return turn === 'w' ? `${moveNo}. ${san}` : `${moveNo}... ${san}`;
 }
 
-async function resolveCandidatePickRates(
-  fen: NormalizedFen,
-  candidates: RepertoireEdge[],
-  config: VenomConfig,
-  explorerQueue: LichessExplorerQueue,
-): Promise<Record<string, number>> {
-  let totalGames = 0;
-  try {
-    const { cacheKey } = buildExplorerRequestUrl({
-      fen,
-      ratings: config.ratings,
-      speeds: config.speeds,
-      endpoint: config.explorerDb ?? 'lichess',
-    });
-    const cached: LichessExplorerResponse | undefined = await explorerQueue.getCache().get(cacheKey);
-    if (cached) {
-      const fromMoves = cached.moves.reduce(
-        (sum, m) => sum + (m.white ?? 0) + (m.draws ?? 0) + (m.black ?? 0),
-        0,
-      );
-      totalGames = Math.max(fromMoves, (cached.white ?? 0) + (cached.draws ?? 0) + (cached.black ?? 0));
-    }
-  } catch {
-    // Fallback to candidate sum below.
-  }
-
-  if (totalGames <= 0) {
-    totalGames = candidates.reduce((sum, c) => sum + (c.gameCount ?? 0), 0);
-  }
-
+/** Share of games in which each candidate was played, from the same answer the candidates were made from. */
+function pickRatesFrom(response: LichessExplorerResponse, candidates: RepertoireEdge[]): Record<string, number> {
+  const gamesOf = (m: { white?: number; draws?: number; black?: number }) =>
+    (m.white ?? 0) + (m.draws ?? 0) + (m.black ?? 0);
+  const total = Math.max(
+    gamesOf(response),
+    response.moves.reduce((sum, m) => sum + gamesOf(m), 0),
+  );
   const rates: Record<string, number> = {};
-  for (const c of candidates) {
-    rates[c.uci] = totalGames > 0 && c.gameCount !== undefined ? c.gameCount / totalGames : 0;
-  }
+  for (const c of candidates) rates[c.uci] = total > 0 ? (c.gameCount ?? 0) / total : 0;
   return rates;
 }
-
 function countTrainableNodes(rep: Repertoire): number {
   return Object.values(rep.nodes).filter((n) => n.turn === rep.color && n.edges.length > 0).length;
 }
@@ -588,35 +563,6 @@ function AutoBuilderDialog({
         continue;
       }
 
-      const branchOptions: AutoBuildBranchOptions = {
-        id: rep.id,
-        name: rep.name,
-        color,
-        fen: item.fen,
-        repertoire: cloneRepertoire(rep),
-        config: { ...config, maxDepthPlies: Math.max(1, remaining) },
-        mode: 'cyborg',
-        cyborgTopN: antiDryForceSharpness ? 8 : 3,
-        evaluateMoveDropCp: effectiveEvaluateMoveDropCp,
-        queue: explorerQueue,
-        fallbackOnAuthError: true,
-        onAuthFallback: () => {
-          sessionFallbackActiveRef.current = true;
-          setAuthFallbackUsed(true);
-        },
-        signal,
-        now: now(),
-      };
-      if (effectivePersonalBook) {
-        branchOptions.personalBook = effectivePersonalBook;
-      }
-
-      const queryResult = await buildBranchFn(branchOptions);
-      if (queryResult.usedFallback) {
-        sessionFallbackActiveRef.current = true;
-        setAuthFallbackUsed(true);
-      }
-
       const explorerResponse = await fetchExplorerOrFallback(item.fen, signal);
 
       const soundCandidates = await rankUserNodeCandidates(
@@ -630,23 +576,15 @@ function AutoBuilderDialog({
         signal,
       );
 
-      const rawCandidates =
-        soundCandidates.length > 0 ? soundCandidates : queryResult.topCandidates;
-
-      const minReqGames = computeEffectiveMinGames(minCandidateGames, item.ply);
-      const sampleFilteredCandidates = rawCandidates.filter(
-        (cand) => cand.gameCount === undefined || cand.gameCount >= minReqGames,
-      );
-
-      const sharpnessByUci = evaluateCandidatesSharpness(sampleFilteredCandidates, explorerResponse);
+      const sharpnessByUci = evaluateCandidatesSharpness(soundCandidates, explorerResponse);
       const { filtered, removedCount } = filterAntiDryCandidates(
-        sampleFilteredCandidates,
+        soundCandidates,
         sharpnessByUci,
         antiDryForceSharpness,
         minOpponentCliffCp,
       );
       const candidates = filtered.slice(0, 3);
-      const pickRates = await resolveCandidatePickRates(item.fen, candidates, config, explorerQueue);
+      const pickRates = pickRatesFrom(explorerResponse, candidates);
       const personalHabit = detectPersonalHabitAtNode(item.fen, effectivePersonalBook);
 
       return {
@@ -656,6 +594,7 @@ function AutoBuilderDialog({
           ply: item.ply,
           lineSan: item.lineSan,
           candidates,
+          estimated: explorerResponse.estimated === true,
           pickRates,
           sharpnessByUci,
           filteredDryCount: removedCount,
@@ -671,6 +610,12 @@ function AutoBuilderDialog({
   };
 
   /* ------------------------------- run actions ------------------------------ */
+
+  /** A new build asks Lichess again: the 401 belonged to the database or token of an earlier one. */
+  const clearAuthFallback = () => {
+    sessionFallbackActiveRef.current = false;
+    setAuthFallbackUsed(false);
+  };
 
   const startAbortable = (): AbortController => {
     abortRef.current?.abort();
@@ -698,6 +643,7 @@ function AutoBuilderDialog({
   const handleRunAuto = async () => {
     if (validationError || !effectiveAnchorFen) return;
     const ctrl = startAbortable();
+    clearAuthFallback();
     setError(null);
     setDecision(null);
     setPendingQueue([]);
@@ -759,6 +705,7 @@ function AutoBuilderDialog({
   const handleStartCyborg = async () => {
     if (validationError || !effectiveAnchorFen) return;
     const ctrl = startAbortable();
+    clearAuthFallback();
     setError(null);
     setDiscoveredGaps([]);
     visitedPliesRef.current = new Map();
@@ -806,7 +753,7 @@ function AutoBuilderDialog({
               nextFen: gap.userTargetFen,
               nags: [],
               annotations: { arrows: [], circles: [] },
-              gameCount: gap.opponentMoveGames,
+              ...(gap.estimated ? {} : { gameCount: gap.opponentMoveGames }),
             });
           }
           return {
@@ -1181,10 +1128,10 @@ function AutoBuilderDialog({
                 </span>
                 <span
                   data-testid="locked-trunk-badge"
-                  className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-violet-500/20 px-2.5 py-1 text-[11px] font-semibold text-violet-100 ring-1 ring-violet-400/50"
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-xl bg-violet-500/20 px-2.5 py-1 text-[11px] font-semibold text-violet-100 ring-1 ring-violet-400/50"
                 >
                   <Lock className="h-3 w-3 shrink-0 text-violet-300" aria-hidden="true" />
-                  <span className="truncate font-mono">
+                  <span className="min-w-0 font-mono break-words">
                     {anchorMode === 'current-board'
                       ? `Board Anchor: ${effectiveBoardSanPath.length > 0 ? effectiveBoardSanPath.join(' ') : 'Root'}`
                       : `Locked Trunk: ${lockedStemSlice.length > 0 ? formatStemLine(lockedStemSlice) : 'Starting Position'}`}
@@ -1401,7 +1348,10 @@ function AutoBuilderDialog({
                     data-testid={`explorer-db-${db.id}`}
                     aria-checked={explorerDb === db.id}
                     disabled={inputsLocked}
-                    onClick={() => setExplorerDb(db.id)}
+                    onClick={() => {
+                      setExplorerDb(db.id);
+                      clearAuthFallback();
+                    }}
                     className={clsx(
                       'rounded-md px-3 py-1 text-xs font-semibold transition',
                       explorerDb === db.id ? 'bg-violet-600 text-white' : 'text-neutral-300 hover:text-white',
@@ -1911,6 +1861,16 @@ function AutoBuilderDialog({
                             <span className="rounded bg-violet-500/20 px-2 py-0.5 text-xs font-semibold text-violet-200 ring-1 ring-violet-400/40">
                               Venom {cand.venomScore !== undefined ? cand.venomScore.toFixed(1) : '—'}
                             </span>
+                            {decision.estimated ? (
+                              <span
+                                data-testid={`candidate-estimated-${cand.uci}`}
+                                title="Lichess was not available. There are no game statistics for this move."
+                                className="rounded bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-200 ring-1 ring-amber-400/40"
+                              >
+                                Estimated (Stockfish fallback)
+                              </span>
+                            ) : (
+                              <>
                             <span
                               data-testid={`candidate-games-badge-${cand.uci}`}
                               className="rounded bg-neutral-800 px-2 py-0.5 font-mono text-xs font-medium text-neutral-100 ring-1 ring-white/15"
@@ -1933,6 +1893,8 @@ function AutoBuilderDialog({
                             <span className="rounded bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-200 ring-1 ring-amber-400/30">
                               Pick {pickPct.toFixed(1)}%
                             </span>
+                              </>
+                            )}
                             <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-xs font-medium text-emerald-200 ring-1 ring-emerald-400/30">
                               Eval {evalText}
                             </span>
@@ -1978,6 +1940,7 @@ function AutoBuilderDialog({
                             )}
                           </div>
 
+                          {!decision.estimated && (
                           <div className="space-y-1">
                             <div
                               className="flex h-2 w-full overflow-hidden rounded-full bg-neutral-800"
@@ -1994,6 +1957,7 @@ function AutoBuilderDialog({
                               <span className="text-red-300">Loss {lossPct.toFixed(1)}%</span>
                             </div>
                           </div>
+                          )}
                         </div>
 
                         <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:flex-col sm:items-stretch">
@@ -2115,7 +2079,10 @@ function AutoBuilderDialog({
                       >
                         <span>
                           After <strong className="font-mono text-white">{gap.moveHistorySan.join(' ')}</strong> (
-                          {gap.opponentMoveGames.toLocaleString('en-US')}g, {(gap.opponentPickRate * 100).toFixed(1)}%) →{' '}
+                          {gap.estimated
+                            ? 'estimated'
+                            : `${gap.opponentMoveGames.toLocaleString('en-US')}g, ${(gap.opponentPickRate * 100).toFixed(1)}%`}
+                          ) →{' '}
                           <strong className="text-emerald-200">
                             {gap.recommendedReply?.san ?? 'Custom'}
                           </strong>

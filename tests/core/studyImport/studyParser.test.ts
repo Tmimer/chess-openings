@@ -1,7 +1,7 @@
 import { Chess } from 'chess.js';
 import { describe, expect, it } from 'vitest';
 import { normalizeFen, STANDARD_START_FEN } from '../../../src/core/pgnCompiler';
-import { parseStudyPgn } from '../../../src/core/studyImport';
+import { parseStudyPgn, studyOrientation } from '../../../src/core/studyImport';
 import { fixture, flatten, shape, study } from './helpers';
 
 const moves = (pgn: string) => study(pgn).chapters[0]!;
@@ -335,5 +335,29 @@ describe('chapter heuristics', () => {
       { headers: '[FEN "6k1/5ppp/8/8/8/8/8/R3K2R w KQ - 0 1"]', moves: '1. O-O g6 2. Ra8+ Kg7' },
     );
     expect(s.chapters.map((c) => c.likelyIntroOnly)).toEqual([true, false, true, true, false]);
+  });
+});
+
+describe('analysis with player names (E2E_BUGS.md P1-9)', () => {
+  const moves = '1. e4 e5 (1... c5 2. Nf3 (2. c3 d5 (2... Nf6 3. e5 Nd5)) 2... d6 3. d4) (1... e6 2. d4 d5) 2. Nf3 Nc6 3. Bb5';
+  const players = '[White "Tester"]\n[Black "Opponent"]';
+
+  it('is theory if it branches and has no result, and a game otherwise', () => {
+    const s = study(
+      { headers: `${players}\n[Result "*"]`, moves },
+      { headers: `${players}\n[Result "1-0"]`, moves },
+      { headers: `${players}\n[Result "*"]`, moves: '1. e4 e5 2. Nf3 Nc6' },
+    );
+    expect(s.chapters.map((c) => c.likelyModelGame)).toEqual([false, true, true]);
+  });
+});
+
+describe('the side a study is written for (P1-4)', () => {
+  it('follows most chapters, and stays open if the PGN says nothing', () => {
+    expect(studyOrientation(parseStudyPgn(fixture('j43moXo6')))).toBe('black');
+    expect(studyOrientation(parseStudyPgn(fixture('eiZ1Cmyl')))).toBe('white');
+    expect(studyOrientation(parseStudyPgn('1. e4 e5'))).toBeNull();
+    const black = { headers: '[Orientation "Black"]', moves: '1. e4 c5' };
+    expect(studyOrientation(study(black, black, { headers: '[Orientation "white"]', moves: '1. d4' }))).toBe('black');
   });
 });

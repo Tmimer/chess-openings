@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { clsx } from 'clsx';
 import { Pencil, Plus, Trash2, X } from 'lucide-react';
 import type { Color, Repertoire } from '../../core/types';
+import { useInlinePanel } from '../../hooks/useInlinePanel';
 
 export interface RepertoireManagerProps {
   active: Repertoire;
@@ -21,6 +22,7 @@ export function RepertoireManager({
   onDelete,
   onClose,
 }: RepertoireManagerProps) {
+  const panelRef = useInlinePanel<HTMLElement>(onClose);
   const [renameDraft, setRenameDraft] = useState<{ id: string; value: string } | null>(null);
   const [newName, setNewName] = useState('');
   const [newColor, setNewColor] = useState<Color>('w');
@@ -44,9 +46,10 @@ export function RepertoireManager({
 
   return (
     <section
+      ref={panelRef}
       aria-label="Manage Repertoires"
       data-testid="repertoire-manager"
-      className="mx-auto max-w-[1600px] border-b border-white/10 bg-neutral-900/90 p-4 lg:px-6"
+      className="mx-auto max-w-[1600px] scroll-mt-32 lg:scroll-mt-16 border-b border-white/10 bg-neutral-900/90 p-4 lg:px-6"
     >
       <div className="flex items-center justify-between pb-3">
         <h2 className="text-sm font-semibold">Manage Repertoires</h2>

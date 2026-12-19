@@ -323,13 +323,8 @@ export function ProgressView({
     () => (scope === 'all' ? repertoires : active ? [active] : []),
     [scope, repertoires, active],
   );
-  // `now` is read once per render of the inputs; the view re-renders whenever cards change.
-  const nowDate = now();
-  const nowKey = Math.floor(nowDate.getTime() / 60_000);
-  const stats = useMemo(
-    () => computeProgress(inScope, new Date(nowKey * 60_000)),
-    [inScope, nowKey],
-  );
+  const nowMs = now().getTime();
+  const stats = useMemo(() => computeProgress(inScope, new Date(nowMs)), [inScope, nowMs]);
 
   return (
     <div className="space-y-4 px-3 pb-6 lg:px-0" data-testid="progress-view">
@@ -370,7 +365,7 @@ export function ProgressView({
       </header>
 
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-        <StatTile testId="stat-due" label="Due now" value={stats.dueNow.toLocaleString()} hint={`of ${stats.trainable} positions`} />
+        <StatTile testId="stat-due" label="Due now" value={stats.dueNow.toLocaleString()} hint={`of ${stats.trainable} positions, new ones included`} />
         <StatTile
           testId="stat-recall"
           label="Predicted recall"

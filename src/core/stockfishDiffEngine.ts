@@ -49,6 +49,8 @@ export interface UciPvLine {
 
 export interface MultiPvLine {
   rank: 1 | 2 | 3;
+  /** Search depth this line comes from. */
+  depth?: number;
   /** Score in centipawns normalized to White's perspective (+ = White advantage, - = Black advantage). */
   evalCp: number;
   /** Optional mate distance in moves normalized to White's perspective (+M = White mates, -M = Black mates). */
@@ -953,7 +955,7 @@ export async function analyzePositionMultiPv(
     }
 
     return mate !== undefined
-      ? { rank, evalCp, mate, pvUci, pvSan }
-      : { rank, evalCp, pvUci, pvSan };
+      ? { rank, depth: line.depth, evalCp, mate, pvUci, pvSan }
+      : { rank, depth: line.depth, evalCp, pvUci, pvSan };
   });
 }

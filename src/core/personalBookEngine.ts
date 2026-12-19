@@ -62,6 +62,7 @@ import type {
   NormalizedFen,
   PersonalBook,
   PersonalMoveStat,
+  PersonalNode,
   RepertoireInsightTask,
   VenomConfig,
 } from './types';
@@ -87,6 +88,10 @@ export const CHESSCOM_BASE_BACKOFF_MS = 1_000;
 export const LICHESS_EXPORT_MAX_RETRIES = 3;
 export const MIN_GAMES_FOR_INSIGHT = 5;
 export const DEFAULT_MAX_INSIGHT_TASKS = 40;
+/** Positions a scan looks at. Each costs an explorer request and several engine searches. */
+export const DEFAULT_MAX_SCANNED_POSITIONS = 60;
+/** Candidate moves checked with the engine per position, most played first. */
+export const MAX_SCANNED_CANDIDATES = 6;
 /** A habit that scores at least this is never called "dry". */
 export const HEALTHY_WIN_RATE = 0.55;
 export const OPPONENT_MISTAKE_THRESHOLD_CP = 80;
@@ -155,6 +160,49 @@ export function sameIndexFilters(book: PersonalBook, filters: GameFilters): bool
     built.minRating === filters.minRating &&
     (built.speeds ?? []).join() === [...(filters.speeds ?? [])].sort().join()
   );
+}
+
+/**
+ * The book as if only games from `firstMonth` (`YYYY/MM`) on had been indexed. Counts and results are exact for
+ * books with {@link PersonalBook.hasMonthlyCounts}; moves from older versions are kept whole if they were
+ * played in that time at all. Ratings stay averages over all games.
+ */
+export function personalBookSince(book: PersonalBook, firstMonth: string): PersonalBook {
+  const narrow = (moves: Record<string, PersonalMoveStat>, totals: PersonalNode) => {
+    const kept: Record<string, PersonalMoveStat> = {};
+    for (const [uci, stat] of Object.entries(moves)) {
+      let { games, wins, draws } = stat;
+      if (stat.months) {
+        [games, wins, draws] = [0, 0, 0];
+        for (const [month, tally] of Object.entries(stat.months)) {
+          if (month < firstMonth) continue;
+          games += tally[0];
+          wins += tally[1];
+          draws += tally[2];
+        }
+      } else if (formatYearMonthUtc(new Date(stat.lastPlayedMs)) < firstMonth) {
+        games = 0;
+      }
+      if (games === 0) continue;
+      const losses = games - wins - draws;
+      kept[uci] = { ...stat, games, wins, draws, losses };
+      totals.totalGames += games;
+      totals.wins += wins;
+      totals.draws += draws;
+      totals.losses += losses;
+    }
+    return kept;
+  };
+
+  const rootFen = normalizeFen(STANDARD_START_FEN);
+  const nodes = {} as PersonalBook['nodes'];
+  for (const node of Object.values(book.nodes)) {
+    const next: PersonalNode = { ...node, totalGames: 0, wins: 0, draws: 0, losses: 0, playerMoves: {}, opponentMoves: {} };
+    next.playerMoves = narrow(node.playerMoves, next);
+    next.opponentMoves = narrow(node.opponentMoves, next);
+    if (next.totalGames > 0 || node.fen === rootFen) nodes[node.fen] = next;
+  }
+  return { ...book, nodes, totalGamesIndexed: nodes[rootFen]?.totalGames ?? 0 };
 }
 
 function recordFilters(books: PersonalBook[], filters: GameFilters): void {
@@ -720,15 +768,18 @@ export interface CandidateStockfishAnalysis {
 }
 
 export type FlexibleLichessFetcher =
-  | ((fen: NormalizedFen) => Promise<LichessExplorerResponse> | LichessExplorerResponse)
-  | { enqueue: (params: { fen: string }) => Promise<LichessExplorerResponse> };
+  | ((
+      fen: NormalizedFen,
+      context?: { signal?: AbortSignal },
+    ) => Promise<LichessExplorerResponse> | LichessExplorerResponse)
+  | { enqueue: (params: { fen: string; signal?: AbortSignal }) => Promise<LichessExplorerResponse> };
 
 export type FlexibleStockfishEvaluator =
   | ((
       fenAfterOrBefore: NormalizedFen | string,
       moveUci?: string,
       /** For candidate moves: the position before `moveUci`, so `evalDropCp` can be computed. */
-      context?: { fenBefore?: NormalizedFen },
+      context?: { fenBefore?: NormalizedFen; signal?: AbortSignal },
     ) =>
       | Promise<CandidateStockfishAnalysis | number[]>
       | CandidateStockfishAnalysis
@@ -746,11 +797,13 @@ export type FlexibleStockfishEvaluator =
 async function queryLichessExplorer(
   fetcher: FlexibleLichessFetcher,
   fen: NormalizedFen,
+  signal: AbortSignal | undefined,
 ): Promise<LichessExplorerResponse> {
+  const context = signal ? { signal } : {};
   if (typeof fetcher === 'function') {
-    return await fetcher(fen);
+    return await fetcher(fen, context);
   }
-  return await fetcher.enqueue({ fen });
+  return await fetcher.enqueue({ fen, ...context });
 }
 
 /**
@@ -763,9 +816,12 @@ async function evaluateWithStockfish(
   fenAfterMove: NormalizedFen,
   moveUci?: string,
   fenBefore?: NormalizedFen,
+  signal?: AbortSignal,
 ): Promise<CandidateStockfishAnalysis> {
+  if (signal?.aborted) throw abortReason(signal);
   if (typeof evaluator === 'function') {
-    const res = await evaluator(fenAfterMove, moveUci, fenBefore ? { fenBefore } : undefined);
+    const context = { ...(fenBefore ? { fenBefore } : {}), ...(signal ? { signal } : {}) };
+    const res = await evaluator(fenAfterMove, moveUci, context);
     if (Array.isArray(res)) {
       return { multiPvEvalsCp: res };
     }
@@ -931,7 +987,12 @@ export interface ScanPersonalBookOptions {
   maxTasks?: number;
   /** Ignore positions (and opponent moves) with fewer personal games than this (default 5). */
   minGames?: number;
+  /** Positions to look at, most played first (default 60). This bounds the scan, however few tasks turn up. */
+  maxPositions?: number;
+  /** Aborting stops the running engine search and rejects. */
   signal?: AbortSignal;
+  /** Called after every position, with the tasks found so far (best first). */
+  onProgress?: (progress: { scanned: number; total: number; tasks: RepertoireInsightTask[] }) => void;
   /** Fall back to Stockfish MultiPV 3 + PersonalBook when Explorer returns HTTP 401 (default true). */
   fallbackOnAuthError?: boolean;
   /** Invoked once when HTTP 401 triggers Stockfish + PersonalBook fallback. */
@@ -962,7 +1023,13 @@ export async function scanPersonalBookForVenomTasks(
   const userColor = personalBook.color;
   const maxTasks = options?.maxTasks ?? DEFAULT_MAX_INSIGHT_TASKS;
   const minGames = Math.max(1, options?.minGames ?? MIN_GAMES_FOR_INSIGHT);
+  const maxPositions = Math.max(1, options?.maxPositions ?? DEFAULT_MAX_SCANNED_POSITIONS);
+  const signal = options?.signal;
+  let scanned = 0;
   let authFallbackActive = false;
+  const isDone = () => tasks.length >= maxTasks || scanned >= maxPositions;
+  const ranked = () =>
+    [...tasks].sort((a, b) => b.gamesReached * b.venomScore - a.gamesReached * a.venomScore);
 
   // Map each user node FEN to the opponent move that reached it (if any)
   const incomingOpponentMoveByFen = new Map<
@@ -986,14 +1053,15 @@ export async function scanPersonalBookForVenomTasks(
   const candidateNodes = Object.values(personalBook.nodes)
     .filter((node) => node.totalGames >= minGames)
     .sort((a, b) => b.totalGames - a.totalGames);
+  const total = Math.min(maxPositions, candidateNodes.filter((n) => n.turn === userColor).length);
 
   for (const node of candidateNodes) {
-    if (tasks.length >= maxTasks) break;
-    if (options?.signal?.aborted) throw abortReason(options.signal);
+    if (isDone()) break;
+    if (signal?.aborted) throw abortReason(signal);
     if (node.turn !== userColor) {
       // Check opponent node's frequent opponent replies that might not have a separate node entry
       for (const oppMove of Object.values(node.opponentMoves)) {
-        if (tasks.length >= maxTasks) break;
+        if (isDone()) break;
         if (oppMove.games < minGames) continue;
         const childNode = personalBook.nodes[oppMove.nextFen];
         if (childNode && childNode.totalGames >= minGames) {
@@ -1029,7 +1097,13 @@ export async function scanPersonalBookForVenomTasks(
     );
   }
 
-  async function inspectUserNode(
+  async function inspectUserNode(...args: Parameters<typeof findTask>): Promise<void> {
+    await findTask(...args);
+    scanned += 1;
+    options?.onProgress?.({ scanned, total: Math.max(total, scanned), tasks: ranked() });
+  }
+
+  async function findTask(
     fen: NormalizedFen,
     gamesReached: number,
     userWinRate: number,
@@ -1039,15 +1113,15 @@ export async function scanPersonalBookForVenomTasks(
   ): Promise<void> {
     let explorerRes: LichessExplorerResponse;
     if (authFallbackActive) {
-      explorerRes = await synthesizeFallbackExplorerResponse({ fen, personalBook });
+      explorerRes = await synthesizeFallbackExplorerResponse({ fen, personalBook, signal });
     } else {
       try {
-        explorerRes = await queryLichessExplorer(lichessFetcher, fen);
+        explorerRes = await queryLichessExplorer(lichessFetcher, fen, signal);
       } catch (err) {
         if (isLichessAuthError(err) && options?.fallbackOnAuthError !== false) {
           authFallbackActive = true;
           options?.onAuthFallback?.();
-          explorerRes = await synthesizeFallbackExplorerResponse({ fen, personalBook });
+          explorerRes = await synthesizeFallbackExplorerResponse({ fen, personalBook, signal });
         } else {
           throw err;
         }
@@ -1074,15 +1148,16 @@ export async function scanPersonalBookForVenomTasks(
       wins: number;
       sf: CandidateStockfishAnalysis;
     }> = [];
-    for (const raw of explorerRes.moves) {
-      const gameCount = (raw.white ?? 0) + (raw.draws ?? 0) + (raw.black ?? 0);
-      if (gameCount <= 0 || gameCount < minReqGames) continue;
+    const gamesOf = (m: LichessExplorerMove) => (m.white ?? 0) + (m.draws ?? 0) + (m.black ?? 0);
+    for (const raw of [...explorerRes.moves].sort((a, b) => gamesOf(b) - gamesOf(a))) {
+      const gameCount = gamesOf(raw);
+      if (gameCount <= 0 || gameCount < minReqGames || gathered.length >= MAX_SCANNED_CANDIDATES) break;
 
       const resolved = resolveMoveOnBoard(fen, raw);
       if (!resolved) continue;
 
       const wins = userColor === 'w' ? raw.white : raw.black;
-      const sf = await evaluateWithStockfish(stockfishEvaluator, resolved.nextFen, resolved.uci, fen);
+      const sf = await evaluateWithStockfish(stockfishEvaluator, resolved.nextFen, resolved.uci, fen, signal);
       gathered.push({ raw, resolved, gameCount, wins, sf });
     }
 
@@ -1174,6 +1249,7 @@ export async function scanPersonalBookForVenomTasks(
         habitMove.nextFen,
         habitMove.uci,
         fen,
+        signal,
       );
       habitEvalDropCp = deriveDropCp(sfHabit) ?? 0;
       const habitSharp = computeSharpnessAndCliff(
@@ -1209,6 +1285,7 @@ export async function scanPersonalBookForVenomTasks(
           sharpnessIndex: refutation.sharpnessIndex,
           opponentCliffCp: Math.max(refutation.opponentCliffCp, habitEvalDropCp),
           evalDropCp: refutation.evalDropCp,
+          ...(explorerRes.estimated ? { estimated: true } : {}),
         });
       }
       return;
@@ -1237,6 +1314,7 @@ export async function scanPersonalBookForVenomTasks(
           sharpnessIndex: bestUpgrade.sharpnessIndex,
           opponentCliffCp: bestUpgrade.opponentCliffCp,
           evalDropCp: bestUpgrade.evalDropCp,
+          ...(explorerRes.estimated ? { estimated: true } : {}),
         });
       }
       return;
@@ -1269,6 +1347,7 @@ export async function scanPersonalBookForVenomTasks(
           sharpnessIndex: sharpAlternative.sharpnessIndex,
           opponentCliffCp: sharpAlternative.opponentCliffCp,
           evalDropCp: sharpAlternative.evalDropCp,
+          ...(explorerRes.estimated ? { estimated: true } : {}),
         });
       }
     }
@@ -1281,7 +1360,7 @@ export async function scanPersonalBookForVenomTasks(
     totalPosGames: number,
     evaluated: EvaluatedCandidate[],
   ): Promise<EvaluatedCandidate | undefined> {
-    const position = await evaluateWithStockfish(stockfishEvaluator, fen);
+    const position = await evaluateWithStockfish(stockfishEvaluator, fen, undefined, undefined, signal);
     const best =
       position.bestMoveUci || position.bestMoveSan
         ? resolveMoveOnBoard(fen, {
@@ -1302,7 +1381,7 @@ export async function scanPersonalBookForVenomTasks(
     const games = raw ? raw.white + raw.draws + raw.black : 0;
     const winRate = computeBayesianSmoothedWinRate(raw ? (userColor === 'w' ? raw.white : raw.black) : 0, games);
     const drawRate = games > 0 ? raw!.draws / games : 0;
-    const sf = await evaluateWithStockfish(stockfishEvaluator, best.nextFen, best.uci, fen);
+    const sf = await evaluateWithStockfish(stockfishEvaluator, best.nextFen, best.uci, fen, signal);
     const sharpness = computeSharpnessAndCliff(sf.multiPvEvalsCp, drawRate, best.nextFen);
     const pickRate = games / totalPosGames;
     return {
@@ -1317,7 +1396,5 @@ export async function scanPersonalBookForVenomTasks(
     };
   }
 
-  // Rank tasks by `gamesReached * venomScore` descending
-  tasks.sort((a, b) => b.gamesReached * b.venomScore - a.gamesReached * a.venomScore);
-  return tasks;
+  return ranked();
 }
