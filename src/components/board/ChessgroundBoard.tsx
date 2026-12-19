@@ -119,10 +119,39 @@ export function ChessgroundBoard({
     });
   }, [fen, orientation, dests, movableColor, lastMove, resetToken]);
 
-  // Arrows and circles.
+  // Arrows and circles: guard against zero-width hidden/unmeasured hosts (prevents SVG NaN errors on mobile)
+  const shapesRef = useRef(shapes);
   useEffect(() => {
-    apiRef.current?.setAutoShapes(shapes ?? []);
+    shapesRef.current = shapes;
+    const host = hostRef.current;
+    const api = apiRef.current;
+    if (!host || !api) return;
+    const rect = host.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      api.setAutoShapes(shapes ?? []);
+    } else if (!shapes || shapes.length === 0) {
+      api.setAutoShapes([]);
+    }
   }, [shapes]);
+
+  // Redraw and restore autoShapes once host becomes visible / resizes cleanly
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const { width, height } = entry.contentRect;
+      if (width > 0 && height > 0 && apiRef.current) {
+        apiRef.current.redrawAll();
+        if (shapesRef.current && shapesRef.current.length > 0) {
+          apiRef.current.setAutoShapes(shapesRef.current);
+        }
+      }
+    });
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, []);
 
   return (
     <div

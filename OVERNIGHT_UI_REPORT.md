@@ -53,3 +53,29 @@ Verification Baseline: `npm run typecheck`, `npm run lint`, `npm test` (20 test 
 2. **Phase 2:** Upgrade `ChessgroundBoard`, `DrillArena`, and `src/index.css` for Zero-Hint Drill Mode (default ON, persisted in `localStorage`), subtle red flash + origin-only pulse on 1st wrong attempt, green arrow + study comment + `[%cal]`/`[%csl]` + NAG badges + physical board replay on 2nd wrong attempt, crisp Weak Queue header pill, `< 2.5s Easy` response timer pill, and instant keyboard navigation (`Left`/`Right`/`Up`/`Down`, `Space`, `R`, `H`, `W`, `S`, `F`).
 3. **Phase 3:** Enhance 4-Ply Visual Diff toggleable square-diff overlay + MultiPV quick-preview & rapid-navigation abort/cancel feedback; polish Venom Builder locked tabiya badge, sharpness weight, and candidate cards with smoothed win% + raw game count + decisiveness + MultiPV spread + 1-click "Add to Repertoire"; enhance Lichess Auth Status Bar + 429 cooldown countdown banner + Personal Harvester Date Range / Min Rating / Min Games filters.
 4. **Phase 4:** Run full Playwright E2E + Browser Agent stress test across Desktop (`1440×900`) and Mobile (`390×844`), polish any responsive regressions (scroll-to-top on tab switch, mobile table layout, Progress chart label spacing, modal body scroll lock), and finalize this report.
+
+---
+
+## Phase 1: Lichess Study Import Wizard + Chapter Triage + Conflict Resolver
+
+### Implemented
+- **Shared Contracts (`src/types/contracts.ts`):** Added local contract copy verbatim matching `CONTRACTS.md` Section 3 (`Side`, `BoardAnnotation`, `ParsedMoveNode`, `ParsedStudyChapter`, `ParsedStudy`, `StudyImportOptions`, `RepertoireConflict`, `StudyMergePreview`, `PresetLichessStudy`).
+- **Adapter & Hook (`src/hooks/useStudyImporter.ts`, tagged `// @MERGE_SWAP_TO_CORE`):**
+  - Seeds all 9 curated Lichess presets (`CONTRACTS.md` Section 5).
+  - Single-concurrency study PGN fetcher with 15-minute TTL cache, FastAPI `/api/lichess/study/{id}` proxy attempt + direct Lichess fallback, and 60s HTTP 429 cooldown tracker.
+  - Multi-chapter PGN study parser handling RAVs, NAGs, `[%cal]`/`[%csl]` annotations, orientation, custom FENs, and `likelyModelGame` / `likelyIntroOnly` heuristics.
+  - Anti-bloat depth & frequency pruner, transposition counter, conflict detector, and FSRS-preserving DAG merger with orphan-branch pruning.
+- **4-Step Study Import Wizard (`src/components/studyImport/`):**
+  - `StudySourceStep`: URL/ID input with live ID extraction, raw PGN paste + `.pgn` file dropzone, Target Repertoire selector (merge into existing or Create New with side toggle), and 9 Quick Presets grouped by White (6) and Black (3).
+  - `ChapterTriageStep`: Smart auto-uncheck defaults for `Model Game`, `Intro Only`, and `Custom FEN`, 1-click toolbar (`Select All Theory`, `Uncheck Model Games`, `Invert`), Max Depth slider + Unlimited toggle, Include Custom-FEN toggle, optional Frequency Prune toggle, and live summary pills.
+  - `ConflictResolverStep`: Compact interactive `ChessgroundBoard` mini-board at the exact conflicting FEN with blue (Existing) vs amber (Incoming) arrows, side-by-side commentary & personal/explorer stats, per-conflict `Keep Mine` / `Use Study` / `Keep Both`, bulk actions, and `1`/`2`/`3` + `←`/`→` + `Enter` keyboard shortcuts.
+  - `ImportSummaryStep` & Post-Import Toast in `App.tsx`: Full breakdown metrics + 1-click **Start Drilling New Lines** button.
+- **Audit Fixes Landed:** Dark scrollbar styling in `src/index.css`, mobile header height reduced from `125px` → `78px`, scroll-to-top on view/tab change, and `ChessgroundBoard` zero-width `ResizeObserver` guard eliminating mobile SVG `NaN` `<line>` warnings.
+
+### Verification
+- `npm run typecheck`: PASS (`0` errors)
+- `npm run lint`: PASS (`0` warnings, `0` errors)
+- `npm test`: PASS (`21` files / `218` tests, including new `StudyImportModal.test.tsx`)
+- `npm run build`: PASS (`studyImport` code-split into `17.7 kB` gzip chunk)
+- **Live Browser Agent (`1440×900` & `390×844`):** Verified all 4 steps end-to-end, live triage pruner updates, mini-board conflict arrows, keyboard/click resolution, post-import drill launch + toast, zero horizontal overflow on mobile (`390px`), and zero React warnings.
+
