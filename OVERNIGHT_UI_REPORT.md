@@ -79,3 +79,30 @@ Verification Baseline: `npm run typecheck`, `npm run lint`, `npm test` (20 test 
 - `npm run build`: PASS (`studyImport` code-split into `17.7 kB` gzip chunk)
 - **Live Browser Agent (`1440×900` & `390×844`):** Verified all 4 steps end-to-end, live triage pruner updates, mini-board conflict arrows, keyboard/click resolution, post-import drill launch + toast, zero horizontal overflow on mobile (`390px`), and zero React warnings.
 
+---
+
+## Phase 2: Blitz-Authentic Drill Mode & Study Annotation Rendering
+
+### Implemented
+- **Zero-Hint Drill Mode Default (`ChessgroundBoard.tsx`, `DrillArena.tsx`, `src/index.css`):**
+  - Strips all Chessground legal-move destination dots (`showDests: false`, `data-zero-hint="true"`) and hover guides during active recall drills (`awaiting` & `hint`) by default.
+  - Added compact Drill Settings popover (`data-testid="drill-settings-btn"`) with persisted `Show Legal Move Hints` toggle (`localStorage` key `venomrep:showLegalMoveHints`, default `false`).
+  - Added subtle `Zero-Hint` status indicator and reduced Chessground animation duration to `140ms` for blitz responsiveness.
+- **Second-Chance & `sessionWeakQueue` Visual Feedback:**
+  - Added subtle `380ms` red board border/tint flash (`venom-wrong-flash`) on 1st and 2nd wrong attempts.
+  - 1st wrong attempt: origin-only pulsing square highlight + compact amber badge (`Second Chance — Move this piece`) with zero destination/comment leakage.
+  - 2nd wrong attempt: reveals green solution arrow, imported study comments + NAG badges + `[%cal]`/`[%csl]` arrows/squares, and prompts physical board replay (`Play the correct move on the board to continue`).
+  - Added crisp Weak Queue header pill (`data-testid="weak-queue-pill"`) displaying remaining items and required cold pass count (`1 cold pass left` / `2 consecutive passes left`).
+- **Imported Lichess Annotations & NAGs (`src/components/drill/annotationUtils.ts`):**
+  - Renders color-coded `[%cal]` arrows and `[%csl]` circles (`G`/`R`/`B`/`Y`) + formatted study comments + semantic NAG badges (`!`, `!!`, `?!`, `?`, `±`, `∞`, `⩲`, `↑`, `→`, `⇆`, etc.) in both Sandbox/Explorer mode and Drill Reveal/Review — strictly suppressed before answering.
+  - Bounded commentary card (`max-h-36 overflow-y-auto`) prevents board height overflow and eliminates layout shift (`min-h-[96px]`).
+- **Keyboard & Speed Ergonomics:**
+  - Added subtle response timer badge (`< 2.5s · Easy` threshold feedback) after correct solves.
+  - Expanded keyboard navigation: `Left`/`Right`/`Up`/`Down` stepping + redo in Sandbox, `Right`/`Space` next when resolved, `Space`/`F` flip, `R` reset, `H` hint, `W` why, `S` sandbox, `Esc` close.
+  - Wrapped `ChessgroundBoard` `ResizeObserver` redraw in `requestAnimationFrame` to eliminate Chromium ResizeObserver loop notifications.
+
+### Verification
+- `npm run typecheck`, `npm run lint`, `npm test` (`21` files / `220` tests), `npm run build`: PASS (`0` errors, `0` warnings).
+- **Live Browser Agent (`1440×900` & `390×844`):** Verified Zero-Hint default (`moveDestTotal=0` on `e2`), Drill Settings toggle ON/OFF, cold 1st-try pass + response timer badge, 1st-fail origin-only pulse on `d2` with zero comment leak, 2nd-fail green solution arrow + physical board replay + Weak Queue header pill (`Weak Queue: 1 (2 consecutive passes left)`), Sandbox `[%cal]`/`[%csl]` arrows/circles + NAG `!` badge on `3. c3` and `7. Bxf7+!`, zero SVG `NaN` errors, and zero mobile horizontal overflow.
+
+

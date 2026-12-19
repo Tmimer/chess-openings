@@ -33,6 +33,14 @@ export interface ChessgroundBoardProps {
   shapes?: DrawShape[];
   /** Square overlays: pulsing hint + 4-ply diff statuses. */
   highlights?: SquareHighlight[];
+  /** Show Chessground legal-move destination dots when selecting a piece. Defaults to `true`. */
+  showDests?: boolean;
+  /** Zero-Hint Drill Mode: suppresses legal-move dots, hover guides, and destination highlights. */
+  zeroHint?: boolean;
+  /** Increment to trigger a brief subtle red flash overlay on wrong drill attempts. */
+  flashWrongToken?: number;
+  /** Piece animation duration in ms (defaults to 140ms for snappy blitz response). */
+  animationMs?: number;
   /**
    * Bump to force the board back to `fen` even when `fen` itself did not change
    * (bounce a rejected move back to its origin square).
@@ -61,6 +69,10 @@ export function ChessgroundBoard({
   lastMove,
   shapes,
   highlights,
+  showDests = true,
+  zeroHint = false,
+  flashWrongToken = 0,
+  animationMs = 140,
   resetToken = 0,
   onMove,
   className,
@@ -80,7 +92,7 @@ export function ChessgroundBoard({
     if (!host) return;
     const api = Chessground(host, {
       coordinates: true,
-      animation: { enabled: true, duration: 180 },
+      animation: { enabled: true, duration: 140 },
       draggable: { enabled: true, showGhost: true },
       selectable: { enabled: true }, // tap-to-move
       premovable: { enabled: false },
@@ -88,7 +100,7 @@ export function ChessgroundBoard({
       drawable: { enabled: true, visible: true },
       movable: {
         free: false,
-        showDests: true,
+        showDests: false,
         events: { after: (orig, dest) => onMoveRef.current?.(orig, dest) },
       },
     });
@@ -105,6 +117,7 @@ export function ChessgroundBoard({
     if (!api) return;
     const turn = turnOf(fen);
     const interactive = dests !== undefined;
+    const effectiveShowDests = showDests && !zeroHint;
     api.set({
       fen: toFullFen(fen).split(' ')[0],
       orientation: colorName(orientation),
@@ -112,12 +125,14 @@ export function ChessgroundBoard({
       check: inCheck(fen),
       lastMove: lastMove as Key[] | undefined,
       viewOnly: !interactive,
+      animation: { enabled: true, duration: animationMs },
       movable: {
         color: interactive ? (movableColor === 'both' ? 'both' : colorName(movableColor ?? turn)) : undefined,
         dests: (dests ?? new Map()) as Map<Key, Key[]>,
+        showDests: effectiveShowDests,
       },
     });
-  }, [fen, orientation, dests, movableColor, lastMove, resetToken]);
+  }, [fen, orientation, dests, movableColor, lastMove, showDests, zeroHint, animationMs, resetToken]);
 
   // Arrows and circles: guard against zero-width hidden/unmeasured hosts (prevents SVG NaN errors on mobile)
   const shapesRef = useRef(shapes);
@@ -134,23 +149,32 @@ export function ChessgroundBoard({
     }
   }, [shapes]);
 
-  // Redraw and restore autoShapes once host becomes visible / resizes cleanly
+  // Redraw and restore autoShapes once host becomes visible / resizes cleanly (rAF prevents ResizeObserver loop warnings)
   useEffect(() => {
     const host = hostRef.current;
     if (!host || typeof ResizeObserver === 'undefined') return;
+    let rafId: number | null = null;
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
       const { width, height } = entry.contentRect;
-      if (width > 0 && height > 0 && apiRef.current) {
-        apiRef.current.redrawAll();
-        if (shapesRef.current && shapesRef.current.length > 0) {
-          apiRef.current.setAutoShapes(shapesRef.current);
-        }
+      if (width > 0 && height > 0) {
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          if (!apiRef.current) return;
+          apiRef.current.redrawAll();
+          if (shapesRef.current && shapesRef.current.length > 0) {
+            apiRef.current.setAutoShapes(shapesRef.current);
+          }
+        });
       }
     });
     observer.observe(host);
-    return () => observer.disconnect();
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
   }, []);
 
   return (
@@ -162,6 +186,8 @@ export function ChessgroundBoard({
       style={{ touchAction: 'none' }}
       data-testid="board-wrapper"
       data-interactive={dests !== undefined ? 'true' : 'false'}
+      data-zero-hint={zeroHint ? 'true' : 'false'}
+      data-show-dests={showDests && !zeroHint ? 'true' : 'false'}
     >
       <div ref={hostRef} className="h-full w-full" data-testid="chessground-host" />
       <div className="pointer-events-none absolute inset-0 z-[3]" aria-hidden="true">
@@ -178,6 +204,14 @@ export function ChessgroundBoard({
           );
         })}
       </div>
+      {flashWrongToken > 0 && (
+        <div
+          key={flashWrongToken}
+          data-testid="wrong-move-flash"
+          aria-hidden="true"
+          className="venom-wrong-flash pointer-events-none absolute inset-0 z-[4] rounded-lg"
+        />
+      )}
       {children}
     </div>
   );

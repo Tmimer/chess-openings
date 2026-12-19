@@ -1,6 +1,20 @@
 ﻿import { useEffect, useMemo, useRef, useState } from 'react';
 import { clsx } from 'clsx';
-import { Cpu, FlaskConical, ListPlus, RotateCcw, Undo2, Volume2, VolumeX } from 'lucide-react';
+import {
+  AlertCircle,
+  Cpu,
+  Eye,
+  EyeOff,
+  FlaskConical,
+  ListPlus,
+  RotateCcw,
+  SlidersHorizontal,
+  Timer,
+  Undo2,
+  Volume2,
+  VolumeX,
+  Zap,
+} from 'lucide-react';
 import { normalizeFen } from '../../core/pgnCompiler';
 import { analyzePositionMultiPv, diffMoves } from '../../core/stockfishDiffEngine';
 import type { MultiPvLine } from '../../core/stockfishDiffEngine';
@@ -29,6 +43,12 @@ import { buildAutoShapes, diffToHighlights, hintHighlight } from '../board/shape
 import type { SquareHighlight } from '../board/shapes';
 import { addLineToRepertoire } from '../tree/repertoireEdits';
 import { ActionBar } from './ActionBar';
+import {
+  findSandboxAnnotationEdge,
+  formatNagBadges,
+  readShowLegalMoveHints,
+  writeShowLegalMoveHints,
+} from './annotationUtils';
 import { MoveDiffDrawer } from './MoveDiffDrawer';
 import { isCapture, playSound, readSoundMuted, writeSoundMuted } from './sounds';
 
@@ -74,6 +94,8 @@ interface SandboxState {
   startFen: string;
   /** Moves played from `startFen` (UCI). */
   moves: string[];
+  /** Undone moves for instant ArrowRight redo navigation. */
+  redoMoves: string[];
   /** Full FEN currently shown. */
   fen: string;
   origin: 'drill' | 'tree';
@@ -81,7 +103,7 @@ interface SandboxState {
 
 function sandboxAt(fen: string, origin: SandboxState['origin']): SandboxState {
   const full = toFullFen(fen);
-  return { startFen: full, moves: [], fen: full, origin };
+  return { startFen: full, moves: [], redoMoves: [], fen: full, origin };
 }
 
 /** Replay `moves` from `startFen`, keeping only the legal prefix. */
@@ -127,6 +149,8 @@ interface Session {
   lastMove?: [string, string];
   resolvedUci: string | null;
   lastWrongUci: string | null;
+  lastElapsedMs: number | null;
+  wrongFlashToken: number;
   bounce: number;
   stats: DrillSummary;
 }
@@ -176,6 +200,7 @@ function startNode(base: Session, fen: NormalizedFen | null, queue: NormalizedFe
     lastMove: start?.lastMove,
     resolvedUci: null,
     lastWrongUci: null,
+    lastElapsedMs: null,
   };
 }
 
@@ -235,6 +260,8 @@ export function DrillArena({
         leadInFen: null,
         resolvedUci: null,
         lastWrongUci: null,
+        lastElapsedMs: null,
+        wrongFlashToken: 0,
         bounce: 0,
         stats: EMPTY_STATS,
       },
@@ -261,6 +288,10 @@ export function DrillArena({
   const [sandboxBounce, setSandboxBounce] = useState(0);
   const [addLineNote, setAddLineNote] = useState<{ fen: string; text: string } | null>(null);
   const [muted, setMuted] = useState<boolean>(() => readSoundMuted());
+  const [showLegalMoveHints, setShowLegalMoveHints] = useState<boolean>(() =>
+    readShowLegalMoveHints(),
+  );
+  const [drillSettingsOpen, setDrillSettingsOpen] = useState<boolean>(false);
   const [engineLinesEnabled, setEngineLinesEnabled] = useState(false);
   const [multiPvResult, setMultiPvResult] = useState<{
     fen: NormalizedFen | null;
@@ -339,12 +370,13 @@ export function DrillArena({
 
   const grade = (playedUci: string | null) => {
     if (!node) return;
+    const elapsedMs = Math.max(0, Date.now() - startedAt.current);
     const out = gradeAttempt({
       node,
       repertoireId: repertoire.id,
       attemptNumber: session.attempt,
       playedUci,
-      elapsedMs: Date.now() - startedAt.current,
+      elapsedMs,
       sessionWeakQueue: session.weak,
       now: now(),
     });
@@ -365,6 +397,7 @@ export function DrillArena({
             boardFen: after ?? s.boardFen,
             lastMove: playedUci ? [playedUci.slice(0, 2), playedUci.slice(2, 4)] : undefined,
             resolvedUci: playedUci,
+            lastElapsedMs: elapsedMs,
             stats: {
               ...s.stats,
               reviewed: s.stats.reviewed + 1,
@@ -374,12 +407,20 @@ export function DrillArena({
           };
         }
         case 'second-chance-hint':
-          return { ...common, phase: 'hint', attempt: 2, lastWrongUci: wrongUci, bounce: s.bounce + 1 };
+          return {
+            ...common,
+            phase: 'hint',
+            attempt: 2,
+            lastWrongUci: wrongUci,
+            wrongFlashToken: s.wrongFlashToken + 1,
+            bounce: s.bounce + 1,
+          };
         case 'full-miss':
           return {
             ...common,
             phase: 'forced',
             lastWrongUci: wrongUci,
+            wrongFlashToken: s.wrongFlashToken + 1,
             bounce: s.bounce + 1,
             stats: { ...s.stats, reviewed: s.stats.reviewed + 1, fullMisses: s.stats.fullMisses + 1 },
           };
@@ -411,15 +452,60 @@ export function DrillArena({
     const next = applyUci(sandbox.fen, uci);
     if (next) {
       playSound(isCapture(sandbox.fen, next) ? 'capture' : 'move', muted);
-      setSandbox({ ...sandbox, fen: next, moves: [...sandbox.moves, uci] });
+      setSandbox({ ...sandbox, fen: next, moves: [...sandbox.moves, uci], redoMoves: [] });
     }
     setSandboxBounce((b) => b + 1);
   };
 
   const sandboxUndo = () => {
     if (!sandbox || sandbox.moves.length === 0) return;
+    const undone = sandbox.moves[sandbox.moves.length - 1]!;
     const replayed = replaySandbox(sandbox.startFen, sandbox.moves.slice(0, -1));
-    setSandbox({ ...sandbox, ...replayed });
+    setSandbox({ ...sandbox, ...replayed, redoMoves: [undone, ...sandbox.redoMoves] });
+    setSandboxBounce((b) => b + 1);
+  };
+
+  const sandboxRedoOrMainline = () => {
+    if (!sandbox) return;
+    if (sandbox.redoMoves.length > 0) {
+      const [nextUci, ...restRedo] = sandbox.redoMoves;
+      const nextFen = applyUci(sandbox.fen, nextUci!);
+      if (nextFen) {
+        playSound(isCapture(sandbox.fen, nextFen) ? 'capture' : 'move', muted);
+        setSandbox({
+          ...sandbox,
+          fen: nextFen,
+          moves: [...sandbox.moves, nextUci!],
+          redoMoves: restRedo,
+        });
+        setSandboxBounce((b) => b + 1);
+      }
+      return;
+    }
+    // Step forward along the repertoire mainline if available at this FEN
+    const repNode = repertoire.nodes[normalizeFen(sandbox.fen)];
+    const mainEdge = repNode?.edges[0];
+    if (mainEdge) {
+      commitSandbox(mainEdge.uci);
+    }
+  };
+
+  const sandboxJumpStart = () => {
+    if (!sandbox || sandbox.moves.length === 0) return;
+    setSandbox({
+      ...sandbox,
+      fen: sandbox.startFen,
+      moves: [],
+      redoMoves: [...sandbox.moves, ...sandbox.redoMoves],
+    });
+    setSandboxBounce((b) => b + 1);
+  };
+
+  const sandboxJumpEnd = () => {
+    if (!sandbox || sandbox.redoMoves.length === 0) return;
+    const allMoves = [...sandbox.moves, ...sandbox.redoMoves];
+    const replayed = replaySandbox(sandbox.startFen, allMoves);
+    setSandbox({ ...sandbox, ...replayed, redoMoves: [] });
     setSandboxBounce((b) => b + 1);
   };
 
@@ -606,7 +692,7 @@ export function DrillArena({
     const replayed = replaySandbox(base.startFen, [...base.moves, ...pvUci.slice(0, upToIndex + 1)]);
     setPromo(null);
     setDiffOpen(false);
-    setSandbox({ ...base, ...replayed });
+    setSandbox({ ...base, ...replayed, redoMoves: [] });
     setSandboxBounce((b) => b + 1);
   };
 
@@ -642,6 +728,21 @@ export function DrillArena({
       if ((key === ' ' || key === 'enter') && !onButton && !inSandbox && session.phase === 'resolved') {
         e.preventDefault();
         onNext();
+      } else if (key === ' ' && !onButton) {
+        e.preventDefault();
+        setOrientation((o) => (o === 'w' ? 'b' : 'w'));
+      } else if (key === 'arrowright' && !inSandbox && session.phase === 'resolved') {
+        e.preventDefault();
+        onNext();
+      } else if (key === 'r') {
+        e.preventDefault();
+        if (inSandbox) {
+          handleResetToDrillPosition();
+        } else if (session.currentFen) {
+          setSession((s) =>
+            s.currentFen ? startNode(s, s.currentFen, s.queue, toBoard) : s,
+          );
+        }
       } else if (key === 'h' && !inSandbox && session.phase === 'awaiting') {
         onHint();
       } else if (key === 'f') {
@@ -653,8 +754,18 @@ export function DrillArena({
       } else if ((key === 'arrowleft' || key === 'backspace') && inSandbox && sandbox.moves.length > 0) {
         e.preventDefault();
         sandboxUndo();
+      } else if (key === 'arrowright' && inSandbox) {
+        e.preventDefault();
+        sandboxRedoOrMainline();
+      } else if (key === 'arrowup' && inSandbox) {
+        e.preventDefault();
+        sandboxJumpStart();
+      } else if (key === 'arrowdown' && inSandbox) {
+        e.preventDefault();
+        sandboxJumpEnd();
       } else if (key === 'escape') {
-        if (diffOpen) setDiffOpen(false);
+        if (drillSettingsOpen) setDrillSettingsOpen(false);
+        else if (diffOpen) setDiffOpen(false);
         else if (inSandbox) setSandbox(null);
       }
     };
@@ -668,20 +779,46 @@ export function DrillArena({
   const diff = diffState.result;
   const showingDiff = diffOpen && !inSandbox;
 
+  // Blitz Zero-Hint Drill Mode: strip legal move dots & hover guides during active recall by default
+  const isZeroHintActive =
+    !inSandbox &&
+    !showingDiff &&
+    (session.phase === 'awaiting' || session.phase === 'hint') &&
+    !showLegalMoveHints;
+
+  // Resolve active annotation edge ONLY in Sandbox/Explorer OR Drill Reveal (forced) / Review (resolved) — NEVER before answering
+  const sandboxAnnotationEdge = useMemo(() => {
+    if (!inSandbox || !sandbox) return undefined;
+    let prevFenNorm: NormalizedFen | undefined;
+    let lastUci: string | undefined;
+    if (sandbox.moves.length > 0) {
+      lastUci = sandbox.moves[sandbox.moves.length - 1];
+      const prevReplayed = replaySandbox(sandbox.startFen, sandbox.moves.slice(0, -1));
+      prevFenNorm = normalizeFen(prevReplayed.fen);
+    }
+    return findSandboxAnnotationEdge(repertoire, normalizedDisplayFen, prevFenNorm, lastUci);
+  }, [inSandbox, sandbox, repertoire, normalizedDisplayFen]);
+
+  const drillAnnotationEdge = useMemo(() => {
+    if (inSandbox || !node) return undefined;
+    if (session.phase === 'resolved') return findBookEdge(node, session.resolvedUci);
+    if (session.phase === 'forced') return primaryEdge(node);
+    return undefined;
+  }, [inSandbox, node, session.phase, session.resolvedUci]);
+
+  const activeAnnotationEdge = inSandbox ? sandboxAnnotationEdge : drillAnnotationEdge;
+
   const shapes = useMemo(() => {
     const pvArrows = showEnginePanel ? activeMultiPvLines.map((l) => l.pvUci[0]) : undefined;
     if (inSandbox) {
-      return buildAutoShapes({ enginePvMovesUci: pvArrows });
+      return buildAutoShapes({
+        annotation: sandboxAnnotationEdge?.annotations,
+        enginePvMovesUci: pvArrows,
+      });
     }
     if (!node) return [];
-    const annotationEdge =
-      session.phase === 'resolved'
-        ? findBookEdge(node, session.resolvedUci)
-        : session.phase === 'forced'
-          ? primaryEdge(node)
-          : undefined;
     return buildAutoShapes({
-      annotation: annotationEdge?.annotations,
+      annotation: drillAnnotationEdge?.annotations,
       bookMoveUci:
         showingDiff || session.phase === 'forced' ? (outcome?.reveal?.bookMoveUci ?? primaryEdge(node).uci) : null,
       refutationMoveUci: showingDiff ? diff?.refutationMoveUci : null,
@@ -691,9 +828,10 @@ export function DrillArena({
     showEnginePanel,
     activeMultiPvLines,
     inSandbox,
+    sandboxAnnotationEdge,
+    drillAnnotationEdge,
     node,
     session.phase,
-    session.resolvedUci,
     showingDiff,
     outcome,
     diff,
@@ -706,12 +844,35 @@ export function DrillArena({
   }, [inSandbox, session.phase, showingDiff, outcome, diff]);
 
   const status = describe(session, inSandbox);
-  const bookComment =
-    session.phase === 'forced'
-      ? outcome?.reveal?.comment
-      : session.phase === 'resolved' && node
-        ? findBookEdge(node, session.resolvedUci)?.comment
+  const bookComment = inSandbox
+    ? sandboxAnnotationEdge?.comment
+    : session.phase === 'forced'
+      ? (outcome?.reveal?.comment ?? drillAnnotationEdge?.comment)
+      : session.phase === 'resolved'
+        ? drillAnnotationEdge?.comment
         : undefined;
+  const activeNagBadges = useMemo(
+    () => formatNagBadges(activeAnnotationEdge?.nags),
+    [activeAnnotationEdge],
+  );
+
+  // Crisp weak-queue header summary (remaining cold passes for current or front weak entry)
+  const weakQueueHeaderLabel = useMemo(() => {
+    if (session.weak.length === 0) return null;
+    const focusEntry =
+      (session.currentFen ? session.weak.find((e) => e.nodeFen === session.currentFen) : undefined) ??
+      session.weak[0]!;
+    const card = session.cards[focusEntry.nodeFen] ?? repertoire.nodes[focusEntry.nodeFen]?.card;
+    const remainingPasses = Math.max(
+      1,
+      focusEntry.requiredColdHits - (card?.consecutiveColdHits ?? 0),
+    );
+    const passText =
+      remainingPasses === 1
+        ? '1 cold pass left'
+        : `${remainingPasses} consecutive passes left`;
+    return `Weak Queue: ${session.weak.length} (${passText})`;
+  }, [session.weak, session.currentFen, session.cards, repertoire.nodes]);
 
   /* --------------------------------- render --------------------------------- */
 
@@ -777,8 +938,8 @@ export function DrillArena({
   const position = Math.min(done + (session.phase === 'resolved' ? 0 : 1), Math.max(session.total, 1));
 
   return (
-    <div className="min-h-screen bg-neutral-950 pb-36 text-neutral-100 lg:min-h-0 lg:pb-2">
-      <div className="mx-auto flex max-w-6xl flex-col gap-4 p-3 lg:flex-row lg:items-start lg:gap-5 lg:px-2 lg:py-2">
+    <div className="bg-neutral-950 pb-28 text-neutral-100 lg:pb-2">
+      <div className="mx-auto flex max-w-6xl flex-col gap-3 p-3 lg:flex-row lg:items-start lg:gap-5 lg:px-2 lg:py-2">
         {/* Board pane */}
         <section
           className="w-full lg:w-[min(64vh,430px)] lg:flex-none xl:w-[min(70vh,520px)]"
@@ -791,6 +952,9 @@ export function DrillArena({
             lastMove={showingDiff || inSandbox || leadInShown ? undefined : session.lastMove}
             shapes={shapes}
             highlights={highlights}
+            showDests={!isZeroHintActive}
+            zeroHint={isZeroHintActive}
+            flashWrongToken={inSandbox ? 0 : session.wrongFlashToken}
             resetToken={inSandbox ? sandboxBounce : session.bounce}
             onMove={handleBoardMove}
             className="overflow-hidden rounded-lg shadow-xl"
@@ -820,9 +984,21 @@ export function DrillArena({
 
         {/* Side pane */}
         <section className="flex min-w-0 flex-1 flex-col gap-3" aria-label="Drill status">
-          <header className="flex flex-wrap items-center justify-between gap-2">
-            <h1 className="truncate text-lg font-semibold">{repertoire.name}</h1>
-            <div className="flex items-center gap-2">
+          <header className="relative flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <h1 className="truncate text-lg font-semibold">{repertoire.name}</h1>
+              {weakQueueHeaderLabel && (
+                <span
+                  data-testid="weak-queue-pill"
+                  className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200 ring-1 ring-amber-400/45"
+                >
+                  <AlertCircle className="h-3 w-3 shrink-0 text-amber-300" aria-hidden="true" />
+                  <span>{weakQueueHeaderLabel}</span>
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 data-testid="toggle-engine-lines-btn"
@@ -840,6 +1016,29 @@ export function DrillArena({
               </button>
               <button
                 type="button"
+                data-testid="drill-settings-btn"
+                aria-expanded={drillSettingsOpen}
+                aria-label="Drill Settings"
+                title="Drill Settings (Legal Move Hints)"
+                onClick={() => setDrillSettingsOpen((v) => !v)}
+                className={clsx(
+                  'inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium ring-1 transition',
+                  drillSettingsOpen
+                    ? 'bg-violet-600/25 text-violet-100 ring-violet-400/50'
+                    : showLegalMoveHints
+                      ? 'bg-amber-500/15 text-amber-200 ring-amber-400/35 hover:bg-amber-500/25'
+                      : 'bg-white/5 text-neutral-300 ring-white/10 hover:bg-white/10',
+                )}
+              >
+                {showLegalMoveHints ? (
+                  <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <EyeOff className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
+                )}
+                <SlidersHorizontal className="h-3 w-3 hidden sm:inline" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
                 data-testid="sound-toggle-btn"
                 aria-pressed={!muted}
                 aria-label={muted ? 'Turn sounds on' : 'Mute sounds'}
@@ -853,11 +1052,46 @@ export function DrillArena({
                 {muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
               </button>
               {!sessionComplete && (
-                <span className="text-sm text-neutral-400" data-testid="progress">
+                <span className="font-mono text-xs font-semibold tabular-nums text-neutral-300" data-testid="progress">
                   {position} / {session.total}
                 </span>
               )}
             </div>
+
+            {/* Compact Drill Settings Popover */}
+            {drillSettingsOpen && (
+              <div
+                data-testid="drill-settings-popover"
+                role="region"
+                aria-label="Drill Settings"
+                className="mt-1 w-full rounded-xl bg-neutral-900 p-3 text-xs shadow-xl ring-1 ring-white/15"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <label className="flex flex-1 cursor-pointer items-start justify-between gap-3">
+                    <div>
+                      <div className="font-semibold text-neutral-100">Show Legal Move Hints</div>
+                      <p className="mt-0.5 text-[11px] text-neutral-400">
+                        Default OFF (Zero-Hint Blitz Mode). Strips legal-move dots and hover guides
+                        during active recall drills.
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      data-testid="toggle-legal-move-hints"
+                      aria-label="Show Legal Move Hints"
+                      checked={showLegalMoveHints}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setShowLegalMoveHints(next);
+                        writeShowLegalMoveHints(next);
+                      }}
+                      className="mt-0.5 h-4 w-4 shrink-0 accent-violet-500"
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
           </header>
 
           <div
@@ -865,20 +1099,73 @@ export function DrillArena({
             aria-live="polite"
             data-testid="status-panel"
             className={clsx(
-              'rounded-xl p-4 ring-1',
-              status.tone === 'good' && 'bg-emerald-950/50 ring-emerald-400/30',
-              status.tone === 'warn' && 'bg-amber-950/50 ring-amber-400/30',
-              status.tone === 'bad' && 'bg-red-950/50 ring-red-400/30',
+              'min-h-[96px] rounded-xl p-3.5 ring-1 transition-colors',
+              status.tone === 'good' && 'bg-emerald-950/50 ring-emerald-400/35',
+              status.tone === 'warn' && 'bg-amber-950/50 ring-amber-400/40',
+              status.tone === 'bad' && 'bg-red-950/50 ring-red-400/40',
               status.tone === 'info' && 'bg-white/5 ring-white/10',
             )}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="font-medium" data-testid="status-title">{status.title}</p>
-              {inSandbox && (
-                <span className="rounded-full bg-amber-500/90 px-2.5 py-0.5 text-[11px] font-semibold text-black">
-                  Sandbox — moves are not graded
-                </span>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="font-semibold" data-testid="status-title">{status.title}</p>
+                {!inSandbox && session.phase === 'hint' && (
+                  <span
+                    data-testid="second-chance-badge"
+                    className="rounded-full bg-amber-500/25 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200 ring-1 ring-amber-400/50"
+                  >
+                    Second Chance — Move this piece
+                  </span>
+                )}
+                {!inSandbox && session.phase === 'forced' && (
+                  <span
+                    data-testid="forced-replay-badge"
+                    className="rounded-full bg-red-500/25 px-2.5 py-0.5 text-[11px] font-semibold text-red-200 ring-1 ring-red-400/50"
+                  >
+                    Play the correct move on the board to continue
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {isZeroHintActive && (
+                  <span
+                    data-testid="zero-hint-indicator"
+                    className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-300 ring-1 ring-emerald-400/30"
+                  >
+                    <EyeOff className="h-2.5 w-2.5" aria-hidden="true" />
+                    Zero-Hint
+                  </span>
+                )}
+                {!inSandbox && session.phase === 'resolved' && session.lastElapsedMs !== null && (
+                  <span
+                    data-testid="response-time-badge"
+                    className={clsx(
+                      'inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ring-1',
+                      session.lastElapsedMs < 2500
+                        ? 'bg-emerald-500/20 text-emerald-200 ring-emerald-400/40'
+                        : 'bg-white/10 text-neutral-300 ring-white/15',
+                    )}
+                  >
+                    {session.lastElapsedMs < 2500 ? (
+                      <Zap className="h-3 w-3 text-emerald-300" aria-hidden="true" />
+                    ) : (
+                      <Timer className="h-3 w-3 text-neutral-400" aria-hidden="true" />
+                    )}
+                    <span>{(session.lastElapsedMs / 1000).toFixed(1)}s</span>
+                    {session.lastElapsedMs < 2500 && (
+                      <span className="text-[10px] text-emerald-300">
+                        {outcome?.fsrsRatingApplied === 4 ? '· Easy' : '· <2.5s'}
+                      </span>
+                    )}
+                  </span>
+                )}
+                {inSandbox && (
+                  <span className="rounded-full bg-amber-500/90 px-2.5 py-0.5 text-[11px] font-semibold text-black">
+                    Sandbox — moves are not graded
+                  </span>
+                )}
+              </div>
             </div>
             {status.detail && (
               <p className="mt-1 text-sm text-neutral-300">
@@ -887,10 +1174,41 @@ export function DrillArena({
                   : status.detail}
               </p>
             )}
-            {bookComment && (
-              <p className="mt-2 rounded-lg bg-black/30 p-3 text-sm italic text-neutral-100" data-testid="book-comment">
-                {bookComment}
-              </p>
+            {(bookComment || activeNagBadges.length > 0) && (
+              <div
+                data-testid="book-comment"
+                className="mt-2 max-h-36 space-y-1.5 overflow-y-auto rounded-lg bg-black/35 p-2.5 text-sm text-neutral-100 ring-1 ring-white/10"
+              >
+                {activeNagBadges.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5" data-testid="nag-badges">
+                    {activeAnnotationEdge && (
+                      <span className="font-mono text-xs font-bold text-white">
+                        {activeAnnotationEdge.san}
+                      </span>
+                    )}
+                    {activeNagBadges.map((badge) => (
+                      <span
+                        key={badge.symbol}
+                        title={badge.label}
+                        className={clsx(
+                          'inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[11px] font-bold ring-1',
+                          badge.tone === 'good' &&
+                            'bg-emerald-500/20 text-emerald-200 ring-emerald-400/40',
+                          badge.tone === 'warn' &&
+                            'bg-amber-500/20 text-amber-200 ring-amber-400/40',
+                          badge.tone === 'bad' && 'bg-red-500/20 text-red-200 ring-red-400/40',
+                          badge.tone === 'info' && 'bg-sky-500/20 text-sky-200 ring-sky-400/40',
+                        )}
+                      >
+                        {badge.symbol}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {bookComment && (
+                  <p className="text-xs leading-relaxed text-neutral-200 italic">{bookComment}</p>
+                )}
+              </div>
             )}
             {inSandbox && (
               <div className="mt-3 space-y-2" data-testid="sandbox-line">
@@ -972,10 +1290,10 @@ export function DrillArena({
           />
 
           <p className="hidden text-[11px] text-neutral-500 lg:block" data-testid="shortcut-help">
-            Keys: <kbd className="font-mono">Space</kbd> next · <kbd className="font-mono">H</kbd> hint ·{' '}
+            Keys: <kbd className="font-mono">Space</kbd> next/flip · <kbd className="font-mono">←/→/↑/↓</kbd>{' '}
+            step · <kbd className="font-mono">R</kbd> reset · <kbd className="font-mono">H</kbd> hint ·{' '}
             <kbd className="font-mono">W</kbd> why · <kbd className="font-mono">S</kbd> sandbox ·{' '}
-            <kbd className="font-mono">F</kbd> flip · <kbd className="font-mono">←</kbd> undo (sandbox) ·{' '}
-            <kbd className="font-mono">Esc</kbd> close
+            <kbd className="font-mono">F</kbd> flip · <kbd className="font-mono">Esc</kbd> close
           </p>
 
           {showEnginePanel && (
