@@ -4,6 +4,7 @@
  */
 
 export const LICHESS_TOKEN_STORAGE_KEY = 'venomrep_lichess_token';
+export const LICHESS_TOKEN_CLEARED_KEY = 'venomrep_lichess_token_cleared';
 export const LICHESS_OAUTH_CREATE_URL = 'https://lichess.org/account/oauth/token/create';
 export const LICHESS_TOKEN_CHANGE_EVENT = 'venomrep:lichess-token-change';
 
@@ -83,6 +84,32 @@ export function getLichessToken(
   return getEnvLichessToken();
 }
 
+/** Whether the user explicitly cleared their Lichess token locally (pending sync to server). */
+export function isLichessTokenClearedPending(storage?: Pick<Storage, 'getItem'> | null): boolean {
+  try {
+    const store = storage ?? resolveStorage(null);
+    return store?.getItem(LICHESS_TOKEN_CLEARED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/** Clear the pending token-clear marker once it has been synced to the server. */
+export function clearLichessTokenClearedFlag(
+  storage?: (Pick<Storage, 'setItem'> & Partial<Pick<Storage, 'removeItem'>>) | null,
+): void {
+  try {
+    const store =
+      storage ??
+      (typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : undefined);
+    if (!store) return;
+    if (typeof store.removeItem === 'function') store.removeItem(LICHESS_TOKEN_CLEARED_KEY);
+    else store.setItem(LICHESS_TOKEN_CLEARED_KEY, '');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 /** Persist or clear `venomrep_lichess_token` in localStorage and broadcast change notification. */
 export function setLichessToken(
   token: string | null | undefined,
@@ -96,10 +123,15 @@ export function setLichessToken(
     if (store) {
       if (trimmed.length > 0) {
         store.setItem(LICHESS_TOKEN_STORAGE_KEY, trimmed);
-      } else if (typeof store.removeItem === 'function') {
-        store.removeItem(LICHESS_TOKEN_STORAGE_KEY);
+        if (typeof store.removeItem === 'function') store.removeItem(LICHESS_TOKEN_CLEARED_KEY);
+        else store.setItem(LICHESS_TOKEN_CLEARED_KEY, '');
       } else {
-        store.setItem(LICHESS_TOKEN_STORAGE_KEY, '');
+        if (typeof store.removeItem === 'function') {
+          store.removeItem(LICHESS_TOKEN_STORAGE_KEY);
+        } else {
+          store.setItem(LICHESS_TOKEN_STORAGE_KEY, '');
+        }
+        store.setItem(LICHESS_TOKEN_CLEARED_KEY, '1');
       }
     }
   } catch {

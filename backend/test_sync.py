@@ -586,3 +586,12 @@ def test_lichess_token_sync_and_env_fallback(client, monkeypatch):
 
     after = client.get("/api/sync").json()
     assert after["lichessToken"] == "lip_user_override"
+
+    # Explicit empty string clears the stored token (falls back to env if present, else omitted).
+    monkeypatch.delenv("LICHESS_API_TOKEN", raising=False)
+    cleared = client.post(
+        "/api/sync",
+        json={"repertoires": [], "lichessToken": "", "syncedAt": 6},
+    ).json()
+    assert "lichessToken" not in cleared
+    assert "lichessToken" not in client.get("/api/sync").json()

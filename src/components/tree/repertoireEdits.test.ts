@@ -144,6 +144,38 @@ describe('deleteEdge', () => {
     expect(again.deletedEdges![deletedEdgeKey(afterC5, 'c2c3')]).toBe(next.deletedEdges![deletedEdgeKey(afterC5, 'c2c3')]);
     expect(again.deletedEdges![deletedEdgeKey(afterC5, 'g1f3')]).toBeDefined();
   });
+
+  it('preserves pre-existing disconnected custom-FEN study chapters when deleting a root-reachable branch (P0-1)', () => {
+    const rep = compilePgnToRepertoire('1. e4 c5 2. Nf3 (2. c3 d5) *', 'W', 'w', { now: NOW });
+    const chapterRoot = toNormalizedFen('r1bqkbnr/pp1ppppp/2n5/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3');
+    const chapterChild = toNormalizedFen('r1bqkbnr/pp1ppppp/2n5/1Bp5/4P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3');
+    const withChapter = {
+      ...rep,
+      nodes: {
+        ...rep.nodes,
+        [chapterRoot]: {
+          fen: chapterRoot,
+          turn: 'w' as const,
+          edges: [{ uci: 'f1b5', san: 'Bb5', nextFen: chapterChild, nags: [], annotations: { arrows: [], circles: [] } }],
+        },
+        [chapterChild]: { fen: chapterChild, turn: 'b' as const, edges: [] },
+      },
+    };
+    const afterC5 = rep.nodes[AFTER_E4]!.edges[0]!.nextFen;
+    const { repertoire: next, removedPositions } = deleteEdge(withChapter, afterC5, 'c2c3');
+    expect(removedPositions).toBe(2);
+    // Custom-FEN chapter must remain untouched and NOT tombstoned.
+    expect(next.nodes[chapterRoot]).toBeDefined();
+    expect(next.nodes[chapterChild]).toBeDefined();
+    expect(next.deletedEdges?.[deletedEdgeKey(chapterRoot, 'f1b5')]).toBeUndefined();
+
+    // Deleting an edge inside the custom-FEN chapter prunes only its child, keeping the chapter root and main tree.
+    const { repertoire: afterChapterDel, removedPositions: chapterRemoved } = deleteEdge(next, chapterRoot, 'f1b5');
+    expect(chapterRemoved).toBe(1);
+    expect(afterChapterDel.nodes[chapterRoot]?.edges).toEqual([]);
+    expect(afterChapterDel.nodes[chapterChild]).toBeUndefined();
+    expect(afterChapterDel.nodes[START]).toBeDefined();
+  });
 });
 
 describe('renameRepertoire', () => {

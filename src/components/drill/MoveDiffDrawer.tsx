@@ -29,6 +29,14 @@ function formatPawnGap(cp: number): string {
   return cp > DECISIVE_GAP_CP ? 'more than 10' : (cp / 100).toFixed(2);
 }
 
+function formatDiffEval(cp: number, mate?: number): string {
+  if (mate !== undefined) {
+    if (mate === 0) return '#';
+    return `${mate > 0 ? '+' : '-'}M${Math.abs(mate)}`;
+  }
+  return formatCp(cp);
+}
+
 const LEGEND: SquareHighlightKind[] = ['gained-control', 'lost-control', 'opponent-outpost', 'material-lost'];
 
 /**
@@ -49,7 +57,12 @@ export function MoveDiffDrawer({
 }: MoveDiffDrawerProps) {
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.key !== 'Escape') return;
+      if (typeof document !== 'undefined' && document.querySelector('[aria-modal="true"]')) return;
+      e.preventDefault();
+      onClose();
+    };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
@@ -113,14 +126,14 @@ export function MoveDiffDrawer({
                 <div className="text-xs uppercase tracking-wide text-red-300">Your move</div>
                 <div className="text-lg font-semibold">{view.userSan}</div>
                 <div className="font-mono text-red-200" data-testid="user-eval">
-                  {formatCp(diff.userEvalCp)}
+                  {formatDiffEval(diff.userEvalCp, diff.userMate)}
                 </div>
               </div>
               <div className="rounded-lg bg-emerald-950/50 p-3 ring-1 ring-emerald-400/30">
                 <div className="text-xs uppercase tracking-wide text-emerald-300">Book move</div>
                 <div className="text-lg font-semibold">{view.bookSan}</div>
                 <div className="font-mono text-emerald-200" data-testid="book-eval">
-                  {formatCp(diff.bookEvalCp)}
+                  {formatDiffEval(diff.bookEvalCp, diff.bookMate)}
                 </div>
               </div>
             </section>

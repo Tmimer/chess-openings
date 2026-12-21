@@ -3,7 +3,7 @@
  * fetching, parsing, pruning and merging.
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { sharedLichessGate } from '../core/lichessGate';
 import {
   commitStudyMerge,
@@ -13,7 +13,7 @@ import {
   parseStudyPgn as parseCoreStudyPgn,
   previewStudyMerge,
 } from '../core/studyImport';
-import type { Color, PersonalBook, Repertoire, RepertoireNode } from '../core/types';
+import type { Color, NormalizedFen, PersonalBook, Repertoire, RepertoireNode } from '../core/types';
 import type {
   ParsedStudy,
   RepertoireConflict,
@@ -22,7 +22,13 @@ import type {
   StudyMergePreview,
 } from '../types/contracts';
 
-export { conflictKey, extractStudyId, PRESET_LICHESS_STUDIES, studyOrientation } from '../core/studyImport';
+export {
+  conflictKey,
+  extractStudyId,
+  PRESET_LICHESS_STUDIES,
+  studyOrientation,
+  suggestImportOptions,
+} from '../core/studyImport';
 
 /* -------------------------------------------------------------------------- */
 /* Helpers & Conversions                                                      */
@@ -97,6 +103,8 @@ export interface StudyImportApplyResult {
   prunedBranchesCount: number;
   conflictsResolvedCount: number;
   preservedFsrsCardsCount: number;
+  droppedReviewedCardsCount: number;
+  disconnectedStartFens: NormalizedFen[];
 }
 
 export function applyStudyMerge(
@@ -109,7 +117,13 @@ export function applyStudyMerge(
   now: Date = new Date(),
 ): StudyImportApplyResult {
   const target = targetRepertoire ?? emptyTarget(options, newRepertoireName.trim() || `Study ${study.studyId}`);
-  const { repertoire, summary, newTrainableNodes } = commitStudyMerge(target, study, options, resolvedConflicts, {
+  const {
+    repertoire,
+    summary,
+    newTrainableNodes,
+    droppedReviewedCardsCount,
+    disconnectedStartFens,
+  } = commitStudyMerge(target, study, options, resolvedConflicts, {
     personalBook,
     now,
   });
@@ -120,6 +134,8 @@ export function applyStudyMerge(
     newlyAddedTrainableNodes: newTrainableNodes,
     newCardsQueuedCount: newTrainableNodes.length,
     conflictsResolvedCount: conflicts.length,
+    droppedReviewedCardsCount,
+    disconnectedStartFens,
   };
 }
 
@@ -139,18 +155,30 @@ export function useStudyImporter(opts: UseStudyImporterOptions = {}) {
   const [cooldownSec, setCooldownSec] = useState<number>(() =>
     Math.ceil(getLichessCooldownRemainingMs() / 1000),
   );
+  const fetchAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      fetchAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     const syncCooldown = () => {
       setCooldownSec(Math.ceil(getLichessCooldownRemainingMs() / 1000));
     };
-    const interval = setInterval(syncCooldown, 1000);
     globalThis.addEventListener?.(LICHESS_RATE_LIMIT_EVENT, syncCooldown);
+    if (cooldownSec <= 0) {
+      return () => {
+        globalThis.removeEventListener?.(LICHESS_RATE_LIMIT_EVENT, syncCooldown);
+      };
+    }
+    const interval = setInterval(syncCooldown, 1000);
     return () => {
       clearInterval(interval);
       globalThis.removeEventListener?.(LICHESS_RATE_LIMIT_EVENT, syncCooldown);
     };
-  }, []);
+  }, [cooldownSec]);
 
   const loadFromStudyUrlOrId = useCallback(
     async (input: string): Promise<ParsedStudy | null> => {
@@ -159,10 +187,18 @@ export function useStudyImporter(opts: UseStudyImporterOptions = {}) {
         setError('Enter a valid Lichess Study URL (https://lichess.org/study/XXXXXXXX) or 8-character Study ID.');
         return null;
       }
+      fetchAbortRef.current?.abort();
+      const controller = new AbortController();
+      fetchAbortRef.current = controller;
       setLoading(true);
       setError(null);
       try {
-        const res = await fetchStudyPgn(id, { apiBaseUrl: opts.apiBaseUrl, fetchFn: opts.fetchFn });
+        const res = await fetchStudyPgn(id, {
+          apiBaseUrl: opts.apiBaseUrl,
+          fetchFn: opts.fetchFn,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return null;
         const parsed = parseStudyPgn(res.pgn, id, `https://lichess.org/study/${id}`);
         if (parsed.chapters.length === 0) {
           throw new Error('No chapters found in the fetched Lichess study PGN.');
@@ -170,11 +206,16 @@ export function useStudyImporter(opts: UseStudyImporterOptions = {}) {
         setParsedStudy(parsed);
         return parsed;
       } catch (err) {
+        if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          return null;
+        }
         setCooldownSec(Math.ceil(getLichessCooldownRemainingMs() / 1000));
         setError(err instanceof Error ? err.message : 'Failed to load Lichess study.');
         return null;
       } finally {
-        setLoading(false);
+        if (fetchAbortRef.current === controller) {
+          setLoading(false);
+        }
       }
     },
     [opts.apiBaseUrl, opts.fetchFn],

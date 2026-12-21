@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { ReactNode, SetStateAction } from 'react';
 import { clsx } from 'clsx';
 import {
@@ -155,6 +155,10 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
     repertoires: storedRepertoires,
     changedAtMs: 0,
   });
+  const repertoiresRef = useRef<Repertoire[]>(repertoires);
+  useEffect(() => {
+    repertoiresRef.current = repertoires;
+  }, [repertoires]);
   const [tickMs, setTickMs] = useState<number>(() => Date.now());
   const [activeRepertoireId, setActiveRepertoireId] = useState<string>(
     () => (storedRepertoires.find((r) => r.id === DEFAULT_REPERTOIRE_ID) ?? storedRepertoires[0]!).id,
@@ -198,15 +202,21 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
     const syncAuth = () => setHasLichessToken(Boolean(getLichessToken()));
     const syncCooldown = () =>
       setRateLimitCooldownSec(Math.ceil(getLichessCooldownRemainingMs() / 1000));
-    const timer = setInterval(syncCooldown, 1000);
     globalThis.addEventListener?.(LICHESS_TOKEN_CHANGE_EVENT, syncAuth);
     globalThis.addEventListener?.(LICHESS_RATE_LIMIT_EVENT, syncCooldown);
+    if (rateLimitCooldownSec <= 0) {
+      return () => {
+        globalThis.removeEventListener?.(LICHESS_TOKEN_CHANGE_EVENT, syncAuth);
+        globalThis.removeEventListener?.(LICHESS_RATE_LIMIT_EVENT, syncCooldown);
+      };
+    }
+    const timer = setInterval(syncCooldown, 1000);
     return () => {
       clearInterval(timer);
       globalThis.removeEventListener?.(LICHESS_TOKEN_CHANGE_EVENT, syncAuth);
       globalThis.removeEventListener?.(LICHESS_RATE_LIMIT_EVENT, syncCooldown);
     };
-  }, []);
+  }, [rateLimitCooldownSec]);
 
   // Sync & backup states
   const [apiBaseUrl, setApiBaseUrl] = useState<string>(() => readStoredApiBaseUrl());
@@ -215,6 +225,7 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => getLastSyncedAt());
   const [backupJsonText, setBackupJsonText] = useState<string>('');
   const [backupStatus, setBackupStatus] = useState<string | null>(null);
+  const [confirmResetSeeds, setConfirmResetSeeds] = useState<boolean>(false);
 
   const [personalBooks, setPersonalBooks] = useState<PersonalBook[]>([]);
 
@@ -348,26 +359,42 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
 
   const handleCardUpdate = useCallback(
     (card: FSRSCardState) => {
+      const targetRepId = card.repertoireId || activeRepertoireId;
+      const currentRep = repertoiresRef.current.find((r) => r.id === targetRepId);
+      const existingNode = currentRep?.nodes[card.nodeFen];
+      if (!currentRep || !existingNode) return;
+      const normalizedCard: FSRSCardState = { ...card, repertoireId: targetRepId };
+      const updatedRep: Repertoire = {
+        ...currentRep,
+        updatedAt: Math.max(normalizedCard.lastReviewMs, currentRep.updatedAt),
+        nodes: {
+          ...currentRep.nodes,
+          [normalizedCard.nodeFen]: {
+            ...existingNode,
+            card: normalizedCard,
+          },
+        },
+      };
+      repertoiresRef.current = repertoiresRef.current.map((r) => (r.id === targetRepId ? updatedRep : r));
       setRepertoires((prev) =>
         prev.map((rep) => {
-          if (rep.id !== card.repertoireId && rep.id !== activeRepertoireId) return rep;
-          const existingNode = rep.nodes[card.nodeFen];
-          if (!existingNode) return rep;
-          const updatedRep: Repertoire = {
+          if (rep.id !== targetRepId) return rep;
+          const node = rep.nodes[normalizedCard.nodeFen];
+          if (!node) return rep;
+          return {
             ...rep,
-            updatedAt: Math.max(card.lastReviewMs, rep.updatedAt),
+            updatedAt: Math.max(normalizedCard.lastReviewMs, rep.updatedAt),
             nodes: {
               ...rep.nodes,
-              [card.nodeFen]: {
-                ...existingNode,
-                card,
+              [normalizedCard.nodeFen]: {
+                ...node,
+                card: normalizedCard,
               },
             },
           };
-          void saveRepertoire(updatedRep, db);
-          return updatedRep;
         }),
       );
+      void saveRepertoire(updatedRep, db);
     },
     [activeRepertoireId],
   );
@@ -508,6 +535,7 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
   }, []);
 
   const handleResetSeedRepertoires = useCallback(async () => {
+    setConfirmResetSeeds(false);
     try {
       const updated = await resetSeedRepertoires(db);
       setRepertoires(updated);
@@ -935,7 +963,13 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
 
       {/* Server Config & JSON Backup Drawer / Panel */}
       {(settingsOpen || mobileTab === 'sync') && (
-        <BackupPanel onClose={() => setSettingsOpen(false)}>
+        <BackupPanel
+          onClose={() => {
+            setSettingsOpen(false);
+            setConfirmResetSeeds(false);
+            if (mobileTab === 'sync') setMobileTab('drill');
+          }}
+        >
           <div className="flex items-center justify-between pb-3">
             <div className="flex items-center gap-2">
               <Database className="h-4 w-4 text-sky-400" />
@@ -946,16 +980,18 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
                 </span>
               )}
             </div>
-            {settingsOpen && (
-              <button
-                type="button"
-                aria-label="Close Backup Panel"
-                onClick={() => setSettingsOpen(false)}
-                className="rounded-lg p-1 text-neutral-400 hover:bg-white/10 hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            )}
+            <button
+              type="button"
+              aria-label="Close Backup Panel"
+              onClick={() => {
+                setSettingsOpen(false);
+                setConfirmResetSeeds(false);
+                if (mobileTab === 'sync') setMobileTab('drill');
+              }}
+              className="rounded-lg p-1 text-neutral-400 hover:bg-white/10 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
@@ -995,15 +1031,40 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-medium text-neutral-300">JSON Backup Export / Restore</span>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    data-testid="reset-seed-repertoires-btn"
-                    onClick={() => void handleResetSeedRepertoires()}
-                    className="inline-flex items-center gap-1 rounded-md bg-amber-600/25 px-2.5 py-1 text-xs font-medium text-amber-100 ring-1 ring-amber-400/40 hover:bg-amber-600/35"
-                  >
-                    <RotateCcw className="h-3 w-3" />
-                    Reset Seed Repertoires
-                  </button>
+                  {confirmResetSeeds ? (
+                    <span
+                      data-testid="reset-seed-confirm-bar"
+                      className="inline-flex flex-wrap items-center gap-1.5 rounded-md bg-red-950/70 px-2 py-1 text-xs text-red-100 ring-1 ring-red-400/50"
+                    >
+                      <span>Wipe starter edits &amp; FSRS history?</span>
+                      <button
+                        type="button"
+                        data-testid="confirm-reset-seed-repertoires-btn"
+                        onClick={() => void handleResetSeedRepertoires()}
+                        className="rounded bg-red-600 px-2 py-0.5 text-xs font-semibold text-white hover:bg-red-500"
+                      >
+                        Confirm Reset
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="cancel-reset-seed-repertoires-btn"
+                        onClick={() => setConfirmResetSeeds(false)}
+                        className="rounded bg-white/10 px-2 py-0.5 text-xs text-neutral-200 hover:bg-white/20"
+                      >
+                        Cancel
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="reset-seed-repertoires-btn"
+                      onClick={() => setConfirmResetSeeds(true)}
+                      className="inline-flex items-center gap-1 rounded-md bg-amber-600/25 px-2.5 py-1 text-xs font-medium text-amber-100 ring-1 ring-amber-400/40 hover:bg-amber-600/35"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Reset Seed Repertoires
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void handleExportBackup()}

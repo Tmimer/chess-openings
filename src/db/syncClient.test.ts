@@ -584,6 +584,39 @@ describe('Dexie persistence, seed loading, backup, and syncClient', () => {
         savedRoot.edges.find((e) => e.uci === 'd2d4')!.addedAt,
       );
     });
+
+    it('bumps addedAt past deletedEdges tombstone when restoring a backup or re-adding in the same ms (P0-2)', async () => {
+      const rep = compilePgnToRepertoire('1. e4 (1. d4) *', 'RestoreTest', 'w', { id: 'restore-tomb' });
+      const root = rep.nodes[rep.rootFen]!;
+      const d4Edge = root.edges.find((e) => e.uci === 'd2d4')!;
+      const oldBackupRep: Repertoire = {
+        ...rep,
+        nodes: {
+          ...rep.nodes,
+          [rep.rootFen]: {
+            ...root,
+            edges: root.edges.map((e) => (e.uci === 'd2d4' ? { ...e, addedAt: 1_000 } : e)),
+          },
+        },
+      };
+      // Current stored copy deleted d2d4 at a future/same-ms timestamp.
+      const deletedAt = Date.now() + 5_000;
+      const afterDelete: Repertoire = {
+        ...rep,
+        nodes: {
+          ...rep.nodes,
+          [rep.rootFen]: { ...root, edges: root.edges.filter((e) => e.uci !== 'd2d4') },
+        },
+        deletedEdges: { [`${rep.rootFen}|${d4Edge.uci}`]: deletedAt },
+        updatedAt: deletedAt,
+      };
+      await saveRepertoire(afterDelete);
+
+      // Restoring the older backup (where d2d4 had addedAt = 1000 <= deletedAt) must bump addedAt > deletedAt.
+      const [restored] = await importBackupJson(JSON.stringify({ repertoires: [oldBackupRep] }));
+      const restoredD4 = restored!.nodes[rep.rootFen]!.edges.find((e) => e.uci === 'd2d4')!;
+      expect(restoredD4.addedAt).toBeGreaterThan(deletedAt);
+    });
   });
 
   it('syncs lichessToken bidirectionally between localStorage and backend', async () => {

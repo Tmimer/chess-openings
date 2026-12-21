@@ -259,8 +259,17 @@ export function ConflictResolverStep({
                   </span>
                 )}
                 {existingNode?.card && (
-                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-200">
-                    FSRS {existingNode.card.stability.toFixed(1)}d preserved
+                  <span
+                    className={clsx(
+                      'rounded px-1.5 py-0.5 text-[10px]',
+                      current.resolution === 'use_incoming'
+                        ? 'bg-amber-500/20 text-amber-200'
+                        : 'bg-emerald-500/15 text-emerald-200',
+                    )}
+                  >
+                    {current.resolution === 'use_incoming'
+                      ? `FSRS ${existingNode.card.stability.toFixed(1)}d here · replaced branch cards will be dropped`
+                      : `FSRS ${existingNode.card.stability.toFixed(1)}d preserved`}
                   </span>
                 )}
               </div>

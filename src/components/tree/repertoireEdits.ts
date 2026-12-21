@@ -144,10 +144,16 @@ export function promoteEdge(repertoire: Repertoire, parentFen: NormalizedFen, uc
   };
 }
 
-/** Positions reachable from the root. */
-export function reachableFens(repertoire: Repertoire): Set<NormalizedFen> {
-  const seen = new Set<NormalizedFen>([repertoire.rootFen]);
-  const queue: NormalizedFen[] = [repertoire.rootFen];
+/** Positions reachable from any of the given starting FENs. */
+function reachableFrom(repertoire: Repertoire, starts: Iterable<NormalizedFen>): Set<NormalizedFen> {
+  const seen = new Set<NormalizedFen>();
+  const queue: NormalizedFen[] = [];
+  for (const s of starts) {
+    if (!seen.has(s)) {
+      seen.add(s);
+      queue.push(s);
+    }
+  }
   while (queue.length > 0) {
     const fen = queue.shift()!;
     for (const edge of repertoire.nodes[fen]?.edges ?? []) {
@@ -160,6 +166,11 @@ export function reachableFens(repertoire: Repertoire): Set<NormalizedFen> {
   return seen;
 }
 
+/** Positions reachable from the root. */
+export function reachableFens(repertoire: Repertoire): Set<NormalizedFen> {
+  return reachableFrom(repertoire, [repertoire.rootFen]);
+}
+
 export interface DeleteEdgeResult {
   repertoire: Repertoire;
   /** Positions removed because nothing else in the repertoire leads to them any more. */
@@ -167,13 +178,16 @@ export interface DeleteEdgeResult {
 }
 
 /**
- * Delete the move `uci` from `parentFen`, then remove every position that is no longer reachable from the
- * root. Positions still reached by a transposition are kept.
+ * Delete the move `uci` from `parentFen`, then remove every position that became unreachable as a result
+ * of deleting this edge. Positions still reached by a transposition — as well as pre-existing disconnected
+ * custom-FEN study chapters — are preserved.
  */
 export function deleteEdge(repertoire: Repertoire, parentFen: NormalizedFen, uci: string): DeleteEdgeResult {
   const parent = repertoire.nodes[parentFen];
-  if (!parent || !parent.edges.some((e) => e.uci === uci)) return { repertoire, removedPositions: 0 };
+  const targetEdge = parent?.edges.find((e) => e.uci === uci);
+  if (!parent || !targetEdge) return { repertoire, removedPositions: 0 };
 
+  const wasReachable = reachableFens(repertoire);
   const nodes = cloneNodes(repertoire);
   const edges = parent.edges.filter((e) => e.uci !== uci);
   const nextParent: RepertoireNode = { ...parent, edges };
@@ -185,14 +199,33 @@ export function deleteEdge(repertoire: Repertoire, parentFen: NormalizedFen, uci
   // Remember every move that goes away, so syncing with another device doesn't bring it back.
   const deletedEdges = { ...repertoire.deletedEdges, [deletedEdgeKey(parentFen, uci)]: deletedAt };
   const draft: Repertoire = { ...repertoire, nodes };
-  const keep = reachableFens(draft);
-  let removedPositions = 0;
-  for (const fen of Object.keys(nodes) as NormalizedFen[]) {
-    if (!keep.has(fen)) {
-      for (const e of nodes[fen]!.edges) deletedEdges[deletedEdgeKey(fen, e.uci)] = deletedAt;
-      delete nodes[fen];
-      removedPositions += 1;
+
+  let lost: Set<NormalizedFen>;
+  if (wasReachable.has(parentFen)) {
+    const stillReachable = reachableFens(draft);
+    lost = new Set<NormalizedFen>();
+    for (const fen of wasReachable) {
+      if (!stillReachable.has(fen) && nodes[fen]) lost.add(fen);
     }
+  } else {
+    // Editing inside a disconnected custom-FEN chapter: only prune descendants of the removed edge
+    // that are not reachable from any outside anchor (including rootFen and parentFen).
+    const sub = reachableFrom(repertoire, [targetEdge.nextFen]);
+    const anchors = (Object.keys(nodes) as NormalizedFen[]).filter(
+      (f) => !sub.has(f) || f === parentFen || f === repertoire.rootFen,
+    );
+    const stillKept = reachableFrom(draft, anchors);
+    lost = new Set<NormalizedFen>();
+    for (const fen of sub) {
+      if (!stillKept.has(fen) && nodes[fen]) lost.add(fen);
+    }
+  }
+
+  let removedPositions = 0;
+  for (const fen of lost) {
+    for (const e of nodes[fen]!.edges) deletedEdges[deletedEdgeKey(fen, e.uci)] = deletedAt;
+    delete nodes[fen];
+    removedPositions += 1;
   }
   return { repertoire: { ...draft, deletedEdges, updatedAt: deletedAt }, removedPositions };
 }

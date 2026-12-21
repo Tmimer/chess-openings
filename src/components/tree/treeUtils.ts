@@ -265,18 +265,23 @@ export function mergeImportedIntoRepertoire(current: Repertoire, imported: Reper
   for (const [k, incNode] of Object.entries(imported.nodes)) {
     const fen = k as NormalizedFen;
     const existing = nextNodes[fen];
+    const copiedCard =
+      incNode.card && incNode.turn === current.color
+        ? { ...incNode.card, repertoireId: current.id }
+        : undefined;
     if (!existing) {
+      const copiedEdges = incNode.edges.map((e) => ({
+        ...e,
+        nags: [...e.nags],
+        annotations: {
+          arrows: [...e.annotations.arrows],
+          circles: [...e.annotations.circles],
+        },
+      }));
       nextNodes[fen] = {
         ...incNode,
-        edges: incNode.edges.map((e) => ({
-          ...e,
-          nags: [...e.nags],
-          annotations: {
-            arrows: [...e.annotations.arrows],
-            circles: [...e.annotations.circles],
-          },
-        })),
-        card: incNode.card ? { ...incNode.card } : undefined,
+        edges: copiedEdges,
+        card: copiedEdges.length > 0 ? copiedCard : undefined,
       };
       continue;
     }
@@ -293,8 +298,8 @@ export function mergeImportedIntoRepertoire(current: Repertoire, imported: Reper
         });
       }
     }
-    if (!existing.card && incNode.card) {
-      existing.card = { ...incNode.card };
+    if (!existing.card && copiedCard && existing.edges.length > 0) {
+      existing.card = copiedCard;
     }
   }
 

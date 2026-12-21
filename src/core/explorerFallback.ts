@@ -9,9 +9,9 @@ import { Chess } from 'chess.js';
 import type { Square } from 'chess.js';
 import type { LichessExplorerMove, LichessExplorerResponse } from './lichessAutoBuilder';
 import { normalizeFen } from './pgnCompiler';
+import { getAnalysisStockfishBridge } from './engineEvaluator';
 import {
   analyzePositionMultiPv,
-  getDefaultStockfishBridge,
   type MultiPvLine,
   type StockfishUciBridge,
 } from './stockfishDiffEngine';
@@ -81,7 +81,7 @@ export async function synthesizeFallbackExplorerResponse(
       pvLines = await opts.evaluateMultiPv(fullFen);
     } else {
       pvLines = await analyzePositionMultiPv(fullFen, opts.depth ?? 10, 3, {
-        bridge: opts.stockfishBridge ?? getDefaultStockfishBridge(),
+        bridge: opts.stockfishBridge ?? getAnalysisStockfishBridge(),
         signal: opts.signal,
       });
     }

@@ -41,6 +41,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -458,24 +459,31 @@ def db_path() -> str:
     return os.environ.get("VENOMREP_DB", str(Path(__file__).parent / "venomrep.db"))
 
 
+_DB_INIT_LOCK = threading.Lock()
+
+
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path(), timeout=30)
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS repertoires ("
-        "id TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at REAL NOT NULL)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS personal_books ("
-        "id TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at REAL NOT NULL)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS app_settings ("
-        "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS deleted_repertoires ("
-        "id TEXT PRIMARY KEY, deleted_at REAL NOT NULL)"
-    )
+    path = db_path()
+    conn = sqlite3.connect(path, timeout=30)
+    conn.execute("PRAGMA busy_timeout=30000")
+    with _DB_INIT_LOCK:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS repertoires ("
+            "id TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at REAL NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS personal_books ("
+            "id TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at REAL NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS app_settings ("
+            "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS deleted_repertoires ("
+            "id TEXT PRIMARY KEY, deleted_at REAL NOT NULL)"
+        )
     return conn
 
 
@@ -531,12 +539,14 @@ def merge_into_db(incoming: JSON) -> JSON:
             if stored_deleted:
                 stored["deletedRepertoires"] = stored_deleted
             merged = merge_payloads(stored, incoming)
-            incoming_token = (
-                incoming.get("lichessToken").strip()
-                if isinstance(incoming.get("lichessToken"), str)
-                else ""
+            has_token_field = "lichessToken" in incoming and isinstance(incoming.get("lichessToken"), str)
+            incoming_token = incoming["lichessToken"].strip() if has_token_field else ""
+            token_cleared = has_token_field and incoming_token == ""
+            effective_token = (
+                (get_env_lichess_token() or "")
+                if token_cleared
+                else (incoming_token or stored_token or (get_env_lichess_token() or ""))
             )
-            effective_token = incoming_token or stored_token or get_env_lichess_token()
             conn.execute("DELETE FROM repertoires")
             conn.executemany(
                 "INSERT INTO repertoires (id, body, updated_at) VALUES (?, ?, ?)",
@@ -555,7 +565,9 @@ def merge_into_db(incoming: JSON) -> JSON:
                 "INSERT INTO deleted_repertoires (id, deleted_at) VALUES (?, ?)",
                 list(merged.get("deletedRepertoires", {}).items()),
             )
-            if incoming_token:
+            if token_cleared:
+                conn.execute("DELETE FROM app_settings WHERE key = 'lichess_token'")
+            elif incoming_token:
                 conn.execute(
                     "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('lichess_token', ?)",
                     (incoming_token,),
@@ -566,6 +578,8 @@ def merge_into_db(incoming: JSON) -> JSON:
             raise
     if effective_token:
         merged["lichessToken"] = effective_token
+    else:
+        merged.pop("lichessToken", None)
     return merged
 
 

@@ -1,7 +1,12 @@
 /**
  * Client-side sync (`POST /api/sync`) and offline JSON backup/restore.
  */
-import { getLichessToken, setLichessToken } from '../core/lichessToken';
+import {
+  clearLichessTokenClearedFlag,
+  getLichessToken,
+  isLichessTokenClearedPending,
+  setLichessToken,
+} from '../core/lichessToken';
 import type {
   Color,
   PersonalBook,
@@ -114,10 +119,11 @@ export async function syncWithServer(
     getDeletedRepertoires(database),
   ]);
   const localToken = getLichessToken(undefined, storage);
+  const tokenCleared = !localToken && isLichessTokenClearedPending(storage);
   const outgoing: SyncPayload = {
     repertoires: localRepertoires,
     ...(localPersonalBooks.length > 0 ? { personalBooks: localPersonalBooks } : {}),
-    ...(localToken ? { lichessToken: localToken } : {}),
+    ...(localToken ? { lichessToken: localToken } : tokenCleared ? { lichessToken: '' } : {}),
     ...(Object.keys(localDeleted).length > 0 ? { deletedRepertoires: localDeleted } : {}),
     syncedAt: getLastSyncedAt(storage) ?? 0,
   };
@@ -209,6 +215,9 @@ export async function syncWithServer(
     storage.setItem(LAST_SYNCED_AT_KEY, String(merged.syncedAt));
   }
 
+  if (tokenCleared) {
+    clearLichessTokenClearedFlag(storage);
+  }
   const syncedToken =
     typeof merged.lichessToken === 'string' && merged.lichessToken.trim().length > 0
       ? merged.lichessToken.trim()
@@ -245,9 +254,17 @@ function changesDuringSync<T extends { id: string }>(sent: T[], stored: T[]) {
   };
   return {
     touched,
-    /** The server's rows, except that rows touched meanwhile keep their stored version (or stay deleted). */
-    resolve: (fromServer: T[]): T[] =>
-      fromServer.flatMap((row) => (touched(row.id) ? (now.get(row.id) ?? []) : [row])),
+    /** The server's rows, keeping local edits, deletions, and newly created rows made while sync ran. */
+    resolve: (fromServer: T[]): T[] => {
+      const resolved = fromServer.flatMap((row) => (touched(row.id) ? (now.get(row.id) ?? []) : [row]));
+      const seen = new Set(resolved.map((row) => row.id));
+      for (const [id, row] of now) {
+        if (!before.has(id) && !seen.has(id)) {
+          resolved.push(row);
+        }
+      }
+      return resolved.sort((a, b) => a.id.localeCompare(b.id));
+    },
   };
 }
 

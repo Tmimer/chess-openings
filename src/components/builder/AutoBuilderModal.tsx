@@ -277,7 +277,8 @@ function AutoBuilderDialog({
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (!e.defaultPrevented && e.key === 'Escape') {
+        e.preventDefault();
         abortRef.current?.abort();
         onCloseRef.current();
       }

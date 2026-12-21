@@ -20,6 +20,7 @@ export function ImportSummaryStep({
     conflictsResolvedCount,
     prunedBranchesCount,
     preservedFsrsCardsCount,
+    droppedReviewedCardsCount = 0,
   } = result;
 
   return (
@@ -30,9 +31,10 @@ export function ImportSummaryStep({
           <h3 className="text-base font-bold text-emerald-100">
             Imported into &ldquo;{repertoire.name}&rdquo;
           </h3>
-          <p className="text-xs text-neutral-300">
-            Repertoire saved to IndexedDB with 4-field normalized FEN keys. Every pre-existing FSRS
-            review card remained completely untouched.
+          <p className="text-xs text-neutral-300" data-testid="summary-fsrs-note">
+            {droppedReviewedCardsCount > 0
+              ? `Repertoire saved to IndexedDB. ${droppedReviewedCardsCount} reviewed FSRS card${droppedReviewedCardsCount === 1 ? '' : 's'} on replaced branches ${droppedReviewedCardsCount === 1 ? 'was' : 'were'} removed; all other pre-existing FSRS cards stayed untouched.`
+              : 'Repertoire saved to IndexedDB with 4-field normalized FEN keys. Every pre-existing FSRS review card remained completely untouched.'}
           </p>
         </div>
       </div>

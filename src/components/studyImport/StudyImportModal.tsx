@@ -14,8 +14,8 @@ import {
   colorToSide,
   computeStudyMergePreview,
   conflictKey,
-  getSmartDefaultChapterIndices,
   studyOrientation,
+  suggestImportOptions,
   useStudyImporter,
 } from '../../hooks/useStudyImporter';
 import type { StudyImportApplyResult } from '../../hooks/useStudyImporter';
@@ -87,7 +87,10 @@ function StudyImportDialog({
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (!e.defaultPrevented && e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => {
@@ -149,22 +152,34 @@ function StudyImportDialog({
 
   const initializeTriageFromStudy = useCallback(
     (study: ParsedStudy, preset?: PresetLichessStudy) => {
-      const smartDefaults = getSmartDefaultChapterIndices(study, false);
-      const defaultMaxPly = preset?.id === 'ziQkKAAk' ? 30 : 22;
+      const detectedSide = preset?.side ?? studyOrientation(study);
+      const nextSide: Side = targetRepertoire
+        ? colorToSide(targetRepertoire.color)
+        : sideChosen
+          ? repertoireSide
+          : (detectedSide ?? repertoireSide);
+      if (detectedSide && !sideChosen) setRepertoireSide(detectedSide);
+      const suggested = suggestImportOptions(study, {
+        repertoireId: targetRepertoireId,
+        side: nextSide,
+      });
+      const selectedChapterIndices = suggested.selectedChapterIndices.filter((idx) => {
+        const ch = study.chapters.find((c) => c.chapterIndex === idx);
+        return ch ? suggested.includeCustomStartFens || !ch.isCustomStartFen : false;
+      });
+      const defaultMaxPly = preset?.id === 'ziQkKAAk' ? 30 : suggested.maxPlyDepth;
       setImportOptions((prev) => ({
         ...prev,
-        selectedChapterIndices: smartDefaults,
+        selectedChapterIndices,
         maxPlyDepth: defaultMaxPly,
-        includeCustomStartFens: false,
-        stripModelGames: true,
+        includeCustomStartFens: suggested.includeCustomStartFens,
+        stripModelGames: suggested.stripModelGames,
         minReachProbability: undefined,
       }));
-      const side = preset?.side ?? studyOrientation(study);
-      if (side && !sideChosen) setRepertoireSide(side);
       setConflictResolutions({});
       setStep(2);
     },
-    [sideChosen],
+    [sideChosen, targetRepertoire, repertoireSide, targetRepertoireId],
   );
 
   const handleFetchStudy = async (urlOrId: string, preset?: PresetLichessStudy) => {

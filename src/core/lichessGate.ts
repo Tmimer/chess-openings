@@ -93,6 +93,15 @@ export class LichessRequestGate {
   /** Start (or extend) the cooldown, e.g. because the server proxy reported a 429. */
   noteRateLimited(ms: number = this.cooldownMs): void {
     this.cooldownUntil = Math.max(this.cooldownUntil, this.now() + ms);
+    try {
+      if (typeof globalThis.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        globalThis.dispatchEvent(
+          new CustomEvent('venomrep:lichess-rate-limit', { detail: { retryAfterMs: this.cooldownRemainingMs } }),
+        );
+      }
+    } catch {
+      // Ignore event dispatch errors in restricted environments.
+    }
   }
 
   /**

@@ -7,6 +7,7 @@
  */
 import Dexie, { type EntityTable } from 'dexie';
 import type { LichessExplorerResponse } from '../core/lichessAutoBuilder';
+import { deletedEdgeKey } from '../core/types';
 import type { Color, PersonalBook, Repertoire, RepertoireNode } from '../core/types';
 import { createSeedRepertoires } from '../seeds';
 
@@ -79,11 +80,17 @@ export function withEditHistory(
     let changed = false;
     const edges = node.edges.map((edge) => {
       const before = prevEdges.find((e) => e.uci === edge.uci);
-      const addedAt = before
+      const deletedAt = deletedEdges[deletedEdgeKey(fen, edge.uci)];
+      let addedAt = before
         ? before.addedAt === undefined || edge.addedAt === undefined
           ? (edge.addedAt ?? before.addedAt)
           : Math.max(edge.addedAt, before.addedAt)
         : (edge.addedAt ?? now);
+      // A move re-added or restored from backup after a deletion must move strictly past the tombstone
+      // (`addedAt > deletedAt`) so the next sync keeps it instead of re-deleting it.
+      if (!before && deletedAt !== undefined && (addedAt ?? 0) <= deletedAt) {
+        addedAt = Math.max(addedAt ?? now, now, deletedAt + 1);
+      }
       const commentEdited =
         before !== undefined &&
         (before.comment ?? '') !== (edge.comment ?? '') &&

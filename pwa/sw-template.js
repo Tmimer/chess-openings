@@ -55,6 +55,8 @@ async function navigate(request) {
     }
     return response;
   });
+  // Prevent unhandledRejection if the timeout wins and the background fetch fails later.
+  network.catch(() => {});
   const timeout = new Promise((resolve) => setTimeout(() => resolve(null), NAV_TIMEOUT_MS));
   try {
     const first = await Promise.race([network, timeout]);

@@ -14,6 +14,7 @@ import type { Color, Move, PieceSymbol, Square } from 'chess.js';
 import {
   createBrowserStockfishWorker,
   createStockfishWorkerEngine,
+  STOCKFISH_ASSET_BASE,
 } from '../workers/stockfish.worker';
 import { abortReason } from './lichessGate';
 import type { MoveDiffResult, NormalizedFen } from './types';
@@ -114,6 +115,7 @@ interface ActiveEvaluation {
   id: number;
   fen: string;
   depth: number;
+  requestedMultiPv: number;
   linesByMultiPv: Map<number, UciPvLine>;
   cancelled: boolean;
   dispatchedGo: boolean;
@@ -178,9 +180,11 @@ function legalUciMoves(fen: string): Set<string> | null {
  *  - If the engine script fails, pending and later requests reject instead of waiting forever.
  */
 export class StockfishUciBridge {
-  private readonly worker: UciWorkerLike;
+  private worker: UciWorkerLike;
   private readonly multiPv: number;
-  private readonly threads: number;
+  private threads: number;
+  private readonly customWorker: boolean;
+  private fallbackTier: 'multi' | 'single' | 'js';
   private readonly sentCommands: string[] = [];
   private readonly boundOnMessage: UciMessageListener;
 
@@ -198,14 +202,23 @@ export class StockfishUciBridge {
   /** Searches we gave up waiting for, whose `bestmove` is still to come. */
   private overdueBestMoves = 0;
 
-  constructor(worker?: UciWorkerLike, multiPv = 3, threads?: number) {
+  constructor(
+    worker?: UciWorkerLike,
+    multiPv = 3,
+    threads?: number,
+    options?: { allowFallbackOnError?: boolean },
+  ) {
     if (worker) {
       this.worker = worker;
       this.threads = Math.max(1, threads ?? 1);
+      this.customWorker = !options?.allowFallbackOnError;
+      this.fallbackTier = options?.allowFallbackOnError ? 'single' : 'js';
     } else {
       const created = createDefaultWorkerWithFallback();
       this.worker = created.worker;
       this.threads = Math.max(1, threads ?? created.threads);
+      this.customWorker = false;
+      this.fallbackTier = created.tier;
     }
     this.multiPv = multiPv;
     this.currentMultiPv = multiPv;
@@ -221,7 +234,61 @@ export class StockfishUciBridge {
     this.worker.onerror = (event) => this.handleWorkerError(event);
   }
 
+  private tryFallbackWorker(): boolean {
+    if (this.customWorker || this.terminated || this.fallbackTier === 'js') return false;
+    try {
+      this.worker.removeEventListener('message', this.boundOnMessage);
+      this.worker.onerror = null;
+      this.worker.terminate?.();
+    } catch {
+      // Ignore cleanup errors on a broken worker.
+    }
+    if (this.fallbackTier === 'multi' && typeof Worker !== 'undefined') {
+      try {
+        this.worker = new Worker(`${STOCKFISH_ASSET_BASE}/stockfish-19-lite-single.js`);
+        this.threads = 1;
+        this.fallbackTier = 'single';
+      } catch {
+        this.worker = createFallbackUciWorker();
+        this.threads = 1;
+        this.fallbackTier = 'js';
+      }
+    } else {
+      this.worker = createFallbackUciWorker();
+      this.threads = 1;
+      this.fallbackTier = 'js';
+    }
+    this.initialized = false;
+    this.initPromise = null;
+    this.initResolvers = [];
+    this.overdueBestMoves = 0;
+    this.currentMultiPv = this.multiPv;
+    this.failure = null;
+    this.worker.addEventListener('message', this.boundOnMessage);
+    this.worker.onerror = (event) => this.handleWorkerError(event);
+    return true;
+  }
+
   private handleWorkerError(event: ErrorEvent): void {
+    if (this.tryFallbackWorker()) {
+      const active = this.activeEval;
+      if (active && !active.cancelled) {
+        active.dispatchedGo = false;
+        active.sawInfo = false;
+        active.linesByMultiPv.clear();
+        void this.ensureInitialized().then(() => {
+          if (this.activeEval?.id !== active.id || active.cancelled || this.terminated) return;
+          if (active.requestedMultiPv !== this.currentMultiPv) {
+            this.send(`setoption name MultiPV value ${active.requestedMultiPv}`);
+            this.currentMultiPv = active.requestedMultiPv;
+          }
+          this.send(`position fen ${active.fen}`);
+          active.dispatchedGo = true;
+          this.send(`go depth ${active.depth}`);
+        });
+      }
+      return;
+    }
     this.failure = new Error(`The chess engine could not be loaded${event.message ? `: ${event.message}` : ''}`);
     const active = this.activeEval;
     const pending = this.pendingNextEval;
@@ -344,6 +411,7 @@ export class StockfishUciBridge {
           fen: fullFen,
           legalMoves: legalUciMoves(fullFen),
           depth,
+          requestedMultiPv: options.multiPv ?? this.multiPv,
           linesByMultiPv: new Map<number, UciPvLine>(),
           cancelled: false,
           dispatchedGo: false,
@@ -411,9 +479,13 @@ export class StockfishUciBridge {
     if (line.startsWith('info ')) {
       const active = this.activeEval;
       if (!active?.dispatchedGo) return;
+      // Ignore engine chatter (`info string NNUE ...`) so it doesn't count as search output.
+      if (line.startsWith('info string ')) return;
       const parsed = parseUciInfoLine(line);
       if (parsed && active.legalMoves && !active.legalMoves.has(parsed.pv[0]!)) return; // from an earlier search
-      active.sawInfo = true;
+      if (parsed || /^info\s+(?:depth|seldepth|nodes|score)\b/.test(line)) {
+        active.sawInfo = true;
+      }
       // A bound ("at least +0.35") is worth less than the exact score we may already have.
       const isBound = /\b(?:lower|upper)bound\b/.test(line);
       if (parsed && !(isBound && active.linesByMultiPv.has(parsed.multipv))) {
@@ -518,7 +590,11 @@ export function parseUciInfoLine(line: string): UciPvLine | null {
   return mate !== undefined ? { multipv, depth, scoreCp, mate, pv } : { multipv, depth, scoreCp, pv };
 }
 
-function createDefaultWorkerWithFallback(): { worker: UciWorkerLike; threads: number } {
+function createDefaultWorkerWithFallback(): {
+  worker: UciWorkerLike;
+  threads: number;
+  tier: 'multi' | 'single' | 'js';
+} {
   // In unit test environments (Vitest/jsdom) or when WASM is not loaded, use the in-process fallback worker.
   const maybeProcess = (globalThis as { process?: { env?: Record<string, string | undefined> } })
     .process;
@@ -526,13 +602,13 @@ function createDefaultWorkerWithFallback(): { worker: UciWorkerLike; threads: nu
     import.meta.env?.MODE === 'test' ||
     Boolean(maybeProcess?.env?.['VITEST'] || maybeProcess?.env?.['NODE_ENV'] === 'test');
   if (isTestEnv || typeof Worker === 'undefined') {
-    return { worker: createFallbackUciWorker(), threads: 1 };
+    return { worker: createFallbackUciWorker(), threads: 1, tier: 'js' };
   }
   try {
-    const { worker, threads } = createBrowserStockfishWorker();
-    return { worker, threads };
+    const { worker, flavor, threads } = createBrowserStockfishWorker();
+    return { worker, threads, tier: flavor === 'lite-multi' ? 'multi' : 'single' };
   } catch {
-    return { worker: createFallbackUciWorker(), threads: 1 };
+    return { worker: createFallbackUciWorker(), threads: 1, tier: 'js' };
   }
 }
 
@@ -551,10 +627,11 @@ export function getDefaultStockfishBridge(): StockfishUciBridge {
 /**
  * Bridge for {@link compareMoves}. Separate from the default one, because a bridge only runs its newest
  * request: the live engine panel and an open move comparison would keep cancelling each other.
+ * Uses MultiPV 1 since move diffing only needs the principal variation.
  */
 export function getDiffStockfishBridge(): StockfishUciBridge {
   if (defaultBridgeOverridden) return getDefaultStockfishBridge();
-  diffBridge ??= new StockfishUciBridge(undefined, 3, 1);
+  diffBridge ??= new StockfishUciBridge(undefined, 1, 1);
   return diffBridge;
 }
 
@@ -734,7 +811,7 @@ export async function compareMoves(
   const plies = opts.plies ?? 4;
   const bridge = opts.bridge ?? getDiffStockfishBridge();
   const evaluate = async (board: Chess): Promise<UciEvaluationResult> => {
-    const result = await bridge.evaluatePosition(board.fen(), { depth, signal: opts.signal });
+    const result = await bridge.evaluatePosition(board.fen(), { depth, multiPv: 1, signal: opts.signal });
     if (result.cancelled) throw new DOMException('Replaced by a newer analysis', 'AbortError');
     return result;
   };
@@ -767,9 +844,13 @@ export async function compareMoves(
   const refutationSan = refutation?.san ?? '';
 
   // UCI scores are always from the side to move. After either candidate move it is the
-  // opponent's turn, so both scores must be negated to read them from the user's perspective.
+  // opponent's turn, so both scores (and mate counts) must be negated to read them from the user's perspective.
   const userEvalCp = -userEvalRes.scoreCp;
   const bookEvalCp = -bookEvalRes.scoreCp;
+  const userRawMate = userEvalRes.lines[0]?.mate;
+  const bookRawMate = bookEvalRes.lines[0]?.mate;
+  const userMate = userRawMate !== undefined ? -userRawMate : undefined;
+  const bookMate = bookRawMate !== undefined ? -bookRawMate : undefined;
   const evalDeltaCp = bookEvalCp - userEvalCp;
 
   // Step 4 plies forward along PV[0] on both boards
@@ -878,6 +959,8 @@ export async function compareMoves(
     bookMoveUci,
     userEvalCp,
     bookEvalCp,
+    ...(userMate !== undefined ? { userMate } : {}),
+    ...(bookMate !== undefined ? { bookMate } : {}),
     evalDeltaCp,
     refutationMoveUci,
     refutationSan,

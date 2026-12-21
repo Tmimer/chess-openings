@@ -361,3 +361,15 @@ def test_simultaneous_requests_for_one_study_fetch_it_once(monkeypatch):
     bodies = asyncio.run(run())
     assert len(upstream.requests) == 1
     assert [b["cached"] for b in bodies] == [False, True, True]
+
+
+def test_proxy_falls_back_to_sqlite_synced_lichess_token(setup):
+    upstream = Upstream(ok_pgn())
+    client, _ = setup(upstream)
+    # Persist a synced token via /api/sync into the isolated test SQLite DB.
+    sync_res = client.post("/api/sync", json={"repertoires": [], "lichessToken": "lip_from_sqlite", "syncedAt": 1})
+    assert sync_res.status_code == 200
+    # Proxy request without env token or client header should authenticate with the synced SQLite token.
+    res = client.get("/api/lichess/study/j43moXo6")
+    assert res.status_code == 200
+    assert upstream.requests[0].headers["Authorization"] == "Bearer lip_from_sqlite"

@@ -801,11 +801,37 @@ export function DrillArena({
 
   /* ---------------------------- keyboard shortcuts --------------------------- */
 
+  const arenaRootRef = useRef<HTMLDivElement | null>(null);
   const shortcutRef = useRef<(e: KeyboardEvent) => void>(() => {});
   useEffect(() => {
     shortcutRef.current = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || isTypingTarget(e.target)) return;
+      // Ignore DrillArena shortcuts when a modal dialog is open above the workspace.
+      if (typeof document !== 'undefined' && document.querySelector('[aria-modal="true"]')) return;
+      // Ignore shortcuts while DrillArena is hidden on a non-drill mobile tab.
+      for (let el: HTMLElement | null = arenaRootRef.current; el; el = el.parentElement) {
+        if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+          if (window.getComputedStyle(el).display === 'none') return;
+        }
+        if (el.classList.contains('hidden')) {
+          const lgVisible = el.classList.contains('lg:block') || el.classList.contains('lg:flex');
+          const isLg =
+            typeof window !== 'undefined' &&
+            (typeof window.matchMedia === 'function'
+              ? window.matchMedia('(min-width: 1024px)').matches
+              : (window.innerWidth || 1024) >= 1024);
+          if (!lgVisible || !isLg) return;
+        }
+      }
       const key = e.key.toLowerCase();
+      // While the promotion picker is open, only Escape cancels it; block all other drill shortcuts.
+      if (promo) {
+        if (key === 'escape') {
+          e.preventDefault();
+          choosePromotion(null);
+        }
+        return;
+      }
       const onButton = (e.target as HTMLElement | null)?.tagName?.toLowerCase() === 'button';
       if ((key === ' ' || key === 'enter') && !onButton && !inSandbox && session.phase === 'resolved') {
         e.preventDefault();
@@ -847,9 +873,16 @@ export function DrillArena({
         e.preventDefault();
         sandboxJumpEnd();
       } else if (key === 'escape') {
-        if (drillSettingsOpen) setDrillSettingsOpen(false);
-        else if (diffOpen) setDiffOpen(false);
-        else if (inSandbox) setSandbox(null);
+        if (drillSettingsOpen) {
+          e.preventDefault();
+          setDrillSettingsOpen(false);
+        } else if (diffOpen) {
+          e.preventDefault();
+          setDiffOpen(false);
+        } else if (inSandbox) {
+          e.preventDefault();
+          setSandbox(null);
+        }
       }
     };
   });
@@ -1025,7 +1058,7 @@ export function DrillArena({
   const position = Math.min(done + (session.phase === 'resolved' ? 0 : 1), Math.max(session.total, 1));
 
   return (
-    <div className="bg-neutral-950 pb-28 text-neutral-100 lg:pb-2">
+    <div ref={arenaRootRef} className="bg-neutral-950 pb-28 text-neutral-100 lg:pb-2">
       <div className="mx-auto flex max-w-6xl flex-col gap-3 p-3 lg:flex-row lg:items-start lg:gap-5 lg:px-2 lg:py-2">
         {/* Board pane */}
         <section
@@ -1397,7 +1430,11 @@ export function DrillArena({
               error={multiPvResult.fen === normalizedDisplayFen ? multiPvResult.error : null}
               lines={activeMultiPvLines}
               inSandbox={inSandbox}
-              canResetToDrill={inSandbox && normalizeFen(sandbox.fen) !== normalizeFen(session.boardFen)}
+              canResetToDrill={
+                inSandbox &&
+                normalizeFen(sandbox.fen) !==
+                  normalizeFen(sessionComplete ? drillBoardFen(repertoire, repertoire.rootFen) : session.boardFen)
+              }
               onPlayMove={handlePlayPvSequence}
               onResetToDrill={handleResetToDrillPosition}
             />

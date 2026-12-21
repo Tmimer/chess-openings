@@ -352,14 +352,16 @@ export function ChapterTriageStep({
                   )}
                 >
                   <td className="px-2.5 py-2 text-center" onClick={(e) => e.stopPropagation()}>
-                    <input
-                      type="checkbox"
-                      aria-label={`Select chapter ${ch.chapterIndex + 1}: ${ch.title}`}
-                      data-testid={`chapter-checkbox-${ch.chapterIndex}`}
-                      checked={checked}
-                      onChange={() => toggleChapter(ch)}
-                      className="h-3.5 w-3.5 cursor-pointer rounded accent-violet-500"
-                    />
+                    <label className="inline-flex min-w-[44px] cursor-pointer items-center justify-center lg:min-w-0">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select chapter ${ch.chapterIndex + 1}: ${ch.title}`}
+                        data-testid={`chapter-checkbox-${ch.chapterIndex}`}
+                        checked={checked}
+                        onChange={() => toggleChapter(ch)}
+                        className="h-3.5 w-3.5 cursor-pointer rounded accent-violet-500"
+                      />
+                    </label>
                   </td>
                   <td className="px-1.5 py-2 font-mono text-neutral-500">{ch.chapterIndex + 1}</td>
                   <td className="px-2 py-2">

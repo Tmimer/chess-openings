@@ -18,6 +18,7 @@ import asyncio
 import math
 import os
 import re
+import sqlite3
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -73,6 +74,26 @@ def get_env_lichess_token() -> str | None:
                         return cleaned
         except (OSError, UnicodeDecodeError):
             continue
+    return None
+
+
+def get_stored_lichess_token() -> str | None:
+    """Fallback to the synced Lichess token persisted in SQLite `app_settings`, if present."""
+    path = Path(os.environ.get("VENOMREP_DB", str(Path(__file__).parent / "venomrep.db")))
+    if not path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(str(path), timeout=5)
+        try:
+            row = conn.execute(
+                "SELECT value FROM app_settings WHERE key = 'lichess_token'"
+            ).fetchone()
+        finally:
+            conn.close()
+        if row and isinstance(row[0], str) and row[0].strip():
+            return row[0].strip()
+    except sqlite3.Error:
+        return None
     return None
 
 
@@ -239,7 +260,7 @@ class LichessProxy:
 
         entry = lookup()
         if entry is None:
-            server_token = get_env_lichess_token()
+            server_token = get_env_lichess_token() or get_stored_lichess_token()
             result = await self._request(
                 STUDY_URL.format(study_id=study_id),
                 params=STUDY_PARAMS,
@@ -270,7 +291,7 @@ class LichessProxy:
             EXPLORER_URL.format(endpoint=endpoint),
             params={k: v for k, v in params.items() if k in EXPLORER_PARAMS[endpoint]},
             accept="application/json",
-            token=get_env_lichess_token() or client_token,
+            token=get_env_lichess_token() or get_stored_lichess_token() or client_token,
             what="Opening explorer",
             min_interval_s=EXPLORER_INTERVAL_S,
         )

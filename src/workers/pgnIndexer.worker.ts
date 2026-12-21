@@ -146,7 +146,7 @@ const CHESSCOM_DRAW_RESULTS = new Set([
   'timevsinsufficient',
 ]);
 
-function parsePgnTagsAndMovetext(pgn: string): {
+export function parsePgnTagsAndMovetext(pgn: string): {
   tags: Record<string, string>;
   moves: string[];
 } {
@@ -174,7 +174,7 @@ function parsePgnTagsAndMovetext(pgn: string): {
   body = body
     .replace(/\$\d+/g, ' ')
     .replace(/\b\d+\s*\.+/g, ' ')
-    .replace(/\b(?:1-0|0-1|1\/2-1\/2|\*)\b/g, ' ');
+    .replace(/(?:^|\s)(?:1-0|0-1|1\/2-1\/2|\*)(?=$|\s)/g, ' ');
 
   const rawTokens = body
     .split(/\s+/)
@@ -512,7 +512,7 @@ export function indexGameIntoBook(
   };
 
   let curFen = normalizeFen(chess.fen());
-  let curNode = recordNodeVisit(curFen);
+  let curNode: PersonalNode | null = null;
 
   const pliesLimit = Math.min(maxPlies, data.sanOrUciMoves.length);
   let playedAnyMove = false;
@@ -522,13 +522,16 @@ export function indexGameIntoBook(
     const move = playFlexibleMove(chess, token);
     if (!move) break;
 
-    playedAnyMove = true;
+    if (!playedAnyMove) {
+      playedAnyMove = true;
+      curNode = recordNodeVisit(curFen);
+    }
     const uci = `${move.from}${move.to}${move.promotion ?? ''}`;
     const san = move.san;
     const nextFen = normalizeFen(chess.fen());
 
     const targetMap =
-      curNode.turn === playerColor ? curNode.playerMoves : curNode.opponentMoves;
+      curNode!.turn === playerColor ? curNode!.playerMoves : curNode!.opponentMoves;
     updateMoveStatMap(
       targetMap,
       uci,

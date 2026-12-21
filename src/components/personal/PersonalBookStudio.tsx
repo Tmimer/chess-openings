@@ -58,10 +58,11 @@ import {
 import {
   createCachedPositionEvaluator,
   createPersonalBookStockfishEvaluator,
+  getAnalysisStockfishBridge,
   getSharedPositionEvaluator,
 } from '../../core/engineEvaluator';
 import { createDefaultGameIndexer, type GameBatchIndexer } from '../../core/gameIndexer';
-import { StockfishUciBridge, getDefaultStockfishBridge } from '../../core/stockfishDiffEngine';
+import { StockfishUciBridge } from '../../core/stockfishDiffEngine';
 import type {
   Color,
   NormalizedFen,
@@ -462,7 +463,7 @@ export function PersonalBookStudio({
   const explorerResp = explorerState.fen === explorerFen ? explorerState.resp : null;
 
   const effectiveBridge = useMemo(
-    () => stockfishBridge ?? getDefaultStockfishBridge(),
+    () => stockfishBridge ?? getAnalysisStockfishBridge(),
     [stockfishBridge],
   );
 
@@ -725,6 +726,7 @@ export function PersonalBookStudio({
         }
       };
       const partialSpeeds = selectedSpeeds.length < TIME_CONTROL_LABELS.length;
+      const speeds = partialSpeeds ? [...selectedSpeeds].sort() : undefined;
 
       const fresh = (b: PersonalBook) =>
         createEmptyPersonalBook({ id: b.id, username: b.username, platform: b.platform, color: b.color });
@@ -734,7 +736,12 @@ export function PersonalBookStudio({
 
       if (trimmedChess) {
         const loaded = await loadDualBooks('chesscom', trimmedChess);
-        const reindex = lacksMonths(loaded.white) || lacksMonths(loaded.black);
+        const indexedChess = [loaded.white, loaded.black].filter((b) => b.totalGamesIndexed > 0);
+        const reindex = indexedChess.some(
+          (b) =>
+            lacksMonths(b) ||
+            (b.indexFilters?.speeds ?? []).join() !== (speeds ?? []).join(),
+        );
         const dual = reindex ? { white: fresh(loaded.white), black: fresh(loaded.black) } : loaded;
         // Snapshot sealed months: the streamer seals months in place.
         const sealedBefore = {
@@ -757,6 +764,7 @@ export function PersonalBookStudio({
             now: new Date(now()),
             indexer,
             signal,
+            speeds,
             // Earlier months are left out but not sealed: a wider range picks them up later.
             minDateMs: rangeStartMs,
             onProgress: (p) => {
@@ -784,7 +792,6 @@ export function PersonalBookStudio({
       }
 
       if (trimmedLichess) {
-        const speeds = partialSpeeds ? [...selectedSpeeds].sort() : undefined;
         const loaded = await loadDualBooks('lichess', trimmedLichess);
         // Lichess continues from the newest indexed game. Games from before the first indexed one, or of time
         // controls that were left out so far, would never be asked for: start over if any are wanted now.
@@ -833,8 +840,27 @@ export function PersonalBookStudio({
         scannable = merged;
       }
     } catch (err) {
-      if (signal.aborted) setStreamError('Download stopped. The months finished so far are saved.');
-      else setStreamError(err instanceof Error ? err.message : 'Failed to stream game history.');
+      if (signal.aborted) {
+        setStreamError('Download stopped. The months finished so far are saved.');
+        // Refresh visible PersonalBook state from Dexie so saved partial progress appears immediately.
+        try {
+          const refreshed = (
+            await Promise.all([
+              trimmedChess ? getPersonalBook('chesscom', trimmedChess, color, database) : Promise.resolve(undefined),
+              trimmedLichess ? getPersonalBook('lichess', trimmedLichess, color, database) : Promise.resolve(undefined),
+            ])
+          ).filter((b): b is PersonalBook => Boolean(b));
+          const mergedPartial = mergePersonalBooksForView(refreshed, color);
+          if (mergedPartial) {
+            setPersonalBook(mergedPartial);
+            setCachedMonthsCount(mergedPartial.sealedArchiveMonths.length);
+          }
+        } catch {
+          // Ignore refresh error after abort.
+        }
+      } else {
+        setStreamError(err instanceof Error ? err.message : 'Failed to stream game history.');
+      }
     } finally {
       indexer.dispose?.();
       setStreaming(false);
@@ -1495,7 +1521,8 @@ export function PersonalBookStudio({
                     data-testid="incremental-sync-badge"
                     className="rounded-full bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-sky-200 ring-1 ring-sky-400/30"
                   >
-                    NDJSON since {new Date(personalBook.lastSyncedTimestampMs).toLocaleDateString()}
+                    {personalBook.platform === 'chesscom' ? 'Synced ' : 'NDJSON since '}
+                    {new Date(personalBook.lastSyncedTimestampMs).toLocaleDateString()}
                   </span>
                 )}
                 <span className="font-mono tabular-nums text-neutral-400">{progressPct}%</span>

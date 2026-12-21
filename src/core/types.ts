@@ -309,6 +309,10 @@ export interface MoveDiffResult {
   userEvalCp: number;
   /** Centipawns, from the user's perspective, after the book move. */
   bookEvalCp: number;
+  /** Mate in N moves from the user's perspective (+N = user mates, -N = opponent mates), when forced mate exists. */
+  userMate?: number;
+  /** Mate in N moves from the user's perspective after the book move, when forced mate exists. */
+  bookMate?: number;
   /** `bookEvalCp - userEvalCp`; positive means the book move is better. */
   evalDeltaCp: number;
   /** Opponent's immediate `PV[0]` reply to the user's move (drawn as the red arrow). */

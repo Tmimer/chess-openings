@@ -62,6 +62,7 @@ describe('fetchLichessStudy', () => {
     ['a static host serves its HTML page', () => new Response('<!doctype html>', { status: 200 })],
     ['a static host answers 404', () => new Response('<html>404</html>', { status: 404 })],
     ['an older backend lacks the route', () => json({ detail: 'Not Found' }, 404)],
+    ['OriginGuard refuses the page', () => json({ detail: 'This page may not use the sync server' }, 403)],
     ['the backend cannot reach Lichess', () => json({ detail: 'Could not reach Lichess' }, 502)],
   ])('goes to lichess.org when %s', async (_name, proxy) => {
     const { calls, options } = network(proxy);

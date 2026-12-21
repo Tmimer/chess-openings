@@ -68,6 +68,15 @@ export async function askBackend(path: string, request: BackendRequest): Promise
     if (!isRecord(body)) return null;
     // "Not Found" is FastAPI's answer for a route it doesn't have.
     if (!response.ok && (!('detail' in body) || body.detail === 'Not Found')) return null;
+    // OriginGuard rejects unauthorized browser origins with 403 ("This page may not use the sync server");
+    // treat that as "backend unavailable to this page" rather than a private Lichess study (and don't retry with token).
+    if (
+      response.status === 403 &&
+      typeof body.detail === 'string' &&
+      /may not use the sync server/i.test(body.detail)
+    ) {
+      return null;
+    }
     return { ok: response.ok, status: response.status, body, headers: response.headers, neededToken: withToken };
   };
 

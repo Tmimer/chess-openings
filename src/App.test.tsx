@@ -199,3 +199,30 @@ describe('a big backup (P0-1)', () => {
     expect(Object.keys((await db.personalBooks.get(book.id))!.nodes)).toHaveLength(15_001);
   });
 });
+
+describe('seed reset safety confirmation (P0-4)', () => {
+  it('requires a two-step confirmation before wiping starter edits and FSRS progress', async () => {
+    await reviewEverything();
+    const repsBefore = await repsOf();
+    expect(repsBefore).toBeGreaterThan(10);
+
+    render(<App />);
+    fireEvent.click(await screen.findByTestId('backup-settings-btn'));
+
+    // First click only opens the confirmation bar; nothing is wiped.
+    fireEvent.click(screen.getByTestId('reset-seed-repertoires-btn'));
+    expect(screen.getByTestId('reset-seed-confirm-bar')).toBeTruthy();
+    expect(await repsOf()).toBe(repsBefore);
+
+    // Cancel leaves progress intact.
+    fireEvent.click(screen.getByTestId('cancel-reset-seed-repertoires-btn'));
+    expect(screen.queryByTestId('reset-seed-confirm-bar')).toBeNull();
+    expect(await repsOf()).toBe(repsBefore);
+
+    // Confirming resets the starter seeds.
+    fireEvent.click(screen.getByTestId('reset-seed-repertoires-btn'));
+    fireEvent.click(screen.getByTestId('confirm-reset-seed-repertoires-btn'));
+    await waitFor(() => expect(screen.getByTestId('backup-status').textContent).toContain('Reset starter seed repertoires'));
+    expect(await repsOf()).toBe(0);
+  });
+});

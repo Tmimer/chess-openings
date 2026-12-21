@@ -130,7 +130,8 @@ export function computeProgress(
       }
 
       // Forecast by local calendar day; overdue lands on today, beyond the window is dropped.
-      const offset = due ? 0 : Math.floor((startOfLocalDay(new Date(dueMs)) - today) / DAY_MS);
+      // Use Math.round so 23-hour spring-forward DST days don't truncate down by 1 day.
+      const offset = due ? 0 : Math.round((startOfLocalDay(new Date(dueMs)) - today) / DAY_MS);
       if (offset >= 0 && offset < days) forecast[offset]!.count += 1;
 
       if (isNew(card)) {
