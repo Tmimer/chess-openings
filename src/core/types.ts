@@ -430,6 +430,11 @@ export interface PersonalBook {
    * fresh book: compare with `sameIndexFilters`.
    */
   indexFilters?: GameFilters;
+  /**
+   * Opponent books: the games really were limited to `indexFilters.speeds`. Missing on books saved before that
+   * worked, which hold every time control and have to be downloaded again.
+   */
+  speedsApplied?: boolean;
   /** Every move has its counts per month, so the book can be narrowed to a date range exactly. */
   hasMonthlyCounts?: boolean;
 }

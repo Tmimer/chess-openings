@@ -10,8 +10,12 @@ import {
   fitsWith,
   formatLine,
   lockedMoves,
+  MIN_FREQUENCY,
+  MIN_GAMES,
   prepRepertoireId,
+  usualMoves,
   type OpponentTarget,
+  type UsualMoves,
 } from '../../core/opponentPrep';
 import {
   createEmptyPersonalBook,
@@ -21,12 +25,12 @@ import {
   streamChessComArchives,
   streamLichessPersonalGames,
 } from '../../core/personalBookEngine';
+import { makeFilteredFetchFn, type GameSpeed } from '../../core/speedFilter';
 import type { Color, GameFilters, NormalizedFen, PersonalBook, Repertoire, RepertoireNode } from '../../core/types';
 import { db, type VenomRepDB } from '../../db';
 import { ChessgroundBoard } from '../board/ChessgroundBoard';
 
 type Platform = 'chesscom' | 'lichess';
-type Speed = 'bullet' | 'blitz' | 'rapid';
 
 const RANGES = [
   { months: 3, label: 'Last 3 months' },
@@ -47,6 +51,7 @@ export interface OpponentPrepProps {
   streamLichessFn?: typeof streamLichessPersonalGames;
   evaluate?: PositionEvaluator;
   createIndexerFn?: () => GameBatchIndexer;
+  fetchFn?: typeof fetch;
 }
 
 interface Results {
@@ -57,15 +62,18 @@ interface Results {
   games: number;
   /** My moves already in this prep repertoire: the ticked lines have to agree with them. */
   locked: Map<string, string>;
+  /** What they usually play, shown when there are no targets. */
+  usual: UsualMoves[];
 }
 
 const percent = (value: number) => `${Math.round(value * 100)}%`;
 
 function describe(t: OpponentTarget): string {
-  const scoring = `they score ${percent(t.score)} here (usually ${percent(t.baseline)}), ${t.games} games`;
-  return t.mistake
-    ? `They play ${t.mistake.san} ${percent(t.mistake.share)} of the time, and it loses ${(t.mistake.lossCp / 100).toFixed(1)} pawns. ${scoring[0]!.toUpperCase()}${scoring.slice(1)}.`
-    : `${scoring[0]!.toUpperCase()}${scoring.slice(1)}.`;
+  const often = `Comes up in ${percent(t.frequency)} of games if you play these moves.`;
+  const m = t.mistake;
+  return m
+    ? `${often} They play ${m.san} ${percent(m.share)} of the time here (${m.games} games), and it loses ${(m.lossCp / 100).toFixed(1)} pawns.`
+    : `${often} They score ${percent(t.score)} here in ${t.games} games (usually ${percent(t.baseline)}).`;
 }
 
 export function OpponentPrep({
@@ -76,11 +84,12 @@ export function OpponentPrep({
   streamLichessFn = streamLichessPersonalGames,
   evaluate,
   createIndexerFn = createDefaultGameIndexer,
+  fetchFn = globalThis.fetch.bind(globalThis),
 }: OpponentPrepProps): React.ReactElement {
   const [platform, setPlatform] = useState<Platform>('chesscom');
   const [username, setUsername] = useState('');
   const [myColor, setMyColor] = useState<Color>('w');
-  const [speeds, setSpeeds] = useState<Speed[]>(['blitz', 'rapid']);
+  const [speeds, setSpeeds] = useState<GameSpeed[]>(['blitz', 'rapid']);
   const [months, setMonths] = useState(12);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -112,9 +121,9 @@ export function OpponentPrep({
       const books = await Promise.all(
         (['w', 'b'] as const).map(async (color) => {
           const stored = await database.opponentBooks.get(`${platform}-${name.toLowerCase()}-${color}`);
-          return stored && sameIndexFilters(stored, { ...filters, speeds: [...speeds].sort() })
+          return stored?.speedsApplied && sameIndexFilters(stored, { ...filters, speeds: [...speeds].sort() })
             ? stored
-            : createEmptyPersonalBook({ username: name, platform, color });
+            : { ...createEmptyPersonalBook({ username: name, platform, color }), speedsApplied: true };
         }),
       );
       const [white, black] = books as [PersonalBook, PersonalBook];
@@ -123,6 +132,7 @@ export function OpponentPrep({
         book: { white, black },
         indexer: createIndexerFn(),
         signal,
+        fetchFn: makeFilteredFetchFn(fetchFn, speeds),
         ...filters,
       };
       let indexed = 0;
@@ -158,7 +168,7 @@ export function OpponentPrep({
         onProgress: ({ checked, total, found }) =>
           setStatus(`Checking positions with Stockfish: ${checked} of ${total}, ${found} found…`),
       });
-      setResults({ targets, username: name, platform, myColor, games: book.totalGamesIndexed, locked });
+      setResults({ targets, username: name, platform, myColor, games: book.totalGamesIndexed, locked, usual: usualMoves(book) });
       const ticks = bestCompatible(targets, locked);
       setSelected(new Set(ticks.map((t) => t.id)));
       setPreview(targets.find((t) => ticks.includes(t)) ?? targets[0] ?? null);
@@ -268,17 +278,39 @@ export function OpponentPrep({
       )}
 
       {results && results.targets.length === 0 && (
-        <p className="text-sm text-neutral-300">
-          No clear weak spots in {results.games} games. Try a longer period or more time controls.
-        </p>
+        <div data-testid="opponent-usual-moves" className="space-y-2 rounded-2xl bg-neutral-900 p-4 ring-1 ring-white/10">
+          <p className="text-sm text-neutral-300">
+            No weak spot worth preparing in {results.games} games. A line has to come up in at least{' '}
+            {percent(MIN_FREQUENCY)} of games, be reached {MIN_GAMES} times or more, and show a repeated mistake or
+            results too bad to be luck.
+          </p>
+          {results.usual.length > 0 ? (
+            <>
+              <h3 className="text-sm font-semibold text-neutral-100">What {results.username} usually plays</h3>
+              <ul className="space-y-1 text-sm text-neutral-300">
+                {results.usual.map((p) => (
+                  <li key={p.after}>
+                    <span className="font-semibold text-neutral-100">{p.after || 'First move'}</span>{' '}
+                    <span className="text-xs text-neutral-400">({p.games} games)</span>:{' '}
+                    {p.moves.map((m) => `${m.san} ${percent(m.share)} (${m.games})`).join(', ')}
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <p className="text-sm text-neutral-300">
+              That is too few games to say what they usually play. Try a longer period or more time controls.
+            </p>
+          )}
+        </div>
       )}
 
       {results && results.targets.length > 0 && (
         <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
           <div className="min-w-0 flex-1 space-y-2">
             <p className="text-xs text-neutral-400">
-              From {results.games} of {results.username}'s games. A pattern from few games may be chance. Lines that
-              need a different move from you than a ticked one are greyed out: untick to switch.
+              From {results.games} of {results.username}'s games, the most common lines first. Lines that need a
+              different move from you than a ticked one are greyed out: untick to switch.
             </p>
             <ul className="space-y-2">
               {results.targets.map((t) => {

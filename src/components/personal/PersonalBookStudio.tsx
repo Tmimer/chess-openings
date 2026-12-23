@@ -61,6 +61,7 @@ import {
   getAnalysisStockfishBridge,
   getSharedPositionEvaluator,
 } from '../../core/engineEvaluator';
+import { makeFilteredFetchFn } from '../../core/speedFilter';
 import { createDefaultGameIndexer, type GameBatchIndexer } from '../../core/gameIndexer';
 import { StockfishUciBridge } from '../../core/stockfishDiffEngine';
 import type {
@@ -318,64 +319,6 @@ function formatLineFromHistory(moves: string[]): string {
 function computePct(part: number, total: number): number {
   if (total <= 0) return 0;
   return Math.round((part / total) * 100);
-}
-
-function makeFilteredFetchFn(
-  baseFetch: typeof fetch,
-  selectedSpeeds: TimeControlOption[],
-  onArchiveMonth: (monthLabel: string) => void,
-): typeof fetch {
-  const allowed = new Set<string>(selectedSpeeds);
-  const filterBySpeed = selectedSpeeds.length < TIME_CONTROL_LABELS.length;
-
-  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const rawUrl =
-      typeof input === 'string'
-        ? input
-        : input instanceof URL
-          ? input.toString()
-          : input.url;
-
-    const chessComArchiveMatch = /\/games\/(\d{4})\/(\d{2})$/.exec(rawUrl);
-    if (chessComArchiveMatch) {
-      onArchiveMonth(`${chessComArchiveMatch[1]}/${chessComArchiveMatch[2]}`);
-    } else if (rawUrl.includes('lichess.org/api/games/user/')) {
-      onArchiveMonth('Lichess NDJSON');
-    }
-
-    let requestUrl = rawUrl;
-    if (filterBySpeed && rawUrl.includes('lichess.org/api/games/user/')) {
-      const sep = rawUrl.includes('?') ? '&' : '?';
-      if (!rawUrl.includes('perfType=')) {
-        requestUrl = `${rawUrl}${sep}perfType=${selectedSpeeds.join(',')}`;
-      }
-    }
-
-    const res = await baseFetch(requestUrl === rawUrl ? input : requestUrl, init);
-    if (!filterBySpeed || !res.ok) return res;
-
-    if (chessComArchiveMatch && typeof res.json === 'function') {
-      try {
-        const data = (await res.clone().json()) as {
-          games?: Array<{ time_class?: string }>;
-        };
-        if (Array.isArray(data.games)) {
-          const filtered = data.games.filter(
-            (g) => !g.time_class || allowed.has(g.time_class.toLowerCase()),
-          );
-          return new Response(JSON.stringify({ ...data, games: filtered }), {
-            status: res.status,
-            statusText: res.statusText,
-            headers: { 'content-type': 'application/json' },
-          });
-        }
-      } catch {
-        return res;
-      }
-    }
-
-    return res;
-  };
 }
 
 export function PersonalBookStudio({
