@@ -55,16 +55,30 @@ export interface OpponentPrepProps {
 }
 
 interface Results {
-  targets: OpponentTarget[];
+  /** Lines where they go wrong; `null` until the engine check is done (or for good, if it was stopped). */
+  targets: OpponentTarget[] | null;
   username: string;
   platform: Platform;
   myColor: Color;
   games: number;
   /** My moves already in this prep repertoire: the ticked lines have to agree with them. */
   locked: Map<string, string>;
-  /** What they usually play, shown when there are no targets. */
   usual: UsualMoves[];
 }
+
+/** The position on the board: after one of their usual moves, or at the end of a line. */
+interface Preview {
+  id: string;
+  fen: string;
+  uci: string;
+}
+
+function previewOf(t: OpponentTarget): Preview {
+  const last = t.line.at(-1)!;
+  return { id: t.id, fen: last.fenAfter, uci: last.uci };
+}
+
+const usualId = (p: UsualMoves, uci: string) => `usual|${p.after}|${uci}`;
 
 const percent = (value: number) => `${Math.round(value * 100)}%`;
 
@@ -95,7 +109,7 @@ export function OpponentPrep({
   const [error, setError] = useState<string | null>(null);
   const [results, setResults] = useState<Results | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [preview, setPreview] = useState<OpponentTarget | null>(null);
+  const [preview, setPreview] = useState<Preview | null>(null);
   const abort = useRef<AbortController | null>(null);
   useEffect(() => () => abort.current?.abort(), []);
 
@@ -109,6 +123,7 @@ export function OpponentPrep({
     setError(null);
     setResults(null);
     setPreview(null);
+    setSelected(new Set());
     setStatus('Downloading games…');
     try {
       const theirColor: Color = myColor === 'w' ? 'b' : 'w';
@@ -162,16 +177,22 @@ export function OpponentPrep({
       }
       const existing = repertoires.find((r) => r.id === prepRepertoireId(name, platform, myColor));
       const locked = lockedMoves(existing);
+      // Their usual moves need no engine: show them while it looks for mistakes.
+      const usual = usualMoves(book);
+      const found: Results = { targets: null, username: name, platform, myColor, games: book.totalGamesIndexed, locked, usual };
+      setResults(found);
+      const first = usual[0]?.moves[0];
+      if (first) setPreview({ id: usualId(usual[0]!, first.uci), fen: first.nextFen, uci: first.uci });
+
+      setStatus('Looking for repeated mistakes with Stockfish…');
       const targets = await findOpponentTargets(book, evaluate ?? getSharedPositionEvaluator(), {
         signal,
         locked,
-        onProgress: ({ checked, total, found }) =>
-          setStatus(`Checking positions with Stockfish: ${checked} of ${total}, ${found} found…`),
+        onProgress: ({ checked, total, found: count }) =>
+          setStatus(`Looking for repeated mistakes with Stockfish: ${checked} of ${total} positions, ${count} found…`),
       });
-      setResults({ targets, username: name, platform, myColor, games: book.totalGamesIndexed, locked, usual: usualMoves(book) });
-      const ticks = bestCompatible(targets, locked);
-      setSelected(new Set(ticks.map((t) => t.id)));
-      setPreview(targets.find((t) => ticks.includes(t)) ?? targets[0] ?? null);
+      setResults({ ...found, targets });
+      setSelected(new Set(bestCompatible(targets, locked).map((t) => t.id)));
     } catch (err) {
       if (!signal.aborted) setError(err instanceof Error ? err.message : 'The analysis failed.');
     } finally {
@@ -180,7 +201,7 @@ export function OpponentPrep({
   };
 
   const addAndDrill = async () => {
-    if (!results) return;
+    if (!results?.targets) return;
     const chosen = results.targets.filter((t) => selected.has(t.id));
     if (chosen.length === 0) return;
     const id = prepRepertoireId(results.username, results.platform, results.myColor);
@@ -201,8 +222,7 @@ export function OpponentPrep({
       'rounded-lg px-3 py-2 text-sm ring-1',
       on ? 'bg-violet-600 text-white ring-violet-400' : 'bg-neutral-800 text-neutral-300 ring-white/10',
     );
-  const last = preview?.line.at(-1);
-  const ticked = results?.targets.filter((t) => selected.has(t.id)) ?? [];
+  const ticked = results?.targets?.filter((t) => selected.has(t.id)) ?? [];
 
   return (
     <section aria-label="Prepare against a player" className="space-y-3 px-3 lg:px-0">
@@ -261,7 +281,7 @@ export function OpponentPrep({
           </button>
         ) : (
           <button type="submit" className={clsx(chip(true), 'disabled:opacity-50')} disabled={!name || speeds.length === 0}>
-            Find weak spots
+            Show what they play
           </button>
         )}
       </form>
@@ -277,91 +297,135 @@ export function OpponentPrep({
         </p>
       )}
 
-      {results && results.targets.length === 0 && (
-        <div data-testid="opponent-usual-moves" className="space-y-2 rounded-2xl bg-neutral-900 p-4 ring-1 ring-white/10">
-          <p className="text-sm text-neutral-300">
-            No weak spot worth preparing in {results.games} games. A line has to come up in at least{' '}
-            {percent(MIN_FREQUENCY)} of games, be reached {MIN_GAMES} times or more, and show a repeated mistake or
-            results too bad to be luck.
-          </p>
-          {results.usual.length > 0 ? (
-            <>
-              <h3 className="text-sm font-semibold text-neutral-100">What {results.username} usually plays</h3>
-              <ul className="space-y-1 text-sm text-neutral-300">
-                {results.usual.map((p) => (
-                  <li key={p.after}>
-                    <span className="font-semibold text-neutral-100">{p.after || 'First move'}</span>{' '}
-                    <span className="text-xs text-neutral-400">({p.games} games)</span>:{' '}
-                    {p.moves.map((m) => `${m.san} ${percent(m.share)} (${m.games})`).join(', ')}
-                  </li>
-                ))}
-              </ul>
-            </>
-          ) : (
-            <p className="text-sm text-neutral-300">
-              That is too few games to say what they usually play. Try a longer period or more time controls.
-            </p>
-          )}
-        </div>
-      )}
-
-      {results && results.targets.length > 0 && (
+      {results && (
         <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
-          <div className="min-w-0 flex-1 space-y-2">
-            <p className="text-xs text-neutral-400">
-              From {results.games} of {results.username}'s games, the most common lines first. Lines that need a
-              different move from you than a ticked one are greyed out: untick to switch.
-            </p>
-            <ul className="space-y-2">
-              {results.targets.map((t) => {
-                const blocked = !selected.has(t.id) && !fitsWith(t, ticked, results.locked);
-                return (
-                <li
-                  key={t.id}
-                  data-testid="opponent-target"
-                  className={clsx(
-                    'flex gap-3 rounded-xl bg-neutral-900 p-3 ring-1',
-                    preview?.id === t.id ? 'ring-violet-400' : 'ring-white/10',
-                    blocked && 'opacity-60',
-                  )}
-                >
-                  <input
-                    type="checkbox"
-                    aria-label={`Add ${formatLine(t.line)}`}
-                    checked={selected.has(t.id)}
-                    disabled={blocked}
-                    onChange={() =>
-                      setSelected((s) => {
-                        const next = new Set(s);
-                        if (!next.delete(t.id)) next.add(t.id);
-                        return next;
-                      })
-                    }
-                  />
-                  <button type="button" className="min-w-0 flex-1 text-left" onClick={() => setPreview(t)}>
-                    <span className="block text-sm font-semibold text-neutral-100">{formatLine(t.line)}</span>
-                    <span className="block text-xs text-neutral-400">{describe(t)}</span>
-                  </button>
-                </li>
-                );
-              })}
-            </ul>
-            <button
-              type="button"
-              className={clsx(chip(true), 'disabled:opacity-50')}
-              disabled={selected.size === 0}
-              onClick={() => void addAndDrill()}
-            >
-              Add {selected.size} {selected.size === 1 ? 'line' : 'lines'} and drill
-            </button>
+          <div className="min-w-0 flex-1 space-y-4">
+            <section data-testid="opponent-usual-moves" aria-label="What they usually play" className="space-y-2">
+              <h3 className="text-sm font-semibold text-neutral-100">What {results.username} usually plays</h3>
+              {results.usual.length > 0 ? (
+                <>
+                  <p className="text-xs text-neutral-400">
+                    From {results.games} games as {results.myColor === 'w' ? 'Black' : 'White'}, the most common
+                    positions first. Moves under {percent(MIN_FREQUENCY)} are left out. Tap a move to see it on the
+                    board.
+                  </p>
+                  <ul className="space-y-2">
+                    {results.usual.map((p) => (
+                      <li
+                        key={p.after}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-neutral-900 p-3 ring-1 ring-white/10"
+                      >
+                        <span className="text-sm font-semibold text-neutral-100">
+                          {p.after ? `After ${p.after}` : 'First move'}{' '}
+                          <span className="text-xs font-normal text-neutral-400">({p.games} games)</span>
+                        </span>
+                        <div className="flex flex-wrap gap-2">
+                          {p.moves.map((m) => {
+                            const id = usualId(p, m.uci);
+                            return (
+                              <button
+                                key={m.uci}
+                                type="button"
+                                aria-pressed={preview?.id === id}
+                                className={clsx(
+                                  'rounded-lg bg-neutral-800 px-3 py-2 text-sm text-neutral-100 ring-1',
+                                  preview?.id === id ? 'ring-violet-400' : 'ring-white/10',
+                                )}
+                                onClick={() => setPreview({ id, fen: m.nextFen, uci: m.uci })}
+                              >
+                                <span className="font-semibold">{m.san}</span> {percent(m.share)}{' '}
+                                <span className="text-xs text-neutral-400">({m.games})</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              ) : (
+                <p className="text-sm text-neutral-300">
+                  {results.games} games are too few to say what they usually play. Try a longer period or more time
+                  controls.
+                </p>
+              )}
+            </section>
+
+            {results.targets && (
+              <section data-testid="opponent-mistakes" aria-label="Where they go wrong" className="space-y-2">
+                <h3 className="text-sm font-semibold text-neutral-100">Where they go wrong</h3>
+                {results.targets.length === 0 ? (
+                  <p className="text-sm text-neutral-300">
+                    Nothing worth preparing, which is common. A line has to come up in at least{' '}
+                    {percent(MIN_FREQUENCY)} of games, be reached {MIN_GAMES} times or more, and show a repeated
+                    mistake or results too bad to be luck.
+                  </p>
+                ) : (
+                  <>
+                    <p className="text-xs text-neutral-400">
+                      The most common lines first. Lines that need a different move from you than a ticked one are
+                      greyed out: untick to switch.
+                    </p>
+                    <ul className="space-y-2">
+                      {results.targets.map((t) => {
+                        const blocked = !selected.has(t.id) && !fitsWith(t, ticked, results.locked);
+                        return (
+                        <li
+                          key={t.id}
+                          data-testid="opponent-target"
+                          className={clsx(
+                            'flex gap-3 rounded-xl bg-neutral-900 p-3 ring-1',
+                            preview?.id === t.id ? 'ring-violet-400' : 'ring-white/10',
+                            blocked && 'opacity-60',
+                          )}
+                        >
+                          <input
+                            type="checkbox"
+                            aria-label={`Add ${formatLine(t.line)}`}
+                            checked={selected.has(t.id)}
+                            disabled={blocked}
+                            onChange={() =>
+                              setSelected((s) => {
+                                const next = new Set(s);
+                                if (!next.delete(t.id)) next.add(t.id);
+                                return next;
+                              })
+                            }
+                          />
+                          <button type="button" className="min-w-0 flex-1 text-left" onClick={() => setPreview(previewOf(t))}>
+                            <span className="block text-sm font-semibold text-neutral-100">{formatLine(t.line)}</span>
+                            <span className="block text-xs text-neutral-400">{describe(t)}</span>
+                          </button>
+                        </li>
+                        );
+                      })}
+                    </ul>
+                    <button
+                      type="button"
+                      className={clsx(chip(true), 'disabled:opacity-50')}
+                      disabled={selected.size === 0}
+                      onClick={() => void addAndDrill()}
+                    >
+                      Add {selected.size} {selected.size === 1 ? 'line' : 'lines'} and drill
+                    </button>
+                  </>
+                )}
+              </section>
+            )}
+            {!results.targets && !busy && !error && (
+              <p className="text-sm text-neutral-300">Stopped before the search for repeated mistakes was done.</p>
+            )}
           </div>
-          {last && (
-            <div className="w-full max-w-sm shrink-0">
-              <ChessgroundBoard
-                fen={last.fenAfter}
-                orientation={results.myColor}
-                lastMove={[last.uci.slice(0, 2), last.uci.slice(2, 4)]}
-              />
+          {preview && (
+            // Stays in view below the app's sticky header (7rem at most); above the list on a phone.
+            <div className="sticky top-28 z-10 order-first w-full shrink-0 bg-neutral-950 py-2 lg:order-none lg:max-w-sm lg:py-0">
+              <div className="mx-auto max-w-56 lg:max-w-none">
+                <ChessgroundBoard
+                  fen={preview.fen}
+                  orientation={results.myColor}
+                  lastMove={[preview.uci.slice(0, 2), preview.uci.slice(2, 4)]}
+                />
+              </div>
             </div>
           )}
         </div>

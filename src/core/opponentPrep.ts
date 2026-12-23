@@ -205,7 +205,7 @@ export interface FindTargetsOptions extends CandidateOptions {
 /**
  * Check the most promising candidates with the engine. Lines through a move of mine that loses too much are
  * dropped: a blunder that happened to win against them once is not preparation. The most common lines come first,
- * and there are only as many as pass, possibly none (see {@link usualMoves}). The targets are alternatives: two of
+ * and there are only as many as pass, often none. The targets are alternatives: two of
  * them may want different moves of mine in the same position (see {@link fitsWith}).
  */
 export async function findOpponentTargets(
@@ -316,16 +316,17 @@ export interface UsualMoves {
   /** `''` for the starting position. */
   after: string;
   games: number;
-  moves: Array<{ san: string; games: number; share: number }>;
+  /** Their moves with a share of at least {@link MIN_FREQUENCY}, the most played first. */
+  moves: Array<{ uci: string; san: string; nextFen: NormalizedFen; games: number; share: number }>;
 }
 
 /**
  * Their usual replies in the positions of the first moves they reached most, the most common positions first.
- * For when there is nothing to target.
+ * This is the reliable part of the preparation: it needs no engine, and players keep their openings.
  */
 export function usualMoves(
   book: PersonalBook,
-  { maxPlies = 5, maxPositions = 8, minGames = MIN_GAMES } = {},
+  { maxPlies = 5, maxPositions = 10, minGames = MIN_GAMES } = {},
 ): UsualMoves[] {
   const found: UsualMoves[] = [];
   const seen = new Set<string>();
@@ -346,7 +347,7 @@ export function usualMoves(
           after: formatLine(line),
           games: total,
           moves: moves
-            .map((m) => ({ san: m.san, games: m.games, share: m.games / total }))
+            .map((m) => ({ uci: m.uci, san: m.san, nextFen: m.nextFen, games: m.games, share: m.games / total }))
             .filter((m) => m.share >= MIN_FREQUENCY),
         });
       }

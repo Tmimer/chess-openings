@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Chess } from 'chess.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PositionEvaluator } from '../../core/engineEvaluator';
@@ -42,14 +42,18 @@ const evaluate: PositionEvaluator = async (fen) => {
 };
 
 let dbSeq = 0;
-function setup(list: unknown[], database = new VenomRepDB(`opponent-prep-test-${++dbSeq}`)) {
+function setup(
+  list: unknown[],
+  database = new VenomRepDB(`opponent-prep-test-${++dbSeq}`),
+  engine: PositionEvaluator = evaluate,
+) {
   const fetchFn = chessComFetch(list);
   render(
     <OpponentPrep
       repertoires={[]}
       onInjectAndDrill={vi.fn()}
       database={database}
-      evaluate={evaluate}
+      evaluate={engine}
       createIndexerFn={() => inlineGameIndexer}
       fetchFn={fetchFn}
     />,
@@ -59,7 +63,7 @@ function setup(list: unknown[], database = new VenomRepDB(`opponent-prep-test-${
 
 function search() {
   fireEvent.change(screen.getByLabelText("Opponent's username"), { target: { value: 'rival' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Find weak spots' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Show what they play' }));
 }
 
 afterEach(cleanup);
@@ -77,17 +81,58 @@ describe('OpponentPrep', () => {
     setup([...games('1. e4 e5 2. Nf3 f6', 'bullet', 30), ...games('1. e4 c5 2. Nf3 d6', 'blitz', 12)]);
     search();
     const usual = await screen.findByTestId('opponent-usual-moves');
-    expect(usual.textContent).toContain('in 12 games');
+    expect(usual.textContent).toContain('From 12 games as Black');
     expect(usual.textContent).not.toContain('e5');
   });
 
-  it('shows their usual moves with percentages and game counts when nothing passes', async () => {
+  it('shows their usual moves with percentages and game counts, and says when there is no mistake', async () => {
     setup([...games('1. e4 e5 2. Nf3 Nc6', 'blitz', 15), ...games('1. e4 c5 2. Nf3 d6', 'rapid', 5)]);
     search();
-    const usual = await screen.findByTestId('opponent-usual-moves');
-    expect(usual.textContent).toContain('No weak spot worth preparing in 20 games');
-    expect(usual.textContent).toContain('1. e4 (20 games): e5 75% (15), c5 25% (5)');
+    const mistakes = await screen.findByTestId('opponent-mistakes');
+    expect(mistakes.textContent).toContain('Nothing worth preparing');
     expect(screen.queryByTestId('opponent-target')).toBeNull();
+    const usual = screen.getByTestId('opponent-usual-moves');
+    expect(usual.textContent).toContain('After 1. e4 (20 games)');
+    expect(within(usual).getAllByRole('button').map((b) => b.textContent)).toEqual([
+      'e5 75% (15)',
+      'c5 25% (5)',
+      'Nc6 100% (15)',
+    ]);
+  });
+
+  it('shows their usual moves above the mistakes too', async () => {
+    setup(games('1. e4 e5 2. Nf3 f6', 'blitz', 24));
+    search();
+    const mistakes = await screen.findByTestId('opponent-mistakes');
+    expect(within(mistakes).getAllByTestId('opponent-target')).toHaveLength(1);
+    const usual = screen.getByTestId('opponent-usual-moves');
+    expect(usual.textContent).toContain('e5 100% (24)');
+    expect(usual.compareDocumentPosition(mistakes) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('marks the move that is on the board', async () => {
+    setup([...games('1. e4 e5', 'blitz', 15), ...games('1. e4 c5', 'blitz', 5)]);
+    search();
+    await screen.findByTestId('opponent-mistakes');
+    const e5 = screen.getByRole('button', { name: /^e5/ });
+    const c5 = screen.getByRole('button', { name: /^c5/ });
+    expect(e5.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(c5);
+    expect(c5.getAttribute('aria-pressed')).toBe('true');
+    expect(e5.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('shows their usual moves before the engine is done, and keeps them after Stop', async () => {
+    const never: PositionEvaluator = (_fen, signal) =>
+      new Promise((_, reject) => signal?.addEventListener('abort', () => reject(signal.reason)));
+    setup(games('1. e4 e5 2. Nf3 f6', 'blitz', 24), undefined, never);
+    search();
+    expect((await screen.findByTestId('opponent-usual-moves')).textContent).toContain('e5 100% (24)');
+    expect(screen.queryByTestId('opponent-mistakes')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    await screen.findByText(/^Stopped before the search/);
+    expect(screen.getByTestId('opponent-usual-moves').textContent).toContain('e5 100% (24)');
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('downloads again when the stored games were saved before the time controls were applied', async () => {

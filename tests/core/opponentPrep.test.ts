@@ -179,10 +179,10 @@ describe('opponentPrep', () => {
 
   it('starts the usual moves with their first move when they are White', () => {
     const book = bookOf('w', [['1. e4 e5 2. Nf3', '1-0', 12], ['1. d4 d5', '1-0', 4]]);
-    expect(usualMoves(book)[0]).toEqual({
+    expect(usualMoves(book)[0]).toMatchObject({
       after: '',
       games: 16,
-      moves: [{ san: 'e4', games: 12, share: 0.75 }, { san: 'd4', games: 4, share: 0.25 }],
+      moves: [{ uci: 'e2e4', san: 'e4', nextFen: fenAfter('e4'), games: 12, share: 0.75 }, { san: 'd4', games: 4, share: 0.25 }],
     });
   });
 
