@@ -31,6 +31,7 @@ export class VenomRepDB extends Dexie {
   explorerCache!: EntityTable<ExplorerCacheEntry, 'key'>;
   personalBooks!: EntityTable<PersonalBook, 'id'>;
   deletedRepertoires!: EntityTable<DeletedRepertoire, 'id'>;
+  opponentBooks!: EntityTable<PersonalBook, 'id'>;
 
   constructor(name = 'VenomRepDB') {
     super(name);
@@ -48,6 +49,15 @@ export class VenomRepDB extends Dexie {
       explorerCache: 'key, cachedAt',
       personalBooks: 'id, username, platform, color, [platform+username+color]',
       deletedRepertoires: 'id',
+    });
+    // Other players' games, for preparing against them. Kept apart from `personalBooks`, which are the
+    // user's own games and are synced and used for their statistics.
+    this.version(4).stores({
+      repertoires: 'id, name, color, updatedAt',
+      explorerCache: 'key, cachedAt',
+      personalBooks: 'id, username, platform, color, [platform+username+color]',
+      deletedRepertoires: 'id',
+      opponentBooks: 'id',
     });
   }
 }

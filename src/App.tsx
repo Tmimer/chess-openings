@@ -69,6 +69,9 @@ const AutoBuilderModal = lazy(() =>
 const PersonalBookStudio = lazy(() =>
   import('./components/personal').then((m) => ({ default: m.PersonalBookStudio })),
 );
+const OpponentPrep = lazy(() =>
+  import('./components/opponent/OpponentPrep').then((m) => ({ default: m.OpponentPrep })),
+);
 const StudyImportModal = lazy(() =>
   import('./components/studyImport').then((m) => ({ default: m.StudyImportModal })),
 );
@@ -172,6 +175,8 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
 
   // Layout & navigation states
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('drill');
+  /** Within "My Games": the user's own games, or preparation against another player. */
+  const [gamesPane, setGamesPane] = useState<'mine' | 'opponent'>('mine');
   const [treeSidebarOpen, setTreeSidebarOpen] = useState<boolean>(true);
   const [pgnPanelOpen, setPgnPanelOpen] = useState<boolean>(false);
   /** The drill position whose answer the tree has to hide, and the one the user wanted to see anyway. */
@@ -1150,11 +1155,34 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
                 </div>
               }
             >
-              <PersonalBookStudio
-                activeRepertoire={activeRepertoire}
-                repertoires={repertoires}
-                onInjectAndDrill={handleInjectAndDrill}
-              />
+              <div className="mb-3 flex gap-1 px-3 pt-3 lg:px-0 lg:pt-0" role="group" aria-label="Whose games">
+                {(['mine', 'opponent'] as const).map((pane) => (
+                  <button
+                    key={pane}
+                    type="button"
+                    data-testid={`games-pane-${pane}`}
+                    aria-pressed={gamesPane === pane}
+                    onClick={() => setGamesPane(pane)}
+                    className={clsx(
+                      'rounded-lg px-3 py-1.5 text-xs font-medium transition',
+                      gamesPane === pane
+                        ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/40'
+                        : 'text-neutral-400 hover:text-neutral-200',
+                    )}
+                  >
+                    {pane === 'mine' ? 'My games' : 'Prepare against a player'}
+                  </button>
+                ))}
+              </div>
+              {gamesPane === 'opponent' ? (
+                <OpponentPrep repertoires={repertoires} onInjectAndDrill={handleInjectAndDrill} />
+              ) : (
+                <PersonalBookStudio
+                  activeRepertoire={activeRepertoire}
+                  repertoires={repertoires}
+                  onInjectAndDrill={handleInjectAndDrill}
+                />
+              )}
             </Suspense>
           </div>
         ) : (
