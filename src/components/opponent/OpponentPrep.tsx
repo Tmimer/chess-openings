@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import clsx from 'clsx';
+import { Swords } from 'lucide-react';
 import { getSharedPositionEvaluator, type PositionEvaluator } from '../../core/engineEvaluator';
 import { createDefaultGameIndexer, type GameBatchIndexer } from '../../core/gameIndexer';
 import { getLichessToken } from '../../core/lichessToken';
@@ -26,9 +28,13 @@ import {
   streamLichessPersonalGames,
 } from '../../core/personalBookEngine';
 import { makeFilteredFetchFn, type GameSpeed } from '../../core/speedFilter';
+import { hasOpenSparringGame, loadSparringSession, saveSparringSession } from '../../core/sparring';
+import type { BotEngine } from '../../core/sparringEngine';
 import type { Color, GameFilters, NormalizedFen, PersonalBook, Repertoire, RepertoireNode } from '../../core/types';
 import { db, type VenomRepDB } from '../../db';
 import { ChessgroundBoard } from '../board/ChessgroundBoard';
+import { Sparring } from '../sparring/Sparring';
+import type { SparringStart } from '../sparring/SparringSetupForm';
 
 type Platform = 'chesscom' | 'lichess';
 
@@ -46,12 +52,18 @@ export interface OpponentPrepProps {
     drillNodes: RepertoireNode[],
     focusFen: NormalizedFen,
   ) => void | Promise<void>;
+  /** Save a changed or new repertoire and stay here. */
+  onSaveRepertoire?: (repertoire: Repertoire) => void;
   database?: VenomRepDB;
   streamChessComFn?: typeof streamChessComArchives;
   streamLichessFn?: typeof streamLichessPersonalGames;
   evaluate?: PositionEvaluator;
   createIndexerFn?: () => GameBatchIndexer;
   fetchFn?: typeof fetch;
+  /** Plays the sparring bot's moves once the opponent's games end. */
+  sparringEngine?: BotEngine;
+  /** Pause before the sparring bot moves. */
+  botDelayMs?: number;
 }
 
 interface Results {
@@ -60,6 +72,8 @@ interface Results {
   username: string;
   platform: Platform;
   myColor: Color;
+  /** The first month (`YYYY/MM`) whose games count; missing = all of them. */
+  since?: string;
   games: number;
   /** My moves already in this prep repertoire: the ticked lines have to agree with them. */
   locked: Map<string, string>;
@@ -90,16 +104,91 @@ function describe(t: OpponentTarget): string {
     : `${often} They score ${percent(t.score)} here in ${t.games} games (usually ${percent(t.baseline)}).`;
 }
 
-export function OpponentPrep({
+/** Prepare against another player from their games, and play against a bot that opens like them. */
+export function OpponentPrep({ onSaveRepertoire, sparringEngine, botDelayMs, ...prep }: OpponentPrepProps) {
+  const { repertoires, database = db, evaluate } = prep;
+  /** The sparring screen takes the place of the preparation; `'saved'` = go on with the stored game. */
+  const [sparring, setSparring] = useState<SparringStart | 'saved' | null>(() =>
+    hasOpenSparringGame() ? 'saved' : null,
+  );
+  const [savedGame, setSavedGame] = useState(() => loadSparringSession()?.game ?? null);
+  const chip = 'rounded-lg px-3 py-2 text-sm ring-1';
+
+  return (
+    <>
+      {sparring && (
+        <Sparring
+          start={sparring === 'saved' ? null : sparring}
+          repertoires={repertoires}
+          onSaveRepertoire={onSaveRepertoire}
+          onClose={() => {
+            setSavedGame(loadSparringSession()?.game ?? null);
+            setSparring(null);
+          }}
+          database={database}
+          engine={sparringEngine}
+          evaluate={evaluate}
+          botDelayMs={botDelayMs}
+        />
+      )}
+      {/* Stays while sparring, with its results and a search that may still be running. */}
+      <PrepScreen {...prep} hidden={sparring !== null} onSpar={setSparring}>
+        {savedGame && (
+          <div
+            data-testid="saved-sparring-game"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-neutral-900 p-3 ring-1 ring-white/10"
+          >
+            <p className="text-sm text-neutral-100">
+              {savedGame.status === 'playing'
+                ? `Your sparring game against ${savedGame.opponent} is waiting.`
+                : `Your last sparring game was against ${savedGame.opponent}.`}
+            </p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                className={clsx(chip, 'bg-violet-600 text-white ring-violet-400')}
+                onClick={() => setSparring('saved')}
+              >
+                {savedGame.status === 'playing' ? 'Go on playing' : 'See the review'}
+              </button>
+              <button
+                type="button"
+                className={clsx(chip, 'bg-neutral-800 text-neutral-300 ring-white/10')}
+                onClick={() => {
+                  saveSparringSession(null);
+                  setSavedGame(null);
+                }}
+              >
+                Delete it
+              </button>
+            </div>
+          </div>
+        )}
+      </PrepScreen>
+    </>
+  );
+}
+
+type PrepScreenProps = Omit<OpponentPrepProps, 'onSaveRepertoire' | 'sparringEngine' | 'botDelayMs'> & {
+  hidden: boolean;
+  onSpar: (start: SparringStart) => void;
+  /** Shown above the form. */
+  children: ReactNode;
+};
+
+function PrepScreen({
   repertoires,
   onInjectAndDrill,
+  hidden,
+  onSpar,
+  children,
   database = db,
   streamChessComFn = streamChessComArchives,
   streamLichessFn = streamLichessPersonalGames,
   evaluate,
   createIndexerFn = createDefaultGameIndexer,
   fetchFn = globalThis.fetch.bind(globalThis),
-}: OpponentPrepProps): React.ReactElement {
+}: PrepScreenProps): React.ReactElement {
   const [platform, setPlatform] = useState<Platform>('chesscom');
   const [username, setUsername] = useState('');
   const [myColor, setMyColor] = useState<Color>('w');
@@ -168,7 +257,8 @@ export function OpponentPrep({
       }
 
       const theirs = theirColor === 'w' ? white : black;
-      const book = minDateMs === undefined ? theirs : personalBookSince(theirs, formatYearMonthUtc(new Date(minDateMs)));
+      const since = minDateMs === undefined ? undefined : formatYearMonthUtc(new Date(minDateMs));
+      const book = since === undefined ? theirs : personalBookSince(theirs, since);
       if (book.totalGamesIndexed === 0) {
         setError(
           `No games found for ${name} as ${theirColor === 'w' ? 'White' : 'Black'} with these time controls and dates.`,
@@ -179,7 +269,16 @@ export function OpponentPrep({
       const locked = lockedMoves(existing);
       // Their usual moves need no engine: show them while it looks for mistakes.
       const usual = usualMoves(book);
-      const found: Results = { targets: null, username: name, platform, myColor, games: book.totalGamesIndexed, locked, usual };
+      const found: Results = {
+        targets: null,
+        username: name,
+        platform,
+        myColor,
+        ...(since === undefined ? {} : { since }),
+        games: book.totalGamesIndexed,
+        locked,
+        usual,
+      };
       setResults(found);
       const first = usual[0]?.moves[0];
       if (first) setPreview({ id: usualId(usual[0]!, first.uci), fen: first.nextFen, uci: first.uci });
@@ -225,7 +324,8 @@ export function OpponentPrep({
   const ticked = results?.targets?.filter((t) => selected.has(t.id)) ?? [];
 
   return (
-    <section aria-label="Prepare against a player" className="space-y-3 px-3 lg:px-0">
+    <section aria-label="Prepare against a player" hidden={hidden} className="space-y-3 px-3 lg:px-0">
+      {children}
       <form
         className="flex flex-wrap items-end gap-3 rounded-2xl bg-neutral-900 p-4 ring-1 ring-white/10"
         onSubmit={(e) => {
@@ -295,6 +395,28 @@ export function OpponentPrep({
         <p role="alert" className="rounded-lg bg-red-950 p-3 text-sm text-red-200">
           {error}
         </p>
+      )}
+
+      {results && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <button
+            type="button"
+            data-testid="start-sparring-btn"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 px-3 py-2 text-sm font-semibold text-amber-100 ring-1 ring-amber-400/50 hover:bg-amber-500/30"
+            onClick={() =>
+              onSpar({
+                opponent: results.username,
+                platform: results.platform,
+                myColor: results.myColor,
+                ...(results.since === undefined ? {} : { since: results.since }),
+              })
+            }
+          >
+            <Swords className="h-4 w-4" aria-hidden="true" />
+            Spar against {results.username}
+          </button>
+          <span className="text-xs text-neutral-400">Play a game against a bot that opens the way they do.</span>
+        </div>
       )}
 
       {results && (

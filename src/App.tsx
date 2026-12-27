@@ -36,6 +36,7 @@ import { dueNodes } from './core/drillEngine';
 import { createStockfishCandidateEvaluator, getSharedPositionEvaluator } from './core/engineEvaluator';
 import { findSanPathToFen } from './core/lichessAutoBuilder';
 import { getLichessToken, LICHESS_TOKEN_CHANGE_EVENT } from './core/lichessToken';
+import { hasOpenSparringGame } from './core/sparring';
 import { useInlinePanel } from './hooks/useInlinePanel';
 import { getLichessCooldownRemainingMs, LICHESS_RATE_LIMIT_EVENT } from './hooks/useStudyImporter';
 import type {
@@ -176,7 +177,7 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
   // Layout & navigation states
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('drill');
   /** Within "My Games": the user's own games, or preparation against another player. */
-  const [gamesPane, setGamesPane] = useState<'mine' | 'opponent'>('mine');
+  const [gamesPane, setGamesPane] = useState<'mine' | 'opponent'>(() => (hasOpenSparringGame() ? 'opponent' : 'mine'));
   const [treeSidebarOpen, setTreeSidebarOpen] = useState<boolean>(true);
   const [pgnPanelOpen, setPgnPanelOpen] = useState<boolean>(false);
   /** The drill position whose answer the tree has to hide, and the one the user wanted to see anyway. */
@@ -315,10 +316,14 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
     setTreePreview((prev) => ({ fen, token: (prev?.token ?? 0) + 1 }));
   }, []);
 
-  /** Save an edit made on the board (Sandbox "Add line") without restarting the drill session. */
+  /** Save an edit made on the board, or a new repertoire, without restarting the drill session or leaving the view. */
   const handleRepertoireEdit = useCallback((updatedRep: Repertoire) => {
     void saveRepertoire(updatedRep, db);
-    setRepertoires((prev) => prev.map((r) => (r.id === updatedRep.id ? updatedRep : r)));
+    setRepertoires((prev) =>
+      prev.some((r) => r.id === updatedRep.id)
+        ? prev.map((r) => (r.id === updatedRep.id ? updatedRep : r))
+        : [...prev, updatedRep],
+    );
   }, []);
 
   const handleCreateRepertoire = useCallback((name: string, color: Color) => {
@@ -1175,7 +1180,11 @@ function Workspace({ storedRepertoires }: { storedRepertoires: Repertoire[] }) {
                 ))}
               </div>
               {gamesPane === 'opponent' ? (
-                <OpponentPrep repertoires={repertoires} onInjectAndDrill={handleInjectAndDrill} />
+                <OpponentPrep
+                  repertoires={repertoires}
+                  onInjectAndDrill={handleInjectAndDrill}
+                  onSaveRepertoire={handleRepertoireEdit}
+                />
               ) : (
                 <PersonalBookStudio
                   activeRepertoire={activeRepertoire}
