@@ -75,9 +75,15 @@ export interface EvaluatePositionOptions {
   depth?: number;
   /** Lines for this search only (default: the bridge's own setting). */
   multiPv?: number;
+  /** Play this search at about this rating instead of at full strength ({@link MIN_LIMIT_ELO} to {@link MAX_LIMIT_ELO}). */
+  limitElo?: number;
   /** Aborting stops the search and rejects the promise at once. */
   signal?: AbortSignal;
 }
+
+/** What the bundled Stockfish 19 accepts for `UCI_Elo`. */
+export const MIN_LIMIT_ELO = 1320;
+export const MAX_LIMIT_ELO = 3190;
 
 /**
  * Create an in-process fallback UCI worker when the Stockfish WASM binary or browser
@@ -116,6 +122,8 @@ interface ActiveEvaluation {
   fen: string;
   depth: number;
   requestedMultiPv: number;
+  /** `null` = full strength. */
+  requestedElo: number | null;
   linesByMultiPv: Map<number, UciPvLine>;
   cancelled: boolean;
   dispatchedGo: boolean;
@@ -197,6 +205,8 @@ export class StockfishUciBridge {
   private pendingNextEval: PendingEvaluation | null = null;
   /** MultiPV value the engine is set to right now. */
   private currentMultiPv: number;
+  /** Rating the engine is limited to right now; `null` = full strength. */
+  private currentElo: number | null = null;
   private failure: Error | null = null;
   private terminated = false;
   /** Searches we gave up waiting for, whose `bestmove` is still to come. */
@@ -263,6 +273,7 @@ export class StockfishUciBridge {
     this.initResolvers = [];
     this.overdueBestMoves = 0;
     this.currentMultiPv = this.multiPv;
+    this.currentElo = null;
     this.failure = null;
     this.worker.addEventListener('message', this.boundOnMessage);
     this.worker.onerror = (event) => this.handleWorkerError(event);
@@ -278,10 +289,7 @@ export class StockfishUciBridge {
         active.linesByMultiPv.clear();
         void this.ensureInitialized().then(() => {
           if (this.activeEval?.id !== active.id || active.cancelled || this.terminated) return;
-          if (active.requestedMultiPv !== this.currentMultiPv) {
-            this.send(`setoption name MultiPV value ${active.requestedMultiPv}`);
-            this.currentMultiPv = active.requestedMultiPv;
-          }
+          this.applySearchOptions(active);
           this.send(`position fen ${active.fen}`);
           active.dispatchedGo = true;
           this.send(`go depth ${active.depth}`);
@@ -296,6 +304,24 @@ export class StockfishUciBridge {
     this.pendingNextEval = null;
     active?.reject(this.failure);
     pending?.start(); // rejects with `failure`
+  }
+
+  /** Stockfish could not be loaded, and the built-in stand-in (a very shallow search) answers instead. */
+  get isFallbackEngine(): boolean {
+    return !this.customWorker && this.fallbackTier === 'js';
+  }
+
+  /** Set MultiPV and strength for a search, if they differ from what the engine has now. */
+  private applySearchOptions({ requestedMultiPv, requestedElo }: ActiveEvaluation): void {
+    if (requestedMultiPv !== this.currentMultiPv) {
+      this.send(`setoption name MultiPV value ${requestedMultiPv}`);
+      this.currentMultiPv = requestedMultiPv;
+    }
+    if (requestedElo !== this.currentElo) {
+      this.send(`setoption name UCI_LimitStrength value ${requestedElo !== null}`);
+      if (requestedElo !== null) this.send(`setoption name UCI_Elo value ${requestedElo}`);
+      this.currentElo = requestedElo;
+    }
   }
 
   /** Commands sent to the underlying worker (useful for test inspection). */
@@ -390,11 +416,7 @@ export class StockfishUciBridge {
 
       const dispatchSearch = (evalState: ActiveEvaluation) => {
         if (evalState.cancelled) return;
-        const multiPv = options.multiPv ?? this.multiPv;
-        if (multiPv !== this.currentMultiPv) {
-          this.send(`setoption name MultiPV value ${multiPv}`);
-          this.currentMultiPv = multiPv;
-        }
+        this.applySearchOptions(evalState);
         evalState.dispatchedGo = true;
         this.send(`position fen ${evalState.fen}`);
         this.send(`go depth ${depth}`);
@@ -412,6 +434,10 @@ export class StockfishUciBridge {
           legalMoves: legalUciMoves(fullFen),
           depth,
           requestedMultiPv: options.multiPv ?? this.multiPv,
+          requestedElo:
+            options.limitElo === undefined
+              ? null
+              : Math.round(Math.min(MAX_LIMIT_ELO, Math.max(MIN_LIMIT_ELO, options.limitElo))),
           linesByMultiPv: new Map<number, UciPvLine>(),
           cancelled: false,
           dispatchedGo: false,

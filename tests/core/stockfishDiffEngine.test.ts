@@ -377,7 +377,7 @@ describe('StockfishUciBridge — MultiPV 3, cancellation (stop), and WASM fallba
     const listeners = new Set<UciMessageListener>();
     const idLines: string[] = [];
     sf.listener = (line: string) => {
-      if (line.startsWith('id name ')) idLines.push(line);
+      if (line.startsWith('id name ') || line.startsWith('No such option')) idLines.push(line);
       for (const l of [...listeners]) {
         l({ data: line });
       }
@@ -414,6 +414,14 @@ describe('StockfishUciBridge — MultiPV 3, cancellation (stop), and WASM fallba
     expect(res.lines).toHaveLength(3);
     expect(res.lines.map((l) => l.multipv)).toEqual([1, 2, 3]);
     expect(res.pv.length).toBeGreaterThanOrEqual(2);
+
+    const limited = await bridge.evaluatePosition('rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq c6 0 2', {
+      depth: 6,
+      multiPv: 1,
+      limitElo: 1320,
+    });
+    expect(limited.bestMoveUci).toMatch(/^[a-h][1-8][a-h][1-8]/);
+    expect(idLines.some((l) => l.includes('No such option'))).toBe(false);
     bridge.terminate();
   });
 });

@@ -432,7 +432,7 @@ export function lockedMoves(repertoire: Repertoire | undefined): Map<string, str
  */
 export function addTargetsToRepertoire(params: {
   existing?: Repertoire;
-  targets: OpponentTarget[];
+  targets: ReadonlyArray<Pick<OpponentTarget, 'line'>>;
   id: string;
   name: string;
   color: Color;
