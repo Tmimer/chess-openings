@@ -39,6 +39,7 @@ import type {
 } from '../../core/types';
 import { ChessgroundBoard } from '../board/ChessgroundBoard';
 import { applyUci, destsForUci, isPromotionMove, legalDests, pvToSan, toFullFen } from '../board/chessUtils';
+import { PromotionPicker, type PromotionPiece } from '../board/PromotionPicker';
 import { buildAutoShapes, diffToHighlights, hintHighlight } from '../board/shapes';
 import type { SquareHighlight } from '../board/shapes';
 import { findSanPathToFen } from '../../core/lichessAutoBuilder';
@@ -567,7 +568,7 @@ export function DrillArena({
     else commitMove(uci);
   };
 
-  const choosePromotion = (piece: 'q' | 'r' | 'b' | 'n' | null) => {
+  const choosePromotion = (piece: PromotionPiece | null) => {
     const p = promo;
     setPromo(null);
     if (!p) return;
@@ -1085,26 +1086,7 @@ export function DrillArena({
             onMove={handleBoardMove}
             className="overflow-hidden rounded-lg shadow-xl"
           >
-            {promo && (
-              <div className="absolute inset-0 z-[5] flex items-center justify-center bg-black/60" role="dialog" aria-label="Choose promotion piece">
-                <div className="flex gap-2 rounded-xl bg-neutral-900 p-3">
-                  {(['q', 'r', 'b', 'n'] as const).map((p) => (
-                    <button
-                      key={p}
-                      type="button"
-                      aria-label={`Promote to ${{ q: 'queen', r: 'rook', b: 'bishop', n: 'knight' }[p]}`}
-                      onClick={() => choosePromotion(p)}
-                      className="h-14 w-14 rounded-lg bg-white/10 text-2xl font-bold uppercase hover:bg-white/20"
-                    >
-                      {p}
-                    </button>
-                  ))}
-                  <button type="button" onClick={() => choosePromotion(null)} className="rounded-lg px-3 text-sm text-neutral-300 hover:bg-white/10">
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            )}
+            {promo && <PromotionPicker onChoose={choosePromotion} />}
           </ChessgroundBoard>
         </section>
 
